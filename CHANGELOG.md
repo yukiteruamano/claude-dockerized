@@ -2,6 +2,15 @@
 
 Releases are signed annotated tags (`docs/security/YELLOW.md#releases`).
 
+## 0.5.3
+
+### Changed
+
+- Claude Code is pinned to `2.1.341` (was `2.1.332`; `latest` channel), with the manifest checksums of that release.
+- Image tools: Node.js `24.24.0` (stays on the 24 LTS line), uv `0.13.13`, pnpm `12.28.0`, Docker compose `5.8.1` (NVM `v0.41.0`, Docker CLI `29.10.1`, buildx `0.39.1` and the `debian:trixie-slim` digest are already current).
+- Opt-in LSP/formatter pins: prettier `3.10.2` (typescript-language-server `6.1.0`, typescript `7.0.2`, pyright `1.1.414`, ruff `0.17.6` and gopls `v0.24.0` are already current).
+- CI: `actions/setup-node` `v7.2.0` (pinned by SHA).
+
 ## 0.5.2
 
 ### Changed

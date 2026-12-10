@@ -163,7 +163,7 @@ FORMATTERS_ENABLED=true
 reset_calls
 ensure_lsp_formatters >/dev/null 2>&1
 check "formatters alone trigger an install" install_run
-check "prettier is pinned" run_has_text "prettier@3.10.1"
+check "prettier is pinned" run_has_text "prettier@3.10.2"
 
 # Disabled / skipped: nothing at all.
 FORMATTERS_ENABLED=false

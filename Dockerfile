@@ -15,14 +15,14 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG NVM_VERSION=v0.41.0
 ARG NVM_COMMIT=4e8758a801eea9479b32a904f31093e410ddaba4
 # Node.js LTS line pinned to an exact release (was: whatever --lts resolved).
-ARG NODE_VERSION=24.22.3
+ARG NODE_VERSION=24.24.0
 # uv pinned to an exact release, installed from its GitHub release tarball and
 # checked against these sha256 (the published uv-<target>.tar.gz.sha256).
-ARG UV_VERSION=0.13.10
-ARG UV_SHA256_X86_64=bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
-ARG UV_SHA256_AARCH64=14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
+ARG UV_VERSION=0.13.13
+ARG UV_SHA256_X86_64=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
+ARG UV_SHA256_AARCH64=0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e
 # pnpm pinned to an exact release (project package manager, not the agent).
-ARG PNPM_VERSION=12.23.0
+ARG PNPM_VERSION=12.28.0
 # Fingerprint of Docker's apt signing key (docs.docker.com/engine/install/debian).
 ARG DOCKER_APT_KEY_FPR=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
 
@@ -60,7 +60,7 @@ ARG DOCKER_CLI=1
 #   apt-cache madison docker-ce-cli docker-buildx-plugin docker-compose-plugin
 ARG DOCKER_CLI_VERSION=5:29.10.1-1~debian.13~trixie
 ARG DOCKER_BUILDX_VERSION=0.39.1-1~debian.13~trixie
-ARG DOCKER_COMPOSE_VERSION=5.8.0-1~debian.13~trixie
+ARG DOCKER_COMPOSE_VERSION=5.8.1-1~debian.13~trixie
 RUN if [ "$DOCKER_CLI" != 1 ]; then echo "Docker CLI skipped (DOCKER_CLI=$DOCKER_CLI)"; exit 0; fi && \
     install -m 0755 -d /etc/apt/keyrings && \
     curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc && \
@@ -150,10 +150,10 @@ ENV PATH="$NVM_DIR/default:/usr/local/bin:/home/coder/.local/bin:$PATH"
 # <version>/manifest.json, platforms linux-x64 / linux-arm64), so the default
 # build does not rely on first use. Bump them together with the version.
 # See: https://code.claude.com/docs/en/setup#install-a-specific-version
-ARG CLAUDE_CODE_VERSION=2.1.332
-ARG CLAUDE_CODE_MANIFEST_VERSION=2.1.332
-ARG CLAUDE_CODE_MANIFEST_SHA256_X64=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
-ARG CLAUDE_CODE_MANIFEST_SHA256_ARM64=50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0
+ARG CLAUDE_CODE_VERSION=2.1.341
+ARG CLAUDE_CODE_MANIFEST_VERSION=2.1.341
+ARG CLAUDE_CODE_MANIFEST_SHA256_X64=7ed575937424744e244f16560d71438c1f4e77f3d1487b24d153d2750eb4baaa
+ARG CLAUDE_CODE_MANIFEST_SHA256_ARM64=b406fb810df10643416b6699bcab0c64a4bb6c7a766b5c09a591ae0f7d3f6b91
 ARG CLAUDE_CODE_SHA256=
 ARG CLAUDE_BUILD_TIME=0
 RUN curl -fsSL https://claude.ai/install.sh | bash -s "${CLAUDE_CODE_VERSION}" && \
