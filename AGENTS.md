@@ -4,19 +4,19 @@
 
 Security guard for a Claude Code installed with the native installer on a
 Linux host or inside a toolbox/distrobox container (no Docker image, no
-wrapper). `install.sh` installs, root-owned in Claude Code's managed scope
-(`/etc/claude-code/`), two native `PreToolUse` hooks, a Node.js policy
-evaluator with vendored JSON policy data, the managed policy and the session
-rules. Source is Bash, two small Node.js scripts and JSON; no package manager
+wrapper). `install.sh` installs, root-owned, two native `PreToolUse` hooks
+and a Node.js policy evaluator with vendored JSON policy data in
+`/opt/claude-guard/`, and the managed policy and session rules in
+`/etc/claude-code/` (the only place Claude Code reads them from on Linux). Source is Bash, two small Node.js scripts and JSON; no package manager
 files and no build step.
 
 **Key files:**
-- `install.sh` — Installer (`install|check|uninstall`; `--policy`, `--home`, `--no-autoupdate`, `--allow-user-hooks`, `--force`, `--dest`/`--staging` for inspection and tests). Writes `/etc/claude-code/managed-settings.json`, `/etc/claude-code/CLAUDE.md` and `/etc/claude-code/hooks-guard/` (hooks, `guard-eval.js`, `policies/`, `hook-path`, `policy-mode`, `homes`), all root-owned, via temp file + rename; `check` compares every file with the repo, the managed policy with its rendering, the ownership, and runs hook smoke tests
+- `install.sh` — Installer (`install|check|uninstall`; `--policy`, `--home`, `--no-autoupdate`, `--allow-user-hooks`, `--force`, `--prefix` (default `/opt/claude-guard`), `--root`/`--staging` for scratch trees and tests). Writes the guard dir (hooks, `guard-eval.js`, `policies/`, `hook-path`, `policy-mode`, `homes`, marker) and, in `/etc/claude-code/`, `managed-settings.json`, `CLAUDE.md` and `.claude-guard` (the guard dir, read by `check`/`uninstall`), all root-owned, via temp file + rename; removes a previous guard dir (other `--prefix`, or the pre-/opt `/etc/claude-code/hooks-guard`); `check` compares every file with the repo, the managed policy with its rendering, the ownership of the files and of every directory above the guard dir, and runs hook smoke tests
 - `hooks/claude-guard-bash.sh` — `PreToolUse` hook for Bash: vendored rules via `guard-eval.js`, then built-in backstops (secrets, env dumps, metadata, destruction, git hooks/config, host persistence, toolbox escapes, desktop secret stores, Docker escapes); answers `ask` for `git push`
 - `hooks/claude-guard-file.sh` — `PreToolUse` hook for Read/Edit/MultiEdit/Write/NotebookEdit/Glob/Grep: secret reads, recursive searches over homes and credential stores, write confinement (project, `/tmp/claude`, `/tmp/claude-<uid>`, `~/.claude/plans/*.md`, `~/.claude/projects/<p>/memory/*.md`)
 - `hooks/guard-eval.js` — Vendored-pattern evaluator (exact JS RegExp semantics, per-token allow exemptions, balanced-mode exclusions)
 - `policies/` — Vendored pattern sets + local `allow-patterns.json` + `VERSION` (see `policies/README.md`)
-- `config/managed-settings.json` — Managed policy template (hooks wired to `/etc/claude-code/hooks-guard/`, deny/ask rules, pinned startup variables, `allowManagedHooksOnly`, `disableBypassPermissionsMode`)
+- `config/managed-settings.json` — Managed policy template (hooks wired to `/opt/claude-guard/`, deny/ask rules, pinned startup variables, `allowManagedHooksOnly`, `disableBypassPermissionsMode`)
 - `config/session-rules.md` — Session rules installed as `/etc/claude-code/CLAUDE.md`
 - `lib/render-managed-settings.js` — Renders the template: hook dir, `CLAUDE_GUARD_POLICY`, `DISABLE_AUTOUPDATER` (`--no-autoupdate`), `allowManagedPermissionRulesOnly` (strict), drops `allowManagedHooksOnly` (`--allow-user-hooks`)
 - `lib/ui-lib.sh` — Output helpers (`print_info`/`print_success` → stdout, `print_warning`/`print_error` → stderr; color only on a TTY, `NO_COLOR`). **Not executable directly.**
@@ -35,7 +35,7 @@ files and no build step.
 sudo --preserve-env=HOME ./install.sh install   # install (root); --policy strict|balanced|none
 ./install.sh check                              # verify the installed guard (no root)
 sudo ./install.sh uninstall                     # remove, restoring --force backups
-./install.sh install --staging --dest DIR       # scratch install for inspection/tests
+./install.sh install --staging --root DIR       # scratch tree (DIR/opt, DIR/etc) for inspection/tests
 
 for f in install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
 node --check hooks/guard-eval.js
@@ -66,8 +66,10 @@ shellcheck-py shellcheck`.
 ## Security Rules
 
 - The policy lives in the **managed** scope (`/etc/claude-code/`, highest
-  precedence); everything installed is root-owned and not
-  group/other-writable, so the session cannot rewrite its own guard.
+  precedence) and the guard in `/opt/claude-guard/`; everything installed is
+  root-owned and not group/other-writable (nor any directory above the guard
+  dir), so the session cannot rewrite its own guard. The bash hook and the
+  managed deny rules also refuse writes into both directories.
 - Hooks fail closed (exit 2 on anything they cannot evaluate), run tools only
   from `./hook-path` (`/usr/bin:/bin`), read the mode from `./policy-mode`
   (env `CLAUDE_GUARD_POLICY` is only a fallback) and the homes from `./homes`

@@ -43,7 +43,7 @@ rule carries the `m` flag and still matches its attack.
 
 Upstream ships them for a different agent's plugin API, so instead of depending
 on that package, `install.sh` copies these files root-owned to
-`/etc/claude-code/hooks-guard/policies/` and our native hook
+`/opt/claude-guard/policies/` and our native hook
 (`hooks/claude-guard-bash.sh` via `hooks/guard-eval.js`) evaluates them with
 the same first-match semantics (`new RegExp(pattern, flags ?? "i")`).
 

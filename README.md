@@ -26,7 +26,7 @@ in Claude Code's managed scope:
 - Persistence and escape: git hooks/config and executable git keys, shell
   startup files, autostart entries, systemd user units, cron/`at`,
   `authorized_keys`, `~/.local/bin`, the Claude Code binaries,
-  `/etc/claude-code`, the toolbox's container storage, `flatpak-spawn
+  `/etc/claude-code`, `/opt/claude-guard`, the toolbox's container storage, `flatpak-spawn
   --host`, `pkexec`, `su`, the root privilege tool.
 - Exfiltration patterns from the vendored rules (uploads, reverse shells,
   DNS exfiltration, encoded payloads) and Docker escapes.
@@ -67,21 +67,27 @@ hooks.
 | `--no-autoupdate` | set `DISABLE_AUTOUPDATER=1` (default: native updates stay on) |
 | `--allow-user-hooks` | let user, project and plugin hooks run (see [Compatibility](#compatibility-with-claude-code-features)) |
 | `--force` | replace a `managed-settings.json`/`CLAUDE.md` not written by this script (kept as `.bak`) |
-| `--dest DIR --staging` | install into a scratch directory to inspect the result (Claude Code never reads it) |
+| `--prefix DIR` | guard directory (default `/opt/claude-guard`) |
+| `--root DIR --staging` | install into a scratch tree (`DIR/opt/…`, `DIR/etc/…`) to inspect the result, without root (Claude Code never reads it) |
 
 ### What gets installed
 
 | Path | Content |
 |------|---------|
-| `/etc/claude-code/managed-settings.json` | Managed policy rendered from `config/managed-settings.json` by `lib/render-managed-settings.js` |
+| `/opt/claude-guard/` | `claude-guard-bash.sh`, `claude-guard-file.sh`, `guard-eval.js`, `policies/` (byte-identical to the repo) |
+| `/opt/claude-guard/hook-path` | `/usr/bin:/bin`: the only PATH the hooks use |
+| `/opt/claude-guard/policy-mode` | the policy mode |
+| `/opt/claude-guard/homes` | the homes the file hook protects |
+| `/etc/claude-code/managed-settings.json` | Managed policy rendered from `config/managed-settings.json` by `lib/render-managed-settings.js`; wires the hooks in `/opt/claude-guard` |
 | `/etc/claude-code/CLAUDE.md` | Session rules (`config/session-rules.md`) |
-| `/etc/claude-code/hooks-guard/` | `claude-guard-bash.sh`, `claude-guard-file.sh`, `guard-eval.js`, `policies/` (byte-identical to the repo) |
-| `/etc/claude-code/hooks-guard/hook-path` | `/usr/bin:/bin`: the only PATH the hooks use |
-| `/etc/claude-code/hooks-guard/policy-mode` | the policy mode |
-| `/etc/claude-code/hooks-guard/homes` | the homes the file hook protects |
+| `/etc/claude-code/.claude-guard` | where the guard is installed (`check` and `uninstall` read it) |
 
 Everything is root-owned (`0755`/`0644`) so the session cannot rewrite its
-own guard.
+own guard. The managed policy and the rules have to live in
+`/etc/claude-code`: it is the only place Claude Code reads them from on
+Linux. `--prefix DIR` moves the guard directory elsewhere (the previous one
+is removed); an install from before `/opt` (`/etc/claude-code/hooks-guard`)
+is upgraded in place by `install`.
 
 ## Update and remove
 

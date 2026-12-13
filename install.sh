@@ -5,13 +5,15 @@ set -e # Exit on first error
 # policy data + managed policy) on a host or toolbox install of Claude Code
 # (T-38).
 #
-# Everything goes to the managed scope, root-owned, so the session (which runs
-# as the user) cannot rewrite its own guard:
-#   /etc/claude-code/managed-settings.json   rendered from config/managed-settings.json
-#                                            by lib/render-managed-settings.js
-#   /etc/claude-code/CLAUDE.md               config/session-rules.md
-#   /etc/claude-code/hooks-guard/            hooks, guard-eval.js, policies/,
+# Everything is root-owned, so the session (which runs as the user) cannot
+# rewrite its own guard:
+#   /opt/claude-guard/                       hooks, guard-eval.js, policies/,
 #                                            hook-path, policy-mode, homes
+#   /etc/claude-code/managed-settings.json   rendered from config/managed-settings.json
+#                                            by lib/render-managed-settings.js,
+#                                            wires the hooks in /opt/claude-guard
+#   /etc/claude-code/CLAUDE.md               config/session-rules.md
+# Claude Code reads the managed policy and rules only from /etc/claude-code.
 #
 # Usage: ./install.sh [install|check|uninstall] [options]
 #   --policy MODE      strict | balanced (default) | none
@@ -23,9 +25,11 @@ set -e # Exit on first error
 #                      only the guard's managed hooks; see README.md)
 #   --force            replace a managed-settings.json/CLAUDE.md not written
 #                      by this installer (the previous copy is kept as .bak)
-#   --dest DIR         install somewhere else than /etc/claude-code
-#   --staging          DIR is a staging copy for inspection or tests: no root,
-#                      no ownership checks (Claude Code never reads it)
+#   --prefix DIR       guard directory (default /opt/claude-guard)
+#   --root DIR         prepend DIR to the guard and managed directories (a
+#                      scratch tree; Claude Code never reads it)
+#   --staging          no root and no ownership checks, for a --root tree used
+#                      for inspection or tests
 #   -h, --help         this help
 #
 # Without --staging, install and uninstall need root: run them with your
@@ -39,6 +43,8 @@ source "$REPO_ROOT/lib/ui-lib.sh"
 HOOK_FILES=(claude-guard-bash.sh claude-guard-file.sh guard-eval.js)
 POLICY_FILES=(unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION)
 MARKER=".installed-by-claude-guard"
+# In the managed dir: the guard dir of the current install (one absolute path).
+STATE_NAME=".claude-guard"
 TRUSTED_PATH="/usr/bin:/bin"
 
 ACTION=install
@@ -47,7 +53,10 @@ AUTOUPDATE=keep
 HOOKS=managed
 FORCE=false
 STAGING=false
-DEST=/etc/claude-code
+PREFIX=/opt/claude-guard
+MANAGED_DIR=/etc/claude-code
+ROOT=""
+PREFIX_SET=false
 EXTRA_HOMES=()
 
 # The header comment above, from its first line to the first non-comment line.
@@ -71,9 +80,9 @@ parse_args() {
         --no-autoupdate) AUTOUPDATE=off ;;
         --allow-user-hooks) HOOKS=user ;;
         --force) FORCE=true ;;
-        --dest)
-            [ $# -ge 2 ] || { print_error "--dest needs a directory"; exit 1; }
-            DEST="$2"
+        --prefix | --root)
+            [ $# -ge 2 ] || { print_error "$1 needs a directory"; exit 1; }
+            if [ "$1" = --prefix ]; then PREFIX="$2"; PREFIX_SET=true; else ROOT="$2"; fi
             shift
             ;;
         --staging) STAGING=true ;;
@@ -86,16 +95,35 @@ parse_args() {
     strict | balanced | none) ;;
     *) print_error "Unknown policy mode: $POLICY (strict, balanced or none)"; exit 1 ;;
     esac
-    case "$DEST" in
-    /*) ;;
-    *) print_error "--dest must be an absolute path: $DEST"; exit 1 ;;
-    esac
-    case "$DEST" in
-    *[[:space:]\"\\]*) print_error "--dest must not contain spaces, quotes or backslashes"; exit 1 ;;
-    esac
-    DEST="${DEST%/}"
-    HOOK_DIR="$DEST/hooks-guard"
+    local d
+    for d in "$PREFIX" ${ROOT:+"$ROOT"}; do
+        case "$d" in
+        /?*) ;;
+        *) print_error "Directories must be absolute paths (not /): $d"; exit 1 ;;
+        esac
+        case "$d" in
+        *[[:space:]\"\\]*) print_error "Directories must not contain spaces, quotes or backslashes: $d"; exit 1 ;;
+        esac
+    done
+    ROOT="${ROOT%/}"
+    HOOK_DIR="$ROOT${PREFIX%/}"
+    DEST="$ROOT$MANAGED_DIR"
+    # Where the pre-/opt installer put the hooks (removed by install).
+    LEGACY_DIR="$DEST/hooks-guard"
+    STATE_FILE="$DEST/$STATE_NAME"
+    RECORDED=""
+    if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+        IFS= read -r RECORDED <"$STATE_FILE" || true
+        case "$RECORDED" in /?*) ;; *) RECORDED="" ;; esac
+    fi
+    # check and uninstall find the install where it was put.
+    if [ "$ACTION" != install ] && [ "$PREFIX_SET" = false ] && [ -n "$RECORDED" ]; then
+        HOOK_DIR="$RECORDED"
+    fi
 }
+
+# Is DIR a guard directory written by this installer?
+ours() { [ -n "$1" ] && [ -f "$1/$MARKER" ] && [ ! -L "$1" ]; }
 
 # The user the guard protects: the one who invoked the privilege tool, else us.
 target_user() {
@@ -155,7 +183,7 @@ check_trusted_tools() {
 require_root() {
     [ "$STAGING" = true ] && return 0
     if [ "$(id -u)" -ne 0 ]; then
-        print_error "$ACTION writes to $DEST and needs root."
+        print_error "$ACTION writes to $HOOK_DIR and $DEST and needs root."
         print_info "Run: sudo --preserve-env=HOME $0 $ACTION ${ORIG_ARGS[*]}"
         exit 1
     fi
@@ -192,7 +220,7 @@ make_dir() {
 claim_file() {
     local f="$1"
     [ -e "$f" ] || [ -L "$f" ] || return 0
-    [ -f "$HOOK_DIR/$MARKER" ] && return 0
+    if ours "$HOOK_DIR" || ours "$LEGACY_DIR" || ours "$RECORDED"; then return 0; fi
     if [ "$FORCE" != true ]; then
         print_error "$f exists and was not written by this installer; rerun with --force to replace it (kept as $f.bak)"
         exit 1
@@ -231,12 +259,22 @@ do_install() {
     put_text "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" "$HOOK_DIR/$MARKER"
     put_file "$rendered" "$DEST/managed-settings.json" 644
     put_file "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" 644
+    put_text "$HOOK_DIR" "$STATE_FILE"
+    local old
+    for old in "$LEGACY_DIR" "$RECORDED"; do
+        if [ "$old" != "$HOOK_DIR" ] && ours "$old"; then
+            rm -rf "$old"
+            print_info "Removed the previous install in $old"
+        fi
+    done
 
-    print_success "Guard installed in $DEST (policy: $POLICY)"
+    print_success "Guard installed in $HOOK_DIR (policy: $POLICY; managed policy in $DEST)"
     print_info "Homes protected: ${HOMES[*]}"
     [ "$HOOKS" = user ] && print_warning "User, project and plugin hooks are allowed: a hook planted in a project's .claude/settings.json runs unchecked in the next session"
     local hint="$0 check"
-    [ "$STAGING" = true ] && hint="$hint --staging --dest $DEST"
+    [ "$PREFIX" = /opt/claude-guard ] || hint="$hint --prefix $PREFIX"
+    [ -n "$ROOT" ] && hint="$hint --root $ROOT"
+    [ "$STAGING" = true ] && hint="$hint --staging"
     print_info "Restart running Claude Code sessions; verify with: $hint"
 }
 
@@ -258,6 +296,20 @@ check_owner() {
     esac
 }
 
+# Every directory above the guard: a writable one would let the session swap
+# the guard directory itself.
+check_ancestors() {
+    local d
+    [ "$STAGING" = true ] && return 0
+    d="$(realpath -m "$HOOK_DIR")"
+    [ "$d" = "$HOOK_DIR" ] || problem "$HOOK_DIR resolves to $d (a symlink on the way)"
+    d="$(dirname "$d")"
+    while [ "$d" != / ]; do
+        check_owner "$d"
+        d="$(dirname "$d")"
+    done
+}
+
 # Run an installed hook on PAYLOAD; prints its exit code.
 smoke() {
     local hook="$1" payload="$2" rc=0
@@ -268,8 +320,10 @@ smoke() {
 
 do_check() {
     local f d want got
-    [ -d "$HOOK_DIR" ] || { print_error "No guard installed in $DEST"; exit 1; }
+    [ -d "$HOOK_DIR" ] || { print_error "No guard installed in $HOOK_DIR"; exit 1; }
     for d in "$DEST" "$HOOK_DIR" "$HOOK_DIR/policies"; do check_owner "$d"; done
+    check_ancestors
+    [ -e "$LEGACY_DIR" ] && problem "$LEGACY_DIR is left from a previous install (reinstall to remove it)"
     for f in "${HOOK_FILES[@]}"; do
         check_owner "$HOOK_DIR/$f"
         cmp -s "$REPO_ROOT/hooks/$f" "$HOOK_DIR/$f" || problem "$HOOK_DIR/$f differs from the repo copy (reinstall)"
@@ -278,9 +332,10 @@ do_check() {
         check_owner "$HOOK_DIR/policies/$f"
         cmp -s "$REPO_ROOT/policies/$f" "$HOOK_DIR/policies/$f" || problem "$HOOK_DIR/policies/$f differs from the repo copy (reinstall)"
     done
-    for f in hook-path policy-mode homes managed-settings.json CLAUDE.md; do
+    for f in hook-path policy-mode homes managed-settings.json CLAUDE.md "$STATE_NAME"; do
         case "$f" in hook-path | policy-mode | homes) check_owner "$HOOK_DIR/$f" ;; *) check_owner "$DEST/$f" ;; esac
     done
+    [ "$RECORDED" = "$HOOK_DIR" ] || problem "$STATE_FILE does not name $HOOK_DIR (reinstall)"
     POLICY="$(head -n1 "$HOOK_DIR/policy-mode" 2>/dev/null || echo balanced)"
     grep -q '"DISABLE_AUTOUPDATER"' "$DEST/managed-settings.json" 2>/dev/null && AUTOUPDATE=off
     grep -q '"allowManagedHooksOnly"' "$DEST/managed-settings.json" 2>/dev/null || HOOKS=user
@@ -303,23 +358,27 @@ do_check() {
         problem "file hook does not deny a write to the home"
 
     if [ "$PROBLEMS" -gt 0 ]; then
-        print_error "$PROBLEMS problem(s) in the guard installed in $DEST"
+        print_error "$PROBLEMS problem(s) in the guard installed in $HOOK_DIR"
         exit 1
     fi
-    print_success "Guard in $DEST is intact (policy: $POLICY, guard v$(grep -oE 'GUARD_VERSION=[0-9]+' "$HOOK_DIR/claude-guard-bash.sh" | cut -d= -f2))"
+    print_success "Guard in $HOOK_DIR is intact (policy: $POLICY, guard v$(grep -oE 'GUARD_VERSION=[0-9]+' "$HOOK_DIR/claude-guard-bash.sh" | cut -d= -f2))"
 }
 
 do_uninstall() {
     require_root
-    [ -f "$HOOK_DIR/$MARKER" ] || { print_error "No guard installed by this script in $DEST"; exit 1; }
-    rm -f "$DEST/managed-settings.json" "$DEST/CLAUDE.md"
-    rm -rf "$HOOK_DIR"
+    if ! ours "$HOOK_DIR" && ! ours "$LEGACY_DIR"; then
+        print_error "No guard installed by this script in $HOOK_DIR"
+        exit 1
+    fi
+    rm -f "$DEST/managed-settings.json" "$DEST/CLAUDE.md" "$STATE_FILE"
+    if ours "$HOOK_DIR"; then rm -rf "$HOOK_DIR"; fi
+    if ours "$LEGACY_DIR"; then rm -rf "$LEGACY_DIR"; fi
     local f
     for f in managed-settings.json CLAUDE.md; do
         if [ -f "$DEST/$f.bak" ]; then mv -f "$DEST/$f.bak" "$DEST/$f"; print_info "Restored $DEST/$f from its backup"; fi
     done
     rmdir "$DEST" 2>/dev/null || true
-    print_success "Guard removed from $DEST"
+    print_success "Guard removed from $HOOK_DIR and $DEST"
 }
 
 ORIG_ARGS=("$@")

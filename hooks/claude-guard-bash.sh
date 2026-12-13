@@ -2,9 +2,10 @@
 # claude-guard-bash.sh - Claude Code PreToolUse hook (matcher: Bash).
 #
 # Native security enforcement for Claude Code (claude-guard). install.sh
-# copies this file root-owned to /etc/claude-code/hooks-guard/, where the
-# managed policy wires it; `install.sh check` verifies the installed copy
-# byte for byte against the repo. Edit the repo copy (hooks/) and reinstall.
+# copies this file root-owned to /opt/claude-guard/, and the managed policy
+# (/etc/claude-code/managed-settings.json) wires it from there; `install.sh
+# check` verifies the installed copy byte for byte against the repo. Edit the
+# repo copy (hooks/) and reinstall.
 #
 # Protocol: Claude Code passes tool input as JSON via stdin. Exit 2 + stderr
 # blocks the action (feedback to Claude); exit 0 means no objection and the
@@ -15,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=10
+# CLAUDE_GUARD_VERSION=11
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -353,9 +354,10 @@ PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|
 # ... and, on a host or toolbox install (T-38), the
 # files the user's next login or shell runs (shell startup files, autostart,
 # systemd user units, environment.d, SSH authorized_keys/rc), the Claude Code
-# binaries, the guard itself, and the rootless container storage, whose layers
+# binaries, the guard itself (/opt/claude-guard, /etc/claude-code), and the
+# rootless container storage, whose layers
 # hold the toolbox's /etc (a session could rewrite its managed policy there).
-PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|xsessionrc)([^[:alnum:]_.-]|$)|\.config/(autostart|systemd|environment\.d|fish|bash)([/[:space:]'"'"']|$)|\.ssh/(authorized_keys|rc|config)([^[:alnum:]_.-]|$)|\.local/share/(claude|containers|applications|systemd)([/[:space:]'"'"']|$)|/etc/claude-code([/[:space:]'"'"']|$))'
+PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|xsessionrc)([^[:alnum:]_.-]|$)|\.config/(autostart|systemd|environment\.d|fish|bash)([/[:space:]'"'"']|$)|\.ssh/(authorized_keys|rc|config)([^[:alnum:]_.-]|$)|\.local/share/(claude|containers|applications|systemd)([/[:space:]'"'"']|$)|/etc/claude-code([/[:space:]'"'"']|$)|/opt/claude-guard([/[:space:]'"'"']|$))'
 match "${WRITEV}[^|;&]*${PROTECTED}" && deny
 # Downloads written straight into them (curl -o/-O/--output, wget -O/-P).
 match "(^|[^[:alnum:]_.-])(curl|wget)([[:space:]][^|;&]*)?[[:space:]](-[a-zA-Z]*[oOP]|--output(-document|-dir)?|--directory-prefix)[^|;&]*${PROTECTED}" && deny

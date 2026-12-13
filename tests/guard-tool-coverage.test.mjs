@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { repo, makeReporter } from "./lib/hook-runner.mjs";
 
 const report = makeReporter("guard-tool-coverage");
-const HOOK_DIR = "/etc/claude-code/hooks-guard";
+const HOOK_DIR = "/opt/claude-guard";
 
 const render = (...args) =>
   spawnSync("node", [join(repo, "lib/render-managed-settings.js"), join(repo, "config/managed-settings.json"), ...args], {

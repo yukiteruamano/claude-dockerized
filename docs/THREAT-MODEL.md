@@ -7,7 +7,7 @@ Linux host or inside a toolbox/distrobox container. It consists of:
 
 - two native `PreToolUse` hooks (`hooks/claude-guard-bash.sh`,
   `hooks/claude-guard-file.sh`) and the policy evaluator `hooks/guard-eval.js`
-  with vendored pattern data (`policies/`);
+  with vendored pattern data (`policies/`), installed in `/opt/claude-guard/`;
 - the managed policy `/etc/claude-code/managed-settings.json` (highest
   precedence: hooks, deny/ask rules, pinned startup variables);
 - the session rules `/etc/claude-code/CLAUDE.md`.
@@ -57,7 +57,7 @@ guard was extracted from, so the numbering has holes.
 | T-09 | Tools or input fields not routed through the hooks (`NotebookEdit`, `MultiEdit`, `notebook_path`, `glob`) | mitigated | `guard-tool-coverage`; corpus `notebook-*`, `multiedit-*`, `grep-glob-*` |
 | T-10 | Credential stores missing from the deny rules (`.credentials.json`, `.git-credentials`, `.netrc`, docker/gh/kube/gcloud/aws configs, shell history, `.claude.json`) | mitigated | corpus `*-credentials-*`, `netrc-*`, `docker-config-*`, `gh-hosts-*`, `aws-*`, `shell-history-*`, `claude-json-*` |
 | T-11 | The guard fails open: malformed payload, missing parser/`node`/`timeout`, corrupt policy data, unknown mode, a command slow enough to outlast the hook timeout | mitigated (every failure exits 2; commands over 64 KiB are denied; the evaluator runs under a 15 s deadline; multi-wildcard rules are linear) | `guard-failure-modes`; corpus `empty-policy-mode-file-*`, `remote-override-*` |
-| T-15 | Guard tampering: the installed hooks, policy data or managed policy edited or replaced | mitigated (root-owned install; `install.sh check` compares every file byte for byte, the managed policy with its rendering and the ownership, and runs smoke tests) | `guard-install` |
+| T-15 | Guard tampering: the installed hooks, policy data or managed policy edited or replaced | mitigated (root-owned install in `/opt/claude-guard` and `/etc/claude-code`; Bash writes and the Edit tool are refused in both; `install.sh check` compares every file byte for byte, the managed policy with its rendering, the ownership of the files and of every directory above the guard dir, and runs smoke tests) | `guard-install`; corpus `host-rewrite-guard-*`, `host-rewrite-managed-dir` |
 | T-17 | Scratch directories: a predictable `/tmp` path pre-created by another account, or a symlink out of the scratchpad | mitigated (`/tmp/claude-<uid>` counts only while it is a real directory owned by that uid; writes are judged on the lexical and the resolved path) | corpus `claude-scratchpad-*` |
 | T-19 | Secrets read through the process environment | accepted (the guard denies `env`/`printenv` in command position, `ps e`, `os.environ`/`ENVIRON` dumps and `/proc/*/environ` in any spelling; an interpreter can always read its own environment) | `claude-guard` env-dump cases; corpus `proc-*environ*` |
 | T-20 | Docker escapes when the user can reach a Docker or Podman socket | accepted (the guard denies host-root volumes, `--privileged`, `--cap-add`, host namespaces and unconfined security options, but cannot make a socket safe) | corpus `docker-*` |

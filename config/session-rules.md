@@ -3,7 +3,7 @@
 These rules apply to every session on this machine. They are enforced by the
 managed policy (`/etc/claude-code/managed-settings.json`: permissions, hooks,
 env; root-owned, highest precedence) and the native `PreToolUse` hooks in
-`/etc/claude-code/hooks-guard/`. Do not attempt to weaken or bypass them.
+`/opt/claude-guard/`. Do not attempt to weaken or bypass them.
 
 ## Commands
 
@@ -27,7 +27,8 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   auto memory (`~/.claude/projects/<project>/memory/*.md`). Never
   touch shell startup files (`.bashrc`, `.profile`, …), autostart entries,
   systemd user units, `~/.local/bin`, `~/.local/share/claude`, git hooks or
-  `.git/config`, project `.claude/settings*.json`, or `/etc/claude-code`.
+  `.git/config`, project `.claude/settings*.json`, `/etc/claude-code` or
+  `/opt/claude-guard`.
 
 ## Remote flows (always allowed)
 

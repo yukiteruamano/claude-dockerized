@@ -74,6 +74,7 @@
       "Read(~/.npmrc)",
       "Read(~/.pypirc)",
       "Edit(//etc/claude-code/**)",
+      "Edit(//opt/claude-guard/**)",
       "Edit(~/.bashrc)",
       "Edit(~/.bash_profile)",
       "Edit(~/.profile)",
@@ -97,7 +98,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/etc/claude-code/hooks-guard/claude-guard-bash.sh",
+            "command": "/opt/claude-guard/claude-guard-bash.sh",
             "timeout": 30
           }
         ]
@@ -107,7 +108,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/etc/claude-code/hooks-guard/claude-guard-file.sh",
+            "command": "/opt/claude-guard/claude-guard-file.sh",
             "timeout": 30
           }
         ]

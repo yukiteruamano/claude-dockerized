@@ -23,11 +23,11 @@ bash tests/run-all.sh --verbose       # …and list every documented known gap
 bash tests/run-all.sh --no-skip       # fail instead of skipping a suite that skips itself
 ```
 
-To try a change end to end without touching `/etc`:
+To try a change end to end without touching `/opt` or `/etc`:
 
 ```bash
-./install.sh install --staging --dest /tmp/claude-guard-stage
-./install.sh check --staging --dest /tmp/claude-guard-stage
+./install.sh install --staging --root /tmp/claude-guard-stage
+./install.sh check --staging --root /tmp/claude-guard-stage
 ```
 
 ## Style

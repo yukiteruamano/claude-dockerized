@@ -22,9 +22,10 @@ session changes).
   `/etc/claude-code/managed-settings.json` (highest precedence; project and
   user settings cannot relax them). Only managed hooks run by default.
 - **Root-owned guard.** Hooks, evaluator, policy data, `hook-path`,
-  `policy-mode` and `homes` are installed root-owned in
-  `/etc/claude-code/hooks-guard/`; `./install.sh check` verifies them byte
-  for byte and runs smoke tests.
+  `policy-mode` and `homes` are installed root-owned in `/opt/claude-guard/`
+  (and denied to Bash writes and the Edit tool); `./install.sh check`
+  verifies them byte for byte, their ownership and every directory above
+  them, and runs smoke tests.
 - **Fail-closed hooks.** `PreToolUse` hooks for Bash and every file tool
   block with exit 2 on anything they cannot evaluate, run tools from
   `/usr/bin:/bin` only, and cover secret paths, credential stores,

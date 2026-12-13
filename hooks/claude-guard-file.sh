@@ -3,9 +3,10 @@
 # (matcher: Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep).
 #
 # Native security enforcement for Claude Code (claude-guard). install.sh
-# copies this file root-owned to /etc/claude-code/hooks-guard/, where the
-# managed policy wires it; `install.sh check` verifies the installed copy
-# byte for byte against the repo. Edit the repo copy (hooks/) and reinstall.
+# copies this file root-owned to /opt/claude-guard/, and the managed policy
+# (/etc/claude-code/managed-settings.json) wires it from there; `install.sh
+# check` verifies the installed copy byte for byte against the repo. Edit the
+# repo copy (hooks/) and reinstall.
 #
 # Protocol: JSON via stdin, exit 2 + stderr blocks, exit 0 means no objection.
 # Any other exit is a non-blocking error for Claude Code (the tool still
