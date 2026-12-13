@@ -29,6 +29,13 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   systemd user units, `~/.local/bin`, `~/.local/share/claude`, git hooks or
   `.git/config`, project `.claude/settings*.json`, `/etc/claude-code` or
   `/opt/claude-guard`.
+- gitleaks is installed to catch secrets before they reach git. Before
+  every commit run `gitleaks git --pre-commit --staged --redact`, and before
+  a push `gitleaks git --redact -v`. Always pass `--redact` so a finding
+  never prints the secret. A finding stops the commit: remove the secret; if
+  it was already committed, tell the user it must be rotated (rewriting
+  history is their decision). Never silence a finding (`.gitleaksignore`,
+  `gitleaks:allow`) without the user's confirmation.
 
 ## Remote flows (always allowed)
 

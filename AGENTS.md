@@ -43,6 +43,11 @@ node --check lib/render-managed-settings.js
 uvx --from shellcheck-py shellcheck -x -S warning install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
 bash tests/run-all.sh                           # every suite (Node 22+)
 node tests/claude-guard.test.mjs                # one suite
+
+# Secret scanning (gitleaks, /usr/bin/gitleaks): always --redact so a finding never prints the secret
+gitleaks git --pre-commit --staged --redact     # staged changes, before every commit
+gitleaks dir . --redact                         # working tree, including untracked files
+gitleaks git --redact -v                        # the whole history (before a push or a release)
 ```
 
 CI (`.github/workflows/ci.yml`, actions pinned by SHA) runs syntax checks,
@@ -88,3 +93,10 @@ shellcheck-py shellcheck`.
   `disableAllHooks`. Remote flows (git SSH, registries, remote MCP) stay
   allowed in every mode.
 - **Never commit:** `.env`, `.credentials.json`, `*.pem`, `*.key`, credentials.
+- **Run gitleaks before every commit** (`gitleaks git --pre-commit --staged
+  --redact`) and before a push (`gitleaks git --redact -v`). A finding blocks
+  the commit: remove the secret, and if it was already committed, rotate it
+  and tell the user (rewriting published history is their decision). Never
+  run gitleaks without `--redact`, and never silence a finding with
+  `.gitleaksignore` or a `gitleaks:allow` comment unless the user confirms it
+  is a false positive.
