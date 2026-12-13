@@ -36,7 +36,12 @@
 - **Never widen the write roots.** `CLAUDE_PROJECT_DIR` must be an absolute
   project path (not `/`, the home or an ancestor, a tool or credential dir in
   the home, a system dir); otherwise only `/tmp/claude` is writable. Roots are
-  arrays, never a delimited string [T-03].
+  arrays, never a delimited string [T-03]. The per-user temp root
+  `/tmp/claude-<uid>` (session scratchpad) comes from `id -u`, never from the
+  environment, and counts only while it is a real directory owned by that uid
+  [T-17]; in `~/.claude` only Markdown plan files (`plans/*.md`) and auto
+  memory (`projects/<one segment>/memory/*.md`) are writable, never settings,
+  skills, agents, commands or `CLAUDE.md` [T-05].
 - **`ask` is not `allow`.** The bash hook answers `git push` in any spelling
   (`git -C . push`, `command git push`, `/usr/bin/git push`) with the JSON
   `permissionDecision: "ask"` and exit 0, after every deny check passed,

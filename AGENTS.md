@@ -285,7 +285,7 @@ Migration to the profile layout (`profile_migrate_legacy`): backup first (free-s
 - `hooks/claude-guard-*.sh` (+ `guard-eval.js`) is the guard source of truth; bump `CLAUDE_DOCKERIZED_GUARD_VERSION` when changing its behavior so installs refresh (previous copy backed up to `.bak`)
 - Prefer `policies/allow-patterns.json` or a policy mode over editing the vendored `policies/*.json`
 - In `balanced` mode the guard drops broad, whole-string false positives via the excluded-ID list in `hooks/guard-eval.js`; `strict` keeps them all; `none` keeps only the built-in backstops
-- File-tool writes are confined to the project directory and `/tmp/claude` (the advertised scratch dir) by the file hook; the Claude sandbox is explicitly off (no bubblewrap in the image; the container is the boundary)
+- File-tool writes are confined to the project directory, `/tmp/claude`, the per-user temp root `/tmp/claude-<uid>` (session scratchpad; from `id -u`, only while it is a real directory owned by that uid) and, in `~/.claude`, Markdown plan files (`plans/*.md`) and auto memory (`projects/<one segment>/memory/*.md`) by the file hook (`is_claude_state`; settings, skills, agents, commands and `CLAUDE.md` stay refused); the Claude sandbox is explicitly off (no bubblewrap in the image; the container is the boundary)
 - `disableBypassPermissionsMode: disable` is always set in the managed settings; never set `disableAllHooks`
 - Run as non-root `coder` inside container; the wrapper maps the host user with `--user <host uid>:<host gid>` so no root process runs
 - Use `--rm` for automatic container cleanup; `--network bridge` by default (`setting.network=host` is opt-in, T-06)

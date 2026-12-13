@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_DOCKERIZED_GUARD_VERSION=6
+# CLAUDE_DOCKERIZED_GUARD_VERSION=7
 
 set -u
 
@@ -360,13 +360,57 @@ if [ -z "$PROJECT_PROBLEM" ]; then
     ROOTS+=("$(lexical_path "$CLAUDE_PROJECT_DIR")")
     [ -n "${PROJECT_REAL:-}" ] && ROOTS+=("$PROJECT_REAL")
 fi
+# Claude Code's per-user temp root (/tmp/claude-<uid>: the session scratchpad,
+# where artifacts and other scratch files are written, and task outputs).
+# Taken from the uid, never from the environment (settings `env` could point
+# it anywhere), and only while it is a real directory owned by this user, so
+# another account cannot pre-create it (T-17).
+_uid="$(id -u 2>/dev/null || true)"
+case "$_uid" in
+'' | *[!0-9]*) ;;
+*)
+    _scratch="/tmp/claude-$_uid"
+    if [ -d "$_scratch" ] && [ ! -L "$_scratch" ] &&
+        [ "$(stat -c '%u' "$_scratch" 2>/dev/null)" = "$_uid" ]; then
+        ROOTS+=("$_scratch")
+    fi
+    ;;
+esac
+
+# Claude Code state that its own features write with the file tools: plan
+# mode's plan files (~/.claude/plans/*.md) and auto memory
+# (~/.claude/projects/<project>/memory/*.md). Markdown only, one project
+# segment, nothing else in ~/.claude (settings, skills, agents, commands,
+# CLAUDE.md stay refused: they change what later sessions run, T-03/T-05).
+is_claude_state() {
+    local c="$1" home rest seg
+    case "$c" in *.md) ;; *) return 1 ;; esac
+    for home in "${HOMES[@]}"; do
+        rest="${c#"$home"/.claude/}"
+        [ "$rest" != "$c" ] || continue
+        case "$rest" in
+        plans/*)
+            rest="${rest#plans/}"
+            case "$rest" in */*) ;; ?*) return 0 ;; esac
+            ;;
+        projects/*/memory/*)
+            rest="${rest#projects/}"
+            seg="${rest%%/*}"
+            rest="${rest#"$seg"/memory/}"
+            case "$seg" in '' | . | ..) continue ;; esac
+            case "$rest" in */* | '') ;; *) return 0 ;; esac
+            ;;
+        esac
+    done
+    return 1
+}
 
 is_inside() {
     local c="$1" r
     for r in "${ROOTS[@]}"; do
         if [ "$c" = "$r" ] || [[ "$c" == "$r/"* ]]; then return 0; fi
     done
-    return 1
+    is_claude_state "$c"
 }
 
 deny_outside() {

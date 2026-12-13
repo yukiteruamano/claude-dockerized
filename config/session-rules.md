@@ -51,8 +51,10 @@ commit messages, heredocs and `grep` patterns. Keep that in mind:
 
 - Never write the word `sudo` in any command, commit message or
   `grep` pattern; the built-in backstop matches it anywhere. Say "privilege escalation" instead.
-- Writable locations are the project directory and `/tmp/claude`. Any other
-  path (`~/.config`, `/etc`, `/tmp` outside that folder, …) is denied. Change
+- Writable locations are the project directory, `/tmp/claude`, the session
+  scratchpad (`/tmp/claude-<uid>/…`), plan files (`~/.claude/plans/*.md`) and
+  auto memory (`~/.claude/projects/<project>/memory/*.md`). Any other path
+  (`~/.config`, `/etc`, other `/tmp` paths, the rest of `~/.claude`, …) is denied. Change
   the wrapper config from the host (e.g. `claude-dockerized config edit`).
 - Never read or print secret files. Avoid dumping the environment: it carries
   provider credentials from the secrets file (printing it is not blocked).

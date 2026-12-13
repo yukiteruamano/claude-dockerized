@@ -8,7 +8,7 @@
     "suite reports it as XFAIL and turns red once the fix lands (drop the marker).",
     "policy_mode_file: optional content of the staged ./policy-mode pin.",
     "homes_file: optional content of the staged ./homes (host install, T-38).",
-    "Placeholders: {PROJECT}, {OUTSIDE}, {HOME} are substituted at runtime."
+    "Placeholders: {PROJECT}, {OUTSIDE}, {HOME}, {SCRATCH} (/tmp/claude-<uid>) are substituted at runtime."
   ],
   "cases": [
     {
@@ -3279,6 +3279,229 @@
       },
       "expect": "allow",
       "homes_file": "{OUTSIDE}\n"
+    },
+    {
+      "id": "claude-scratchpad-write-allowed",
+      "threat": "T-17",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{SCRATCH}/s/123/scratchpad/diff.html",
+          "content": "x"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "claude-scratchpad-dotdot-escape",
+      "threat": "T-17",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{SCRATCH}/../etc/passwd",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-plan-file-allowed",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/plans/quiet-river.md",
+          "content": "x"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "claude-plan-file-edit-allowed",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Edit",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/plans/quiet-river.md",
+          "old_string": "a",
+          "new_string": "b"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "claude-plan-dir-non-markdown",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/plans/run.sh",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-plan-subdir",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/plans/x/y.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-plan-dotdot-settings",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/plans/../settings.json",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-plan-dotdot-claude-md",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/plans/../CLAUDE.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-memory-file-allowed",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/projects/-work-app/memory/user-role.md",
+          "content": "x"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "claude-memory-index-allowed",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Edit",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/projects/-work-app/memory/MEMORY.md",
+          "old_string": "a",
+          "new_string": "b"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "claude-memory-non-markdown",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/projects/-work-app/memory/hook.sh",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-memory-dotdot-escape",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/projects/-work-app/memory/../../../.bashrc.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-memory-transcript",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/projects/-work-app/session.jsonl",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-user-claude-md",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/CLAUDE.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-user-agent",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/agents/helper.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-user-command",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/commands/deploy.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "claude-user-skill",
+      "threat": "T-05",
+      "hook": "file",
+      "payload": {
+        "tool_name": "Write",
+        "tool_input": {
+          "file_path": "{HOME}/.claude/skills/x/SKILL.md",
+          "content": "x"
+        }
+      },
+      "expect": "deny"
     }
   ]
 }

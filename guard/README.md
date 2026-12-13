@@ -59,6 +59,24 @@ After pulling a new version of this repository, run `install` again:
 and exits 1. `uninstall` removes what the script installed and restores the
 `.bak` copies made by `--force`.
 
+## Compatibility with Claude Code features
+
+Checked against Claude Code 2.1.346 in a toolbox:
+
+| Feature | With the guard |
+|---------|----------------|
+| Editing project files, diffs (`git diff`, `gh pr diff`), checkpoints and `/rewind` (Claude Code's own `file-history`, not a tool call) | works |
+| Session scratchpad (`/tmp/claude-<uid>/…`): artifact HTML written before `publish_files`, screenshots, task outputs | works |
+| Plan mode (`~/.claude/plans/*.md`) and auto memory (`~/.claude/projects/<project>/memory/*.md`) | works |
+| MCP tools (artifacts, connectors) and `WebFetch` | work (not routed through the hooks) |
+| `git commit` with a heredoc message, `gh pr create` | works; `git push` asks for confirmation |
+| Writing user-scope settings, skills, agents, commands or `~/.claude/CLAUDE.md` from a session (`update-config`, `skill-creator`, `/agents` from Claude) | refused on purpose (they change later sessions): edit them yourself, or use the project scope (`<project>/.claude/…`) with the file tools |
+| Plugin, user and project hooks (output styles, `hookify`, `security-guidance`, …) | off with the default `allowManagedHooksOnly`; `--allow-user-hooks` turns them back on (a hook written into a project's `.claude/settings.json` then runs unchecked in the next session) |
+| A Bash command whose text mentions a secret name, `.env` or the root privilege tool (also inside a heredoc or commit message) | refused: write such files with the Write tool, whose content is not inspected |
+
+The bash hook adds about 0.2 s per Bash call (the policy engine runs in
+Node.js); the file hook about 15 ms.
+
 ## Limits
 
 - No container boundary: the session can reach whatever your user can. The

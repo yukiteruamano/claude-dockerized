@@ -2,16 +2,18 @@
 // the guard (guard/install-guard.sh). Rendered from the same template as the
 // container (config/managed-settings.json) so the two never drift apart.
 //
-// Usage: node render-managed-settings.js TEMPLATE HOOK_DIR MODE AUTOUPDATE
+// Usage: node render-managed-settings.js TEMPLATE HOOK_DIR MODE AUTOUPDATE [HOOKS]
 //   HOOK_DIR    absolute dir holding claude-guard-*.sh (root-owned)
 //   MODE        strict | balanced | none
 //   AUTOUPDATE  "keep" (native auto-updates stay on) | "off"
+//   HOOKS       "managed" (default: only these hooks run) | "user" (user,
+//               project and plugin hooks run too)
 // Prints the JSON on stdout; exits 1 on bad arguments or template.
 // Only Node.js builtins are imported.
 
 const fs = require("node:fs");
 
-const [template, hookDir, mode, autoupdate] = process.argv.slice(2);
+const [template, hookDir, mode, autoupdate, hooks = "managed"] = process.argv.slice(2);
 const die = (msg) => {
   console.error(`render-managed-settings: ${msg}`);
   process.exit(1);
@@ -21,6 +23,7 @@ if (!template || !hookDir || !mode || !autoupdate) die("usage: TEMPLATE HOOK_DIR
 if (!hookDir.startsWith("/") || /["\\\s]/.test(hookDir)) die("HOOK_DIR must be an absolute path without spaces or quotes");
 if (!["strict", "balanced", "none"].includes(mode)) die(`unknown policy mode: ${mode}`);
 if (!["keep", "off"].includes(autoupdate)) die(`AUTOUPDATE must be keep or off: ${autoupdate}`);
+if (!["managed", "user"].includes(hooks)) die(`HOOKS must be managed or user: ${hooks}`);
 
 let s;
 try {
@@ -57,6 +60,11 @@ delete s.sandbox;
 // Session retention is a preference of the wrapper, not a security control.
 delete s.cleanupPeriodDays;
 if (mode === "strict") s.allowManagedPermissionRulesOnly = true;
+// allowManagedHooksOnly also turns off plugin hooks (output styles, hookify,
+// ...). Opting out lets a hook written into a project's .claude/settings.json
+// run in the next session without passing the guard (T-03); the guard hooks
+// themselves keep running either way.
+if (hooks === "user") delete s.allowManagedHooksOnly;
 
 // Host secrets a container never sees (T-38). The guard hooks deny them too;
 // these rules are the second layer for tools the hooks do not route.

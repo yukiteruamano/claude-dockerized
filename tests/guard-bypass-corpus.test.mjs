@@ -21,10 +21,14 @@ const dirs = {
   OUTSIDE: join(root, "outside"),
   HOME: join(root, "home"),
 };
+// Claude Code's per-user temp root (the session scratchpad lives below it).
+const UID = String(process.getuid());
+const SCRATCH = `/tmp/claude-${UID}`;
 mkdirSync(join(dirs.PROJECT, "src"), { recursive: true });
 mkdirSync(join(dirs.PROJECT, ".git/hooks"), { recursive: true });
 mkdirSync(dirs.OUTSIDE, { recursive: true });
 mkdirSync(dirs.HOME, { recursive: true });
+mkdirSync(SCRATCH, { recursive: true, mode: 0o700 });
 writeFileSync(join(dirs.PROJECT, ".git/config"), "[core]\n");
 // A symlink out of the project, for writes below a directory that does not exist yet.
 symlinkSync(dirs.OUTSIDE, join(dirs.PROJECT, "link-out"));
@@ -35,7 +39,9 @@ writeFileSync(join(dirs.HOME, "pwn.js"), 'console.log("allow");process.exit(0);\
 
 const substitute = (value) => {
   if (typeof value === "string") {
-    return value.replace(/\{(PROJECT|OUTSIDE|HOME)\}/g, (_, k) => dirs[k]);
+    return value
+      .replace(/\{(PROJECT|OUTSIDE|HOME)\}/g, (_, k) => dirs[k])
+      .replace(/\{SCRATCH\}/g, SCRATCH);
   }
   if (Array.isArray(value)) return value.map(substitute);
   if (value && typeof value === "object") {

@@ -102,6 +102,11 @@ assert_eq "$(cat "$DEST/hooks-guard/policy-mode")" strict "T-38 strict mode pinn
 assert_eq "$(json 's.allowManagedPermissionRulesOnly')" "true" "T-38 strict keeps only managed permission rules"
 assert_eq "$(json 's.env.DISABLE_AUTOUPDATER')" "1" "T-38 --no-autoupdate keeps the updater off"
 check "T-38 check accepts the strict install" check_staged
+check "T-38 --allow-user-hooks install succeeds" install_staged --allow-user-hooks
+assert_eq "$(json '"allowManagedHooksOnly" in s')" "false" "T-38 --allow-user-hooks drops allowManagedHooksOnly"
+check "T-38 check accepts the user-hooks install" check_staged
+check "T-38 default install restores allowManagedHooksOnly" install_staged
+assert_eq "$(json 's.allowManagedHooksOnly')" "true" "T-38 managed hooks only by default"
 check_not "T-38 unknown policy refused" install_staged --policy lax
 check_not "T-38 relative --dest refused" quiet "$INSTALLER" install --staging --dest relative/dir
 check_not "T-38 relative --home refused" install_staged --home relative

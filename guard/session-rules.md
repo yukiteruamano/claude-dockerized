@@ -22,7 +22,9 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   GnuPG private keys, credential stores (`.credentials.json`,
   `.git-credentials`, `.netrc`, docker/gh/kube/gcloud/aws configs), the
   desktop keyring, `pass` and browser profiles.
-- Only modify files inside the project directory and `/tmp/claude`. Never
+- Only modify files inside the project directory, `/tmp/claude`, the session
+  scratchpad (`/tmp/claude-<uid>/…`), plan files (`~/.claude/plans/*.md`) and
+  auto memory (`~/.claude/projects/<project>/memory/*.md`). Never
   touch shell startup files (`.bashrc`, `.profile`, …), autostart entries,
   systemd user units, `~/.local/bin`, `~/.local/share/claude`, git hooks or
   `.git/config`, project `.claude/settings*.json`, or `/etc/claude-code`.

@@ -18,6 +18,8 @@ set -e # Exit on first error
 #                      default: $HOME and the user's passwd home (in a toolbox
 #                      they differ and both are reachable)
 #   --no-autoupdate    keep DISABLE_AUTOUPDATER=1 (default: native updates on)
+#   --allow-user-hooks let user, project and plugin hooks run too (default:
+#                      only the guard's managed hooks; see guard/README.md)
 #   --force            replace a managed-settings.json/CLAUDE.md not written
 #                      by this installer (the previous copy is kept as .bak)
 #   --dest DIR         install somewhere else than /etc/claude-code
@@ -42,12 +44,13 @@ TRUSTED_PATH="/usr/bin:/bin"
 ACTION=install
 POLICY=balanced
 AUTOUPDATE=keep
+HOOKS=managed
 FORCE=false
 STAGING=false
 DEST=/etc/claude-code
 EXTRA_HOMES=()
 
-usage() { sed -n '4,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '4,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 parse_args() {
     while [ $# -gt 0 ]; do
@@ -65,6 +68,7 @@ parse_args() {
             shift
             ;;
         --no-autoupdate) AUTOUPDATE=off ;;
+        --allow-user-hooks) HOOKS=user ;;
         --force) FORCE=true ;;
         --dest)
             [ $# -ge 2 ] || { print_error "--dest needs a directory"; exit 1; }
@@ -197,7 +201,7 @@ claim_file() {
 }
 
 render_settings() {
-    node "$GUARD_DIR/render-managed-settings.js" "$REPO_ROOT/config/managed-settings.json" "$HOOK_DIR" "$POLICY" "$AUTOUPDATE"
+    node "$GUARD_DIR/render-managed-settings.js" "$REPO_ROOT/config/managed-settings.json" "$HOOK_DIR" "$POLICY" "$AUTOUPDATE" "$HOOKS"
 }
 
 do_install() {
@@ -229,6 +233,7 @@ do_install() {
 
     print_success "Guard installed in $DEST (policy: $POLICY)"
     print_info "Homes protected: ${HOMES[*]}"
+    [ "$HOOKS" = user ] && print_warning "User, project and plugin hooks are allowed: a hook planted in a project's .claude/settings.json runs unchecked in the next session"
     local hint="$0 check"
     [ "$STAGING" = true ] && hint="$hint --staging --dest $DEST"
     print_info "Restart running Claude Code sessions; verify with: $hint"
@@ -277,6 +282,7 @@ do_check() {
     done
     POLICY="$(head -n1 "$HOOK_DIR/policy-mode" 2>/dev/null || echo balanced)"
     grep -q '"DISABLE_AUTOUPDATER"' "$DEST/managed-settings.json" 2>/dev/null && AUTOUPDATE=off
+    grep -q '"allowManagedHooksOnly"' "$DEST/managed-settings.json" 2>/dev/null || HOOKS=user
     want="$(render_settings)" || problem "cannot render the managed policy"
     got="$(cat "$DEST/managed-settings.json" 2>/dev/null)"
     [ "$want" = "$got" ] || problem "$DEST/managed-settings.json differs from the rendered policy (reinstall)"
