@@ -18,13 +18,14 @@ CI runs all of these; you can run them locally:
 ```bash
 # 1. Syntax
 bash -n bin/claude-dockerized install.sh run-simple.sh entrypoint.sh
-for f in lib/*.sh completions/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
+for f in lib/*.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
 node --check hooks/guard-eval.js
+node --check guard/render-managed-settings.js
 
 # 2. ShellCheck (any of these)
-shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh
+shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh
 # …or without a local install:
-uvx --from shellcheck-py shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh
+uvx --from shellcheck-py shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh
 docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable -x -S warning bin/claude-dockerized lib/*.sh hooks/*.sh
 
 # 3. Dockerfile

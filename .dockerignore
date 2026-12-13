@@ -18,6 +18,7 @@ examples/
 hooks/
 policies/
 config/
+guard/
 tests/
 .github/
 

@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_DOCKERIZED_GUARD_VERSION=5
+# CLAUDE_DOCKERIZED_GUARD_VERSION=6
 
 set -u
 
@@ -189,6 +189,9 @@ lexical_path() {
 # Credential stores (T-10): OAuth store, git/pypi creds, netrc, docker/gh/kube/gcloud.
 # Case-insensitive (grep -i below): SERVER.KEY or .PEM exports are the same secrets.
 DENY_RE='(^|/)\.env(\.([^e]|$)|$)|(^|/)\.env\..*|\.pem$|\.key$|(^|/)auth\.json$|(^|/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|/)\.ssh(/|$)''|(^|/)\.npmrc$|(^|/)\.mcp-auth(/|$)|(^|/)\.?credentials(\.|$)|(^|/)private-keys-v1\.d(/|$)|(^|/)\.gitconfig$|(^|/)\.(netrc|git-credentials|pypirc)$|(^|/)\.docker/config\.json$|(^|/)gh/hosts\.yml$|(^|/)\.kube/config$|(^|/)\.config/gcloud(/|$)|(^|/)\.envrc$|(^|/)\.pgpass$|(^|/)\.aws(/|$)|\.(p12|pfx|jks)$|(^|/)\.(bash|zsh)_history$|(^|/)\.claude\.json$|^/proc/.*/environ$'
+# Desktop secret stores of a host or toolbox install (T-38): the login keyring,
+# pass, browser profiles (saved logins, cookies, key databases).
+DENY_RE="$DENY_RE"'|(^|/)\.local/share/keyrings(/|$)|(^|/)\.password-store(/|$)|(^|/)\.mozilla(/|$)|(^|/)\.config/(google-chrome|chromium|BraveSoftware|microsoft-edge|vivaldi|opera)(/|$)'
 
 check_deny_read() {
     local p="$1" base="${1##*/}"
@@ -226,6 +229,16 @@ case "${HOME:-}" in
 /home/coder | "") ;;
 /*) HOMES=("$HOME" /home/coder) ;;
 esac
+# ./homes (root-owned next to the hook, written by guard/install-guard.sh; T-38)
+# lists more homes, one absolute path per line: in a toolbox $HOME is the
+# toolbox's own home while the real one stays mounted and reachable.
+if [ -r "$HOOK_DIR/homes" ]; then
+    while IFS= read -r _home || [ -n "$_home" ]; do
+        case "$_home" in
+        /?*) HOMES+=("${_home%/}") ;;
+        esac
+    done <"$HOOK_DIR/homes"
+fi
 
 # Print every absolute spelling of a path, one per line: "~", "~/x", "~user/x"
 # and a leading $HOME/${HOME} are expanded, other relative paths are joined to
@@ -317,7 +330,7 @@ search_root_too_broad() {
     for home in "${HOMES[@]}"; do
         # the home itself and every ancestor of it
         if [ "$p" = "$home" ] || [[ "$home" == "${p%/}/"* ]]; then return 0; fi
-        for d in .claude .config .aws .kube .docker .gnupg .mcp-auth .ssh; do
+        for d in .claude .config .aws .kube .docker .gnupg .mcp-auth .ssh .local .local/share .mozilla .password-store; do
             [ "$p" = "$home/$d" ] && return 0
         done
     done

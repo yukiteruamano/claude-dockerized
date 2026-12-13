@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_DOCKERIZED_GUARD_VERSION=8
+# CLAUDE_DOCKERIZED_GUARD_VERSION=9
 #
 # Policy modes (./policy-mode, written by the wrapper next to this hook on the
 # read-only mount; CLAUDE_DOCKERIZED_POLICY is only a fallback because project
@@ -256,6 +256,24 @@ match "${DOCKER}"'--mount[^|;&]*(source|src)[[:space:]]*=[[:space:]]*/[/.]*([[:s
 match "${DOCKER}"'--cap-add([=[:space:]]|$)' && deny
 match "${DOCKER}"'--(pid|userns|ipc|uts|cgroupns)[=[:space:]]+["'"'"']?host' && deny
 match "${DOCKER}"'--security-opt[=[:space:]]+["'"'"']?[^[:space:]]*(unconfined|label[=:]disable)' && deny
+# Host and toolbox installs (guard/install-guard.sh, T-38). Leaving the
+# toolbox for the host session, other privilege tools, persistence through the
+# user's service manager or cron, and the desktop secret stores. None of these
+# exist in the claude-dockerized image, so they cost nothing there.
+match '(^|[^[:alnum:]_.-])(flatpak-spawn|host-spawn|distrobox-host-exec|nsenter)([^[:alnum:]_-]|$)' && deny
+match '(^|[;&|(`{!]|\$\()[[:space:]]*(pkexec|doas|run0|su)([[:space:]]|$)' && deny
+match '(^|[^[:alnum:]_.-])systemd-run([^[:alnum:]_-]|$)' && deny
+match '(^|[^[:alnum:]_.-])systemctl[[:space:]][^|;&]*--user[^|;&]*[[:space:]](enable|reenable|start|restart|reload|link|edit|preset|unmask|daemon-reload|import-environment|set-environment|revert)([^[:alnum:]_-]|$)' && deny
+match '(^|[^[:alnum:]_.-])systemctl([[:space:]][^|;&]*)?[[:space:]](enable|reenable|start|restart|reload|link|edit|preset|unmask|daemon-reload|import-environment|set-environment|revert)[^|;&]*--user([^[:alnum:]_-]|$)' && deny
+if match '(^|[^[:alnum:]_.-])crontab([^[:alnum:]_-]|$)'; then
+    # Listing stays allowed; installing (crontab FILE, crontab -, -e, -r) not.
+    match '(^|[^[:alnum:]_.-])crontab[[:space:]]+-l([[:space:];&|)]|$)' || deny
+fi
+match '(^|[;&|(`{!]|\$\()[[:space:]]*(at|batch)[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*(now|noon|midnight|teatime|tomorrow|[0-9]{1,2}(:[0-9]{2})?([ap]m)?)([^[:alnum:]_]|$)' && deny
+match '(^|[^[:alnum:]_.-])secret-tool[[:space:]]+(lookup|search|store|clear)([^[:alnum:]_-]|$)' && deny
+match '(^|[^[:alnum:]_.-])(kwallet-query|kwalletcli|gnome-keyring-daemon)([^[:alnum:]_-]|$)' && deny
+match '(^|[;&|(`{!]|\$\()[[:space:]]*pass[[:space:]]+(show|-c|--clip|ls|find|grep|git|otp|insert|edit|generate)([^[:alnum:]_-]|$)' && deny
+match '\.local/share/keyrings([/[:space:]"'"'"';|&]|$)|\.password-store([/[:space:]"'"'"';|&]|$)|\.mozilla/firefox|\.config/(google-chrome|chromium|BraveSoftware|microsoft-edge|vivaldi|opera)([/[:space:]"'"'"';|&]|$)' && deny
 # secret path references (any program)
 match '(^|[/[:space:]"'"'"'=:(])auth\.json([[:space:]"'"'"'/):;,]|$)' && deny
 match '(^|[/[:space:]"'"'"'=:(.-])credentials([[:space:]"'"'"'/.=:;,]|$)' && deny
@@ -333,7 +351,13 @@ fi
 # git hooks/config, project and user Claude settings, ~/.local/bin, skills. The
 # Edit deny rules do not cover Bash, so redirects and write verbs are matched here.
 WRITEV='(>>?|(^|[^[:alnum:]_.-])(tee|cp|mv|ln|install|truncate|touch|chmod|chown|rm|dd|rsync|sed[[:space:]]+-[a-zA-Z]*i[^|;&]*)[[:space:]])'
-PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings(\.local)?\.json|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$))'
+PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings(\.local)?\.json|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$)'
+# ... and, on a host or toolbox install (guard/install-guard.sh, T-38), the
+# files the user's next login or shell runs (shell startup files, autostart,
+# systemd user units, environment.d, SSH authorized_keys/rc), the Claude Code
+# binaries, the guard itself, and the rootless container storage, whose layers
+# hold the toolbox's /etc (a session could rewrite its managed policy there).
+PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|xsessionrc)([^[:alnum:]_.-]|$)|\.config/(autostart|systemd|environment\.d|fish|bash)([/[:space:]'"'"']|$)|\.ssh/(authorized_keys|rc|config)([^[:alnum:]_.-]|$)|\.local/share/(claude|containers|applications|systemd)([/[:space:]'"'"']|$)|/etc/claude-code([/[:space:]'"'"']|$))'
 match "${WRITEV}[^|;&]*${PROTECTED}" && deny
 # Downloads written straight into them (curl -o/-O/--output, wget -O/-P).
 match "(^|[^[:alnum:]_.-])(curl|wget)([[:space:]][^|;&]*)?[[:space:]](-[a-zA-Z]*[oOP]|--output(-document|-dir)?|--directory-prefix)[^|;&]*${PROTECTED}" && deny

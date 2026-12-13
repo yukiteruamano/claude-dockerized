@@ -80,6 +80,7 @@ reduces noise and blocks the obvious.
 |---------|--------|-------------|
 | `config sync --check` compares hooks, evaluator and deny sets byte for byte (repo → install → mirror) and the managed policy with its template; `sync` restores (with `.bak`) | T-15 | `wrapper-args` |
 | Private 0700 `TMPDIR`; atomic settings writes | T-17 | `config-parse` |
+| Standalone guard: hooks, policy data and managed policy installed root-owned in `/etc/claude-code`, verified byte for byte by `install-guard.sh check`; `./homes` adds the real home; host persistence paths, escapes, user services and desktop secret stores denied | T-38 | `guard-install`, `guard-bypass-corpus` |
 | Host writes into the generated home never follow a symlink (staged in `$CCODE_HOME/.wrapper-tmp`, renamed into place); only regular files are read; settings backups in `$CONFIG_DIR/backups/user-settings` | T-37 | `wrapper-dryrun`, `wrapper-args` |
 | A session refuses to start while the hooks-guard mirror is incomplete, or while the global config or the active overlay was refused for control bytes | T-11, T-34 | `wrapper-dryrun`, `profiles` |
 | Session integrity report + JSONL audit log (default on) after every container entry point; fingerprints submodule and worktree git config/hooks | T-01, T-05 | `integrity`, `wrapper-dryrun` |

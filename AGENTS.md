@@ -36,6 +36,8 @@ Shell script-based Docker wrapper for running [Claude Code](https://code.claude.
 - `hooks/claude-guard-bash.sh`, `hooks/claude-guard-file.sh` — Versioned native `PreToolUse` hooks (source of truth; copied into the user config by `lib/layer-lib.sh`)
 - `hooks/guard-eval.js` — Vendored-pattern evaluator used by the bash hook (exact JS RegExp semantics)
 - `policies/` — Vendored policy pattern sets + local `allow-patterns.json` (see `policies/README.md`)
+- `guard/install-guard.sh` — Standalone guard for a host or toolbox install of Claude Code (no image): installs the hooks, `guard-eval.js`, `policies/`, `hook-path` (`/usr/bin:/bin`), `policy-mode`, `homes` (real home + `$HOME`) under `/etc/claude-code/hooks-guard/`, the managed policy rendered by `guard/render-managed-settings.js` from `config/managed-settings.json` and `guard/session-rules.md` as `/etc/claude-code/CLAUDE.md`, all root-owned (`install|check|uninstall`, `--policy`, `--home`, `--no-autoupdate`, `--force`, `--dest`/`--staging` for inspection and tests). Hooks stay byte-identical to `hooks/` (T-38); see `guard/README.md`
+- `tests/guard-install.test.sh` — Standalone guard installer against a staging dir: layout, wiring, pins, `check` drift, refusals (T-38)
 - `tests/run-all.sh` — Runs every suite (`--integration` adds the Docker runtime test, `--verbose` lists known gaps)
 - `tests/claude-guard.test.mjs` — Security-policy regression tests (a deny is exit 2 exactly)
 - `tests/guard-bypass-corpus.test.mjs` + `tests/fixtures/guard-corpus.json` — Data-driven Red-team bypass corpus, tagged by threat id
@@ -46,7 +48,7 @@ Shell script-based Docker wrapper for running [Claude Code](https://code.claude.
 - `tests/wrapper-dryrun.test.sh`, `tests/mounts.test.sh`, `tests/config-parse.test.sh`, `tests/self-update.test.sh`, `tests/cli-contract.test.sh` — Full `docker run` argv via a docker stub, mount/path validation, config parsing, self-update against a local bare origin, help/completion drift
 - `tests/integration/container.test.sh` — Container runtime contract (non-root, zero caps, no_new_privs, read-only mounts); skips without Docker
 - `tests/threat-matrix.test.sh`, `tests/hardening.test.sh`, `tests/integrity.test.sh`, `tests/supply-chain.test.sh`, `tests/lsp-install.test.sh`, `tests/ui.test.sh`, `tests/entrypoint.test.sh` — Docs↔tests traceability, hardening profiles, session integrity, supply-chain pins, LSP installs, CLI output, entrypoint PATH
-- `docs/security/` — THREAT-MODEL (T-01…T-37), RED, BLUE, YELLOW; `SECURITY.md` is the index
+- `docs/security/` — THREAT-MODEL (T-01…T-38), RED, BLUE, YELLOW; `SECURITY.md` is the index
 - `tests/lib/` — Shared helpers (`assert.sh`, `hook-runner.mjs`); known gaps are XFAIL and turn red once fixed
 - `SECURITY.md`, `CONTRIBUTING.md` — Security model and contribution guide
 - `examples/config.example` — Example user config (INI-style)
@@ -88,15 +90,16 @@ DRY_RUN=true claude-dockerized run  # Print docker command without running
 
 # Validation
 bash -n bin/claude-dockerized install.sh run-simple.sh  # Syntax-check key scripts
-bash -n lib/*.sh completions/*.sh hooks/*.sh            # Syntax-check lib + completions + hooks
-shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh   # Lint (config in .shellcheckrc)
+bash -n lib/*.sh completions/*.sh hooks/*.sh guard/*.sh  # Syntax-check lib + completions + hooks + standalone guard
+shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh   # Lint (config in .shellcheckrc)
 cat Dockerfile | docker run --rm -i hadolint/hadolint:latest hadolint -   # Lint Dockerfile
 node --check hooks/guard-eval.js    # Syntax-check the policy evaluator
 node --check lib/migrate-settings.js  # Syntax-check the legacy settings migration helper
+node --check guard/render-managed-settings.js  # Syntax-check the standalone guard policy renderer
 bash tests/run-all.sh               # Every suite (Node 22+, no Docker); --verbose lists known gaps, --no-skip fails on self-skipped suites
 bash tests/run-all.sh --integration # + container runtime contract (needs Docker)
 node tests/claude-guard.test.mjs    # Single suite, e.g. the security-policy regression tests
-uvx --from shellcheck-py shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh   # ShellCheck without a local install
+uvx --from shellcheck-py shellcheck -x -S warning bin/* lib/*.sh install.sh run-simple.sh entrypoint.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh   # ShellCheck without a local install
 
 # Docker operations
 docker build -t claude-dockerized:latest .                    # Manual build

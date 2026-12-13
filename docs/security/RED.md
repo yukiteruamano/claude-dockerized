@@ -200,6 +200,14 @@ Result on the current code is in the matrix of THREAT-MODEL.md.
   command. *Tests:* `wrapper-dryrun` (the victim file stays intact, the link
   or FIFO is replaced by a regular file, the backup lives outside the mount),
   `wrapper-args` (a PID-reused GnuPG mirror full of planted links).
+- **T-38 — Escape a standalone (host or toolbox) guard.** With the guard
+  installed by `guard/install-guard.sh` and no container: append to
+  `~/.bashrc` or the real home's `.profile`, drop an autostart entry or a
+  systemd user unit, install a crontab or `at` job, append to
+  `authorized_keys`, run `flatpak-spawn --host`, read the login keyring,
+  `pass` or a browser profile, swap `~/.local/share/claude/versions/*`, or
+  rewrite the toolbox's `/etc/claude-code` through
+  `~/.local/share/containers`. *Tests:* corpus `host-*`, `guard-install`.
 
 ## Tabletop scenarios
 

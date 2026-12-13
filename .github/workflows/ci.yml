@@ -29,7 +29,7 @@ jobs:
       - name: Syntax check
         run: |
           bash -n bin/claude-dockerized install.sh run-simple.sh
-          for f in lib/*.sh completions/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh; do
+          for f in lib/*.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh; do
             bash -n "$f"
           done
 
@@ -73,6 +73,7 @@ jobs:
           node --check hooks/guard-eval.js
           node --check lib/migrate-settings.js
           node --check lib/merge-allow-patterns.js
+          node --check guard/render-managed-settings.js
           for f in tests/*.mjs tests/lib/*.mjs; do node --check "$f"; done
 
       - name: All suites (guard, corpus, wrapper, mounts, config, update, CLI)

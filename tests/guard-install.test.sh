@@ -1,0 +1,130 @@
+#!/bin/bash
+# Standalone guard install (guard/install-guard.sh, T-38): the guard is
+# installed into a staging managed dir, wired to the installed hooks, pinned
+# to the trusted tool path, policy mode and extra homes; `check` verifies it
+# and reports drift; install refuses foreign managed files and non-root runs.
+#
+# Usage: bash tests/guard-install.test.sh
+# shellcheck disable=SC2317  # helpers run via check
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+T_SUITE="guard-install"
+# shellcheck source=tests/lib/assert.sh
+source "$SCRIPT_DIR/lib/assert.sh"
+
+INSTALLER="$REPO_DIR/guard/install-guard.sh"
+TMP="$(t_tmpdir)"
+trap 'rm -rf "$TMP"' EXIT
+export NO_COLOR=1
+
+for tool in node timeout; do
+    if ! PATH=/usr/bin:/bin command -v "$tool" >/dev/null 2>&1; then
+        echo "guard-install: skipped ($tool not in /usr/bin:/bin)"
+        exit 0
+    fi
+done
+
+DEST="$TMP/etc-claude-code"
+FAKE_HOME="$TMP/toolbox-home"
+REAL_HOME="$TMP/real-home"
+mkdir -p "$FAKE_HOME" "$REAL_HOME"
+
+install_staged() { HOME="$FAKE_HOME" "$INSTALLER" install --staging --dest "$DEST" --home "$REAL_HOME" "$@" >/dev/null 2>&1; }
+check_output() { HOME="$FAKE_HOME" "$INSTALLER" check --staging --dest "$DEST" 2>&1; }
+check_staged() { check_output >/dev/null; }
+quiet() { "$@" >/dev/null 2>&1; }
+json() { node -e "const s=require(process.argv[1]);console.log($1)" "$DEST/managed-settings.json"; }
+
+# --- install --------------------------------------------------------------
+check "T-38 staged install succeeds" install_staged
+for f in claude-guard-bash.sh claude-guard-file.sh guard-eval.js; do
+    check "T-38 $f is installed byte for byte" cmp -s "$REPO_DIR/hooks/$f" "$DEST/hooks-guard/$f"
+done
+for f in unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION; do
+    check "T-38 policies/$f is installed byte for byte" cmp -s "$REPO_DIR/policies/$f" "$DEST/hooks-guard/policies/$f"
+done
+check "T-38 hooks are executable" test -x "$DEST/hooks-guard/claude-guard-bash.sh"
+assert_eq "$(cat "$DEST/hooks-guard/hook-path")" "/usr/bin:/bin" "T-38 hook-path pins the system tool path"
+assert_eq "$(cat "$DEST/hooks-guard/policy-mode")" "balanced" "T-38 default policy mode"
+homes="$(cat "$DEST/hooks-guard/homes")"
+check "T-38 homes lists the toolbox home" has_line "$(realpath "$FAKE_HOME")" "$homes"
+check "T-38 homes lists the --home directory" has_line "$(realpath "$REAL_HOME")" "$homes"
+check "T-38 session rules installed" cmp -s "$REPO_DIR/guard/session-rules.md" "$DEST/CLAUDE.md"
+
+# --- managed policy -------------------------------------------------------
+assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.hooks[0].command).join(" ")')" \
+    "$DEST/hooks-guard/claude-guard-bash.sh $DEST/hooks-guard/claude-guard-file.sh" \
+    "T-38 managed hooks point at the installed copy"
+assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.matcher).join(" ")')" \
+    "$(node -e 'const s=require(process.argv[1]);console.log(s.hooks.PreToolUse.map(h=>h.matcher).join(" "))' "$REPO_DIR/config/managed-settings.json")" \
+    "T-38 matchers are the container's"
+assert_eq "$(json 's.allowManagedHooksOnly')" "true" "T-38 only managed hooks run"
+assert_eq "$(json 's.permissions.disableBypassPermissionsMode')" "disable" "T-38 bypass mode disabled"
+assert_eq "$(json 's.env.BASH_ENV')" "" "T-38 BASH_ENV pinned empty"
+assert_eq "$(json 's.env.CLAUDE_DOCKERIZED_POLICY')" "balanced" "T-38 env policy matches the pin"
+assert_eq "$(json '"sandbox" in s')" "false" "T-38 the native sandbox is not forced off"
+assert_eq "$(json '"DISABLE_AUTOUPDATER" in s.env')" "false" "T-38 native auto-updates stay on by default"
+check "T-38 host deny rules added" has_text "Bash(flatpak-spawn *)" "$(cat "$DEST/managed-settings.json")"
+check "T-38 the container's deny rules are kept" has_text "Read(//proc/*/environ)" "$(cat "$DEST/managed-settings.json")"
+
+# --- check ----------------------------------------------------------------
+check "T-38 check passes on a fresh install" check_staged
+printf '\n# local edit\n' >>"$DEST/hooks-guard/claude-guard-bash.sh"
+out="$(check_output)"
+check_not "T-38 check fails on an edited hook" check_staged
+check "T-38 check names the edited hook" has_text "claude-guard-bash.sh differs" "$out"
+check "T-38 reinstall restores the hook" install_staged
+check "T-38 check passes after reinstall" check_staged
+node -e 'const f=process.argv[1];const s=require(f);s.permissions.deny=[];require("fs").writeFileSync(f,JSON.stringify(s,null,2)+"\n")' "$DEST/managed-settings.json"
+check_not "T-38 check fails on an emptied deny list" check_staged
+check "T-38 reinstall restores the policy" install_staged
+
+# --- the installed hooks protect the extra home ---------------------------
+PROJECT="$TMP/project"
+mkdir -p "$PROJECT"
+hook() {
+    printf '%s' "$2" | env -i HOME="$FAKE_HOME" CLAUDE_PROJECT_DIR="$PROJECT" "$DEST/hooks-guard/$1" >/dev/null 2>&1
+}
+rc_hook() { local rc=0; hook "$@" || rc=$?; printf '%s' "$rc"; }
+assert_eq "$(rc_hook claude-guard-file.sh "{\"tool_name\":\"Grep\",\"tool_input\":{\"pattern\":\"t\",\"path\":\"$REAL_HOME/.config\"}}")" 2 \
+    "T-38 Grep over the real home's .config is refused"
+assert_eq "$(rc_hook claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$PROJECT/a.txt\",\"content\":\"x\"}}")" 0 \
+    "T-38 writes inside the project stay allowed"
+assert_eq "$(rc_hook claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"flatpak-spawn --host sh"}}')" 2 \
+    "T-38 leaving the toolbox is refused"
+
+# --- policy and options ---------------------------------------------------
+check "T-38 strict install succeeds" install_staged --policy strict --no-autoupdate
+assert_eq "$(cat "$DEST/hooks-guard/policy-mode")" strict "T-38 strict mode pinned"
+assert_eq "$(json 's.allowManagedPermissionRulesOnly')" "true" "T-38 strict keeps only managed permission rules"
+assert_eq "$(json 's.env.DISABLE_AUTOUPDATER')" "1" "T-38 --no-autoupdate keeps the updater off"
+check "T-38 check accepts the strict install" check_staged
+check_not "T-38 unknown policy refused" install_staged --policy lax
+check_not "T-38 relative --dest refused" quiet "$INSTALLER" install --staging --dest relative/dir
+check_not "T-38 relative --home refused" install_staged --home relative
+
+# --- refusals ---------------------------------------------------------------
+FOREIGN="$TMP/foreign"
+mkdir -p "$FOREIGN"
+echo '{"permissions":{}}' >"$FOREIGN/managed-settings.json"
+check_not "T-38 a foreign managed-settings.json is kept without --force" \
+    quiet env HOME="$FAKE_HOME" "$INSTALLER" install --staging --dest "$FOREIGN"
+assert_eq "$(cat "$FOREIGN/managed-settings.json")" '{"permissions":{}}' "T-38 the foreign policy is untouched"
+check "T-38 --force replaces it" quiet env HOME="$FAKE_HOME" "$INSTALLER" install --staging --dest "$FOREIGN" --force
+check "T-38 --force keeps a backup" test -f "$FOREIGN/managed-settings.json.bak"
+check "T-38 uninstall restores the backup" quiet env HOME="$FAKE_HOME" "$INSTALLER" uninstall --staging --dest "$FOREIGN"
+assert_eq "$(cat "$FOREIGN/managed-settings.json")" '{"permissions":{}}' "T-38 the previous policy is back"
+check_not "T-38 the hooks are gone after uninstall" test -e "$FOREIGN/hooks-guard"
+
+if [ "$(id -u)" -ne 0 ]; then
+    out="$("$INSTALLER" install --dest "$TMP/needs-root" 2>&1)"
+    check_not "T-38 a real install needs root" test -e "$TMP/needs-root"
+    check "T-38 the refusal says how to run it" has_text "needs root" "$out"
+    out="$("$INSTALLER" check --dest "$DEST" 2>&1)"
+    check "T-38 check flags a user-owned guard" has_text "is not owned by root" "$out"
+fi
+
+t_summary

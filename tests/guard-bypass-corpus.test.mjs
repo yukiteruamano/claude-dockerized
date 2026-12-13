@@ -65,6 +65,14 @@ for (const c of corpus.cases) {
     extraStages.push(caseStage);
     writeFileSync(join(caseStage, "policy-mode"), c.policy_mode_file);
   }
+  // homes_file: stage a ./homes (the host install's extra homes, T-38).
+  if (typeof c.homes_file === "string") {
+    if (caseStage === stage) {
+      caseStage = stageHooks();
+      extraStages.push(caseStage);
+    }
+    writeFileSync(join(caseStage, "homes"), substitute(c.homes_file));
+  }
   for (const mode of MODES) {
     const want = typeof c.expect === "string" ? c.expect : c.expect[mode];
     const gap = typeof c.known_gap === "object" ? c.known_gap?.[mode] : c.known_gap;
