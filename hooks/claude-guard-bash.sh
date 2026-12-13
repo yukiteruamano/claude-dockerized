@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=11
+# CLAUDE_GUARD_VERSION=13
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -33,6 +33,10 @@
 # operating against a remote.
 
 set -u
+# Fail closed on any exit that is neither an allow (0) nor a deny (2): a
+# `set -u` error or a crash exits 1, which Claude Code treats as a
+# non-blocking hook error and runs the tool anyway.
+trap 'case $? in 0 | 2) ;; *) exit 2 ;; esac' EXIT
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLICIES_DIR="$HOOK_DIR/policies"
@@ -260,6 +264,15 @@ match "${DOCKER}"'--security-opt[=[:space:]]+["'"'"']?[^[:space:]]*(unconfined|l
 # other privilege tools, persistence through the user's service manager or
 # cron, and the desktop secret stores.
 match '(^|[^[:alnum:]_.-])(flatpak-spawn|host-spawn|distrobox-host-exec|nsenter)([^[:alnum:]_-]|$)' && deny
+# The same escapes over D-Bus: the host session bus (pinned to a dead socket
+# by the managed policy unless --allow-dbus) carries Flatpak's HostCommand,
+# the host's systemd and the secret services; re-pointing a client at the real
+# socket, or the rootless podman API socket, reaches the host again.
+match 'org\.freedesktop\.(Flatpak|portal\.Flatpak|systemd1|secrets)([^[:alnum:]_-]|$)|(^|[^[:alnum:]_])HostCommand|org\.kde\.kwalletd|org\.gnome\.keyring' && deny
+match '(^|[^[:alnum:]_])DBUS_SESSION_BUS_ADDRESS[[:space:]]*=|(^|[^[:alnum:]_])(CONTAINER_HOST|DOCKER_HOST)[[:space:]]*=' && deny
+match '/run/(host/run/)?user/[0-9]+/(bus|podman/podman\.sock|systemd/private)([^[:alnum:]_.-]|$)|XDG_RUNTIME_DIR\}?/(bus|podman|systemd)([^[:alnum:]_.-]|$)' && deny
+match '(^|[^[:alnum:]_.-])podman-remote([^[:alnum:]_-]|$)' && deny
+match '(^|[^[:alnum:]_])(docker|podman)[[:space:]]+([^|;&]*[[:space:]])?(-H|--(remote|url|connection|host))([=[:space:]]|$)' && deny
 match '(^|[;&|(`{!]|\$\()[[:space:]]*(pkexec|doas|run0|su)([[:space:]]|$)' && deny
 match '(^|[^[:alnum:]_.-])systemd-run([^[:alnum:]_-]|$)' && deny
 match '(^|[^[:alnum:]_.-])systemctl[[:space:]][^|;&]*--user[^|;&]*[[:space:]](enable|reenable|start|restart|reload|link|edit|preset|unmask|daemon-reload|import-environment|set-environment|revert)([^[:alnum:]_-]|$)' && deny
@@ -272,10 +285,10 @@ match '(^|[;&|(`{!]|\$\()[[:space:]]*(at|batch)[[:space:]]+(-[a-zA-Z]+[[:space:]
 match '(^|[^[:alnum:]_.-])secret-tool[[:space:]]+(lookup|search|store|clear)([^[:alnum:]_-]|$)' && deny
 match '(^|[^[:alnum:]_.-])(kwallet-query|kwalletcli|gnome-keyring-daemon)([^[:alnum:]_-]|$)' && deny
 match '(^|[;&|(`{!]|\$\()[[:space:]]*pass[[:space:]]+(show|-c|--clip|ls|find|grep|git|otp|insert|edit|generate)([^[:alnum:]_-]|$)' && deny
-match '\.local/share/keyrings([/[:space:]"'"'"';|&]|$)|\.password-store([/[:space:]"'"'"';|&]|$)|\.mozilla/firefox|\.config/(google-chrome|chromium|BraveSoftware|microsoft-edge|vivaldi|opera)([/[:space:]"'"'"';|&]|$)' && deny
+match '\.local/share/keyrings([/[:space:]"'"'"';|&]|$)|\.password-store([/[:space:]"'"'"';|&]|$)|\.mozilla/firefox|\.(librewolf|waterfox|thunderbird)([/[:space:]"'"'"';|&]|$)|(^|/)\.?config/(google-chrome[^/[:space:]]*|chromium|BraveSoftware|microsoft-edge[^/[:space:]]*|vivaldi|opera)([/[:space:]"'"'"';|&]|$)' && deny
 # secret path references (any program)
 match '(^|[/[:space:]"'"'"'=:(])auth\.json([[:space:]"'"'"'/):;,]|$)' && deny
-match '(^|[/[:space:]"'"'"'=:(.-])credentials([[:space:]"'"'"'/.=:;,]|$)' && deny
+match '(^|[/"'"'"'=:(.-])credentials([[:space:]"'"'"'/.=:;,]|$)|(^|[/[:space:]"'"'"'=:(.-])credentials[/.=:]' && deny
 # other credential stores (T-10): netrc, git/pypi creds, docker/gh/kube/gcloud
 match '(^|[/[:space:]"'"'"'=:(])\.(netrc|git-credentials|pypirc|pgpass)([[:space:]"'"'"'/):;,]|$)' && deny
 match '\.docker/config\.json|(^|[/[:space:]"'"'"'=:(])gh/hosts\.yml|\.kube/config([^[:alnum:]_.-]|$)|\.aws/(credentials|config)([^[:alnum:]_.-]|$)|\.config/gcloud([/[:space:]"'"'"'):;,]|$)' && deny
@@ -286,23 +299,35 @@ match '(^|[/[:space:]"'"'"'=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|ed
 # leak verb + secret token (.pem/.key/key-like/bare *key)
 LEAK='cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|cut|strings|xxd|od|hexdump|base64|base32|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|curl|wget|nc|ncat|socat|telnet|python[0-9.]*|node|deno|bun|perl|ruby|php|sort|nl|rev|tr|split|comm|join|paste|pr|fmt|expand|unexpand|fold|csplit|diff|cmp|xargs|dd'
 READV='cat|tac|less|more|head|tail|cp|mv|install|scp|rsync|tar|zip|gzip|bzip2|xz|base64|base32|xxd|od|hexdump|strings|dd|python[0-9.]*|node|deno|bun|perl|ruby|php'
+# The verbs as whole words: "comm" inside "commit", "od" inside "node_modules"
+# or "tr" inside "strace" are not the verb.
+LEAKW="(^|[^[:alnum:]_.-])($LEAK)([[:space:]]|\$)"
+READW="(^|[^[:alnum:]_.-])($READV)([[:space:]]|\$)"
 # Public-key tokens (*.pub, public-keys.d/…, authorized_keys) are stripped per
 # token instead of exempting the whole command (T-08): `cp server.key x.pub`
 # still denies on server.key.
 P="$(printf '%s' "$T" | sed -E 's#[^[:space:]"'"'"'|;&<>]*(\.pub|public-keys\.d[^[:space:]"'"'"'|;&<>]*|authorized_keys)([[:space:]"'"'"'|;&<>]|$)#\2#g')"
 pmatch() { printf '%s' "$P" | grep -Eq "$1"; }
 pmatchi() { printf '%s' "$P" | grep -Eiq "$1"; }
-pmatchi "($LEAK)[^|;&]*\.pem([^[:alnum:]_.]|$)" && deny
-pmatchi "($LEAK)[^|;&]*\.key([^[:alnum:]_.]|$)" && deny
-pmatchi "($LEAK)[^|;&]*\.(p12|pfx|jks)([^[:alnum:]_.]|$)" && deny
-pmatch "($LEAK)[^|;&]*(\.envrc|\.(bash|zsh)_history|\.claude\.json)([^[:alnum:]_.]|$)" && deny
+pmatchi "${LEAKW}[^|;&]*\.pem([^[:alnum:]_.]|$)" && deny
+pmatchi "${LEAKW}[^|;&]*\.key([^[:alnum:]_.]|$)" && deny
+pmatchi "${LEAKW}[^|;&]*\.(p12|pfx|jks)([^[:alnum:]_.]|$)" && deny
+pmatch "${LEAKW}[^|;&]*(\.envrc|\.(bash|zsh)_history|\.claude\.json)([^[:alnum:]_.]|$)" && deny
+# Whole credential directories (T-10, T-38): a glob, a recursive copy or a
+# grep -r over ~/.ssh (its public files aside), ~/.gnupg or flatpak app data
+# (browser profiles, app keyrings) reads every key in them; so does copying
+# a Claude Code config dir (.credentials.json) wholesale.
+match "${READW}"'([^|;&]*[[:space:]])?credentials([[:space:]"'"'"';,]|$)' && deny
+PS="$(printf '%s' "$P" | sed -E 's#[^[:space:]"'"'"'|;&<>]*\.ssh/(known_hosts2?|config|allowed_signers)([[:space:]"'"'"'|;&<>]|$)#\2#g')"
+printf '%s' "$PS" | grep -Eq "${LEAKW}[^|;&]*(\.ssh|\.gnupg|\.var/app)([/[:space:]\"'|;&*]|\$)" && deny
+pmatch '(^|[^[:alnum:]_.-])(cp|tar|rsync|zip|scp)([[:space:]][^|;&]*)?[[:space:]][^[:space:]"'"'"'|;&]*/\.claude/?([[:space:]"'"'"'|;&]|$)' && deny
 # Bare code identifiers such as profile_overlay_key_ok are dropped for this
 # rule only (grepping a function name is not a key read); a path, an
 # extension, or a name that ends in _key/-key still matches, and the READV
 # rule below still covers reading such a file.
 PI="$(printf '%s' "$P" | sed -E 's#(^|[[:space:]])[A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)*_key_[A-Za-z0-9_]*[A-Za-z0-9]([[:space:]]|$)#\1\3#g')"
-printf '%s' "$PI" | grep -Eq "($LEAK)[^|;&]*(_key|-key|_priv)([^[:alnum:]]|$)" && deny
-pmatch "($READV)[^|;&]*[[:alnum:]._-]*key([^[:alnum:]]|$)" && deny
+printf '%s' "$PI" | grep -Eq "${LEAKW}[^|;&]*(_key|-key|_priv)([^[:alnum:]]|$)" && deny
+pmatch "${READW}[^|;&]*[[:alnum:]._-]*key([^[:alnum:]]|$)" && deny
 pmatch '(^|[;&|][[:space:]]*)(source|\.)[[:space:]]+[^[:space:]"'"'"'|;&<>]*\.(pem|key)([^[:alnum:]_.]|$)' && deny
 pmatch '<[[:space:]]*[^[:space:]"'"'"'|;&]*\.(pem|key)([^[:alnum:]_.]|$)' && deny
 # Shell globs that spell a secret name (T-26): `.en?`, `id_e*`, `.cred*`,
@@ -357,7 +382,12 @@ PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|
 # binaries, the guard itself (/opt/claude-guard, /etc/claude-code), and the
 # rootless container storage, whose layers
 # hold the toolbox's /etc (a session could rewrite its managed policy there).
-PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|xsessionrc)([^[:alnum:]_.-]|$)|\.config/(autostart|systemd|environment\.d|fish|bash)([/[:space:]'"'"']|$)|\.ssh/(authorized_keys|rc|config)([^[:alnum:]_.-]|$)|\.local/share/(claude|containers|applications|systemd)([/[:space:]'"'"']|$)|/etc/claude-code([/[:space:]'"'"']|$)|/opt/claude-guard([/[:space:]'"'"']|$))'
+PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|xsessionrc)([^[:alnum:]_.-]|$)|\.config/(autostart|systemd|environment\.d|fish|bash)([/[:space:]'"'"']|$)|\.ssh/(authorized_keys|rc|config)([^[:alnum:]_.-]|$)|\.local/share/(claude|containers|applications|systemd)([/[:space:]'"'"']|$)|/etc/claude-code([/[:space:]'"'"']|$)|/opt/claude-guard([/[:space:]'"'"']|$)'
+# ... the drop-in dirs a shell startup file sources (~/.bashrc.d, Fedora's
+# default), KDE's login scripts, the XDG global git config, the editor's init,
+# PAM's environment, and the bin dirs ahead of /usr/bin on PATH (~/bin,
+# ~/.cargo/bin, ~/.bun/bin, ~/.golang/bin, ~/go/bin).
+PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:space:]'"'"']|$)|\.config/plasma-workspace/(env|shutdown)([/[:space:]'"'"']|$)|\.config/git/(config|attributes)([^[:alnum:]_.-]|$)|\.config/(nvim|vim)([/[:space:]'"'"']|$)|\.pam_environment([^[:alnum:]_.-]|$)|\.(cargo|bun|golang)/bin([/[:space:]'"'"']|$)|(^|[[:space:]"'"'"'=])(~|\$HOME|\$\{HOME\}|/(var/)?home/[^[:space:]"'"'"'/]+(/toolboxes/[^[:space:]"'"'"'/]+)?)/(go/)?bin([/[:space:]'"'"']|$))'
 match "${WRITEV}[^|;&]*${PROTECTED}" && deny
 # Downloads written straight into them (curl -o/-O/--output, wget -O/-P).
 match "(^|[^[:alnum:]_.-])(curl|wget)([[:space:]][^|;&]*)?[[:space:]](-[a-zA-Z]*[oOP]|--output(-document|-dir)?|--directory-prefix)[^|;&]*${PROTECTED}" && deny

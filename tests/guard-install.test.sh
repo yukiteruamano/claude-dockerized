@@ -109,6 +109,12 @@ assert_eq "$(json '"allowManagedHooksOnly" in s')" "false" "T-38 --allow-user-ho
 check "T-38 check accepts the user-hooks install" check_staged
 check "T-38 default install restores allowManagedHooksOnly" install_staged
 assert_eq "$(json 's.allowManagedHooksOnly')" "true" "T-38 managed hooks only by default"
+assert_eq "$(json 's.env.DBUS_SESSION_BUS_ADDRESS')" "unix:path=/dev/null/claude-guard-dbus-disabled" "T-38 the host session bus is cut by default"
+check "T-38 --allow-dbus install succeeds" install_staged --allow-dbus
+assert_eq "$(json '"DBUS_SESSION_BUS_ADDRESS" in s.env')" "false" "T-38 --allow-dbus drops the bus pin"
+check "T-38 check accepts the --allow-dbus install" check_staged
+check "T-38 default install cuts the bus again" install_staged
+assert_eq "$(json '"DBUS_SESSION_BUS_ADDRESS" in s.env')" "true" "T-38 the bus pin is back"
 check_not "T-38 unknown policy refused" install_staged --policy lax
 check_not "T-38 relative --root refused" quiet "$INSTALLER" install --staging --root relative/dir
 check_not "T-38 relative --prefix refused" quiet "$INSTALLER" install --staging --root "$TMP/x" --prefix opt/guard
@@ -149,6 +155,23 @@ check "T-38 --force keeps a backup" test -f "$FOREIGN/managed-settings.json.bak"
 check "T-38 uninstall restores the backup" quiet env HOME="$FAKE_HOME" "$INSTALLER" uninstall --staging --root "$FROOT"
 assert_eq "$(cat "$FOREIGN/managed-settings.json")" '{"permissions":{}}' "T-38 the previous policy is back"
 check_not "T-38 the hooks are gone after uninstall" test -e "$FROOT/opt/claude-guard"
+
+# uninstall removes only what the installer wrote
+UROOT="$TMP/uninstall"
+check "T-38 install for the uninstall test" quiet env HOME="$FAKE_HOME" "$INSTALLER" install --staging --root "$UROOT"
+echo '{"permissions":{"deny":["Bash(x)"]}}' >"$UROOT/etc/claude-code/managed-settings.json"
+echo "# site rules" >"$UROOT/etc/claude-code/CLAUDE.md"
+check "T-38 uninstall with replaced managed files" quiet env HOME="$FAKE_HOME" "$INSTALLER" uninstall --staging --root "$UROOT"
+check "T-38 uninstall keeps a managed policy someone else wrote" test -f "$UROOT/etc/claude-code/managed-settings.json"
+check "T-38 uninstall keeps rules someone else wrote" test -f "$UROOT/etc/claude-code/CLAUDE.md"
+check_not "T-38 uninstall still removes the guard dir" test -e "$UROOT/opt/claude-guard"
+
+# homes: every spelling of the same directory (ostree /home -> /var/home)
+if [ -L /home ] && [ "$(readlink -f /home)" = /var/home ] && [ -d "/var/home/$(id -un)" ]; then
+    HROOT="$TMP/homes"
+    check "T-38 install with a /var/home home" quiet env HOME="/var/home/$(id -un)" "$INSTALLER" install --staging --root "$HROOT"
+    check "T-38 homes lists the /home spelling too" grep -qx "/home/$(id -un)" "$HROOT/opt/claude-guard/homes"
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
     out="$("$INSTALLER" install --root "$TMP/needs-root" 2>&1)"

@@ -66,6 +66,7 @@ hooks.
 | `--home DIR` | another home the file hook protects (repeatable) |
 | `--no-autoupdate` | set `DISABLE_AUTOUPDATER=1` (default: native updates stay on) |
 | `--allow-user-hooks` | let user, project and plugin hooks run (see [Compatibility](#compatibility-with-claude-code-features)) |
+| `--allow-dbus` | let Bash commands reach the D-Bus session bus (default: cut, see below) |
 | `--force` | replace a `managed-settings.json`/`CLAUDE.md` not written by this script (kept as `.bak`) |
 | `--prefix DIR` | guard directory (default `/opt/claude-guard`) |
 | `--root DIR --staging` | install into a scratch tree (`DIR/opt/…`, `DIR/etc/…`) to inspect the result, without root (Claude Code never reads it) |
@@ -111,6 +112,9 @@ Checked against Claude Code 2.1.346 in a toolbox:
 | Writing user-scope settings, skills, agents, commands or `~/.claude/CLAUDE.md` from a session | refused on purpose (they change later sessions): edit them yourself, or use the project scope (`<project>/.claude/…`) with the file tools |
 | Plugin, user and project hooks (output styles, `hookify`, …) | off by default (`allowManagedHooksOnly`); `--allow-user-hooks` turns them on, and then a hook written into a project's `.claude/settings.json` runs unchecked in the next session |
 | A Bash command whose text mentions a secret name, `.env` or the root privilege tool (also in a heredoc or commit message) | refused: write such files with the Write tool, whose content is not inspected |
+| D-Bus from Bash (`notify-send`, `gdbus`, `xdg-open` through the portal, keyring-backed `gh`/git credential helpers) | off by default: in a toolbox the session bus is the host's, and Flatpak's `HostCommand` on it runs any command on the host. `--allow-dbus` turns it back on (the hook still refuses the Flatpak, systemd and secret-service interfaces by name) |
+| Grep/Glob over a home | the project and deeper directories (another checkout, `~/GIT/<repo>`) work; the home itself, its direct children (`~/GIT`, `~/Documents`), its dot dirs, `/run/host` and `/run/user` are refused (a recursive search reads every `.env` below them) |
+| Plan files and auto memory | only in the session's own `$HOME` (the toolbox home) and only for the current project: the real home's `~/.claude` is loaded by unguarded host sessions |
 
 The bash hook adds about 0.2 s per Bash call; the file hook about 15 ms.
 

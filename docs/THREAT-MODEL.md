@@ -63,7 +63,7 @@ guard was extracted from, so the numbering has holes.
 | T-20 | Docker escapes when the user can reach a Docker or Podman socket | accepted (the guard denies host-root volumes, `--privileged`, `--cap-add`, host namespaces and unconfined security options, but cannot make a socket safe) | corpus `docker-*` |
 | T-25 | Cloud metadata / link-local exfiltration | mitigated (dotted, decimal, hex, octal and IPv6 forms) | `claude-guard` metadata cases |
 | T-26 | Secret file reads through tools (`.env`, keys, `auth.json`, symlinks, `~` paths, quotes, backslashes, globs) | mitigated · known gaps `brace-expansion-env`, `variable-concat-env` in balanced/none | `claude-guard` read cases; corpus `glob-*`, `quote-split-*`, `grep-home-root` |
-| T-38 | Host and toolbox reach: persistence into the next login (shell startup files, autostart, systemd user units, cron/`at`, `authorized_keys`), leaving the toolbox (`flatpak-spawn --host`), desktop secret stores (keyring, `pass`, browser profiles), replacing the Claude Code binary, rewriting the toolbox's `/etc` through `~/.local/share/containers`; a toolbox `$HOME` that is not the real home | partial (denied by the hooks and the managed policy, `homes` adds the real home; anything outside the text patterns — an interpreter writing a startup file, a passwordless privilege tool inside the toolbox — stays reachable) | `guard-install`; corpus `host-*` |
+| T-38 | Host and toolbox reach: persistence into the next login (shell startup files, autostart, systemd user units, cron/`at`, `authorized_keys`), leaving the toolbox (`flatpak-spawn --host`, Flatpak's `HostCommand` and the host's systemd over the shared D-Bus session bus, the rootless podman socket), desktop secret stores (keyring, `pass`, browser profiles), replacing the Claude Code binary, rewriting the toolbox's `/etc` through `~/.local/share/containers`; a toolbox `$HOME` that is not the real home | partial (denied by the hooks and the managed policy; the managed policy pins `DBUS_SESSION_BUS_ADDRESS` to a dead socket unless `--allow-dbus`; `homes` adds the real home and its `/home` and `/run/host` spellings; Claude state is writable only in the session's `$HOME`, for the current project; anything outside the text patterns — an interpreter writing a startup file, a passwordless privilege tool inside the toolbox — stays reachable) | `guard-install`; corpus `host-*` |
 
 ## 5. Residual risk (accepted)
 
@@ -75,7 +75,12 @@ guard was extracted from, so the numbering has holes.
   build scripts, a nested repository's git config) needs human review.
 - **Tools without a hook.** `mcp__*` tools and `WebFetch` are not routed
   through the hooks; `WebFetch` only has the metadata-domain deny rules.
-- **Plan files and auto memory are writable.** They are loaded into later
-  sessions as context; review them like any other session output.
+- **Plan files and auto memory are writable** (this project's, in the
+  toolbox `$HOME`). They are loaded into later sessions as context; review
+  them like any other session output.
+- **The toolbox shares `/tmp` and the real home with the host.** The guard
+  confines what the session writes there, but it is not a mount boundary;
+  `ssh` still records host keys in the real home's `~/.ssh/known_hosts` (it
+  uses the passwd home, not `$HOME`).
 - **User hooks (`--allow-user-hooks`)** let a hook written into a project's
   `.claude/settings.json` run in the next session without passing the guard.

@@ -11,14 +11,14 @@ and a Node.js policy evaluator with vendored JSON policy data in
 files and no build step.
 
 **Key files:**
-- `install.sh` — Installer (`install|check|uninstall`; `--policy`, `--home`, `--no-autoupdate`, `--allow-user-hooks`, `--force`, `--prefix` (default `/opt/claude-guard`), `--root`/`--staging` for scratch trees and tests). Writes the guard dir (hooks, `guard-eval.js`, `policies/`, `hook-path`, `policy-mode`, `homes`, marker) and, in `/etc/claude-code/`, `managed-settings.json`, `CLAUDE.md` and `.claude-guard` (the guard dir, read by `check`/`uninstall`), all root-owned, via temp file + rename; removes a previous guard dir (other `--prefix`, or the pre-/opt `/etc/claude-code/hooks-guard`); `check` compares every file with the repo, the managed policy with its rendering, the ownership of the files and of every directory above the guard dir, and runs hook smoke tests
+- `install.sh` — Installer (`install|check|uninstall`; `--policy`, `--home`, `--no-autoupdate`, `--allow-user-hooks`, `--allow-dbus`, `--force`, `--prefix` (default `/opt/claude-guard`), `--root`/`--staging` for scratch trees and tests). Writes the guard dir (hooks, `guard-eval.js`, `policies/`, `hook-path`, `policy-mode`, `homes`, marker) and, in `/etc/claude-code/`, `managed-settings.json`, `CLAUDE.md` and `.claude-guard` (the guard dir, read by `check`/`uninstall`), all root-owned, via temp file + rename; removes a previous guard dir (other `--prefix`, or the pre-/opt `/etc/claude-code/hooks-guard`); `check` compares every file with the repo, the managed policy with its rendering, the ownership of the files and of every directory above the guard dir, and runs hook smoke tests
 - `hooks/claude-guard-bash.sh` — `PreToolUse` hook for Bash: vendored rules via `guard-eval.js`, then built-in backstops (secrets, env dumps, metadata, destruction, git hooks/config, host persistence, toolbox escapes, desktop secret stores, Docker escapes); answers `ask` for `git push`
 - `hooks/claude-guard-file.sh` — `PreToolUse` hook for Read/Edit/MultiEdit/Write/NotebookEdit/Glob/Grep: secret reads, recursive searches over homes and credential stores, write confinement (project, `/tmp/claude`, `/tmp/claude-<uid>`, `~/.claude/plans/*.md`, `~/.claude/projects/<p>/memory/*.md`)
 - `hooks/guard-eval.js` — Vendored-pattern evaluator (exact JS RegExp semantics, per-token allow exemptions, balanced-mode exclusions)
 - `policies/` — Vendored pattern sets + local `allow-patterns.json` + `VERSION` (see `policies/README.md`)
 - `config/managed-settings.json` — Managed policy template (hooks wired to `/opt/claude-guard/`, deny/ask rules, pinned startup variables, `allowManagedHooksOnly`, `disableBypassPermissionsMode`)
 - `config/session-rules.md` — Session rules installed as `/etc/claude-code/CLAUDE.md`
-- `lib/render-managed-settings.js` — Renders the template: hook dir, `CLAUDE_GUARD_POLICY`, `DISABLE_AUTOUPDATER` (`--no-autoupdate`), `allowManagedPermissionRulesOnly` (strict), drops `allowManagedHooksOnly` (`--allow-user-hooks`)
+- `lib/render-managed-settings.js` — Renders the template: hook dir, `CLAUDE_GUARD_POLICY`, `DISABLE_AUTOUPDATER` (`--no-autoupdate`), `allowManagedPermissionRulesOnly` (strict), drops `allowManagedHooksOnly` (`--allow-user-hooks`), drops the `DBUS_SESSION_BUS_ADDRESS` pin (`--allow-dbus`)
 - `lib/ui-lib.sh` — Output helpers (`print_info`/`print_success` → stdout, `print_warning`/`print_error` → stderr; color only on a TTY, `NO_COLOR`). **Not executable directly.**
 - `tests/run-all.sh` — Runs every suite (`--verbose` lists known gaps, `--no-skip` fails on self-skipped suites)
 - `tests/claude-guard.test.mjs` — Security-policy regression tests (a deny is exit 2 exactly)
@@ -75,11 +75,13 @@ shellcheck-py shellcheck`.
   root-owned and not group/other-writable (nor any directory above the guard
   dir), so the session cannot rewrite its own guard. The bash hook and the
   managed deny rules also refuse writes into both directories.
-- Hooks fail closed (exit 2 on anything they cannot evaluate), run tools only
+- Hooks fail closed (exit 2 on anything they cannot evaluate; an EXIT trap
+  turns any other exit code, e.g. a `set -u` crash, into 2), run tools only
   from `./hook-path` (`/usr/bin:/bin`), read the mode from `./policy-mode`
   (env `CLAUDE_GUARD_POLICY` is only a fallback) and the homes from `./homes`
   plus `$HOME`. They run under `bash -p` and unset startup/preload variables;
-  the managed policy pins `LD_PRELOAD`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`,
+  the managed policy pins `DBUS_SESSION_BUS_ADDRESS` to a dead socket (the
+  host's bus, `--allow-dbus` keeps it) and `LD_PRELOAD`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`,
   `NODE_PATH` empty. The evaluator runs under `timeout` (15 s, deny on
   expiry) and commands over 64 KiB are denied. An allow rule exempts only the
   text it matches, never a chained or substituted command.

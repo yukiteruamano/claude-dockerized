@@ -7,7 +7,7 @@
 //
 // Usage: node tests/guard-failure-modes.test.mjs
 
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -170,6 +170,24 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
     bash(freshStage({ hookPath: p }), { payload: bashPayload("ls"), env: env({ PATH: p }) }),
     "deny",
   );
+}
+
+{
+  // A crash inside a hook (here a `set -u` error right after its setup) exits
+  // 1, which Claude Code treats as a non-blocking error: the EXIT trap must
+  // turn it into a deny (T-11).
+  for (const [hook, payload] of [
+    ["claude-guard-bash.sh", bashPayload("ls")],
+    ["claude-guard-file.sh", writePayload(join(PROJECT, "a.txt"))],
+  ]) {
+    const s = freshStage();
+    const src = readFileSync(join(s, hook), "utf8");
+    const marker = "exit 2 ;; esac' EXIT\n";
+    if (!src.includes(marker)) throw new Error(`${hook}: fail-closed EXIT trap not found`);
+    writeFileSync(join(s, hook), src.replace(marker, `${marker}: "$CLAUDE_GUARD_TEST_UNSET"\n`));
+    const res = runHook(s, hook, { payload, env: env() });
+    report.check(`${hook}: a crash denies (exit ${res.code})`, res.code, 2);
+  }
 }
 
 // --- Project paths with shell-special characters stay one root ---

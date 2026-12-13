@@ -6,6 +6,7 @@
     "ENV": "",
     "NODE_OPTIONS": "",
     "NODE_PATH": "",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/dev/null/claude-guard-dbus-disabled",
     "CLAUDE_GUARD_POLICY": "balanced"
   },
   "allowManagedHooksOnly": true,

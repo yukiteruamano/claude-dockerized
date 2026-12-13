@@ -23,6 +23,9 @@ set -e # Exit on first error
 #   --no-autoupdate    keep DISABLE_AUTOUPDATER=1 (default: native updates on)
 #   --allow-user-hooks let user, project and plugin hooks run too (default:
 #                      only the guard's managed hooks; see README.md)
+#   --allow-dbus       let session commands reach the D-Bus session bus
+#                      (default: cut; in a toolbox it is the host's bus and
+#                      Flatpak's HostCommand runs commands on the host)
 #   --force            replace a managed-settings.json/CLAUDE.md not written
 #                      by this installer (the previous copy is kept as .bak)
 #   --prefix DIR       guard directory (default /opt/claude-guard)
@@ -51,6 +54,7 @@ ACTION=install
 POLICY=balanced
 AUTOUPDATE=keep
 HOOKS=managed
+DBUS=off
 FORCE=false
 STAGING=false
 PREFIX=/opt/claude-guard
@@ -79,6 +83,7 @@ parse_args() {
             ;;
         --no-autoupdate) AUTOUPDATE=off ;;
         --allow-user-hooks) HOOKS=user ;;
+        --allow-dbus) DBUS=keep ;;
         --force) FORCE=true ;;
         --prefix | --root)
             [ $# -ge 2 ] || { print_error "$1 needs a directory"; exit 1; }
@@ -126,18 +131,36 @@ parse_args() {
 ours() { [ -n "$1" ] && [ -f "$1/$MARKER" ] && [ ! -L "$1" ]; }
 
 # The user the guard protects: the one who invoked the privilege tool, else us.
+# The user the guard protects: the one who ran sudo, pkexec or doas (run as
+# root without any of them, e.g. su -c, only --home and $HOME count).
 target_user() {
-    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
-        printf '%s' "$SUDO_USER"
-    else
-        id -un
+    local name=""
+    if [ "$(id -u)" -eq 0 ]; then
+        if [ -n "${SUDO_USER:-}" ]; then
+            name="$SUDO_USER"
+        elif [ -n "${PKEXEC_UID:-}" ]; then
+            name="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1)"
+        elif [ -n "${DOAS_USER:-}" ]; then
+            name="$DOAS_USER"
+        fi
     fi
+    [ -n "$name" ] || name="$(id -un)"
+    printf '%s' "$name"
 }
 
 # Homes for ./homes: --home values, $HOME (unless it is root's) and the passwd
-# home of the target user, canonical, deduplicated.
+# home of the target user, canonical, deduplicated, with every other spelling
+# that reaches the same directory (T-38): the /home -> /var/home symlink of an
+# ostree host, and the host filesystem a toolbox mounts at /run/host.
+add_home() {
+    local h="${1%/}" existing
+    [ -n "$h" ] || return 0
+    for existing in "${HOMES[@]}"; do [ "$existing" = "$h" ] && return 0; done
+    HOMES+=("$h")
+}
+
 collect_homes() {
-    local user passwd_home h real
+    local user passwd_home h real alias
     local -a raw=("${EXTRA_HOMES[@]}")
     user="$(target_user)"
     passwd_home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
@@ -154,11 +177,18 @@ collect_homes() {
         esac
         real="$(realpath -m "$h")"
         [ "$real" = / ] && { print_error "/ is not a home"; exit 1; }
-        for existing in "${HOMES[@]}"; do [ "$existing" = "$real" ] && continue 2; done
-        HOMES+=("$real")
-        if [ "$h" != "$real" ]; then
-            for existing in "${HOMES[@]}"; do [ "$existing" = "$h" ] && continue 2; done
-            HOMES+=("${h%/}")
+        add_home "$real"
+        [ "$h" != "$real" ] && add_home "$h"
+        # /home/<user> when it resolves to the same directory (/home -> /var/home)
+        case "$real" in
+        /var/home/?*)
+            alias="/home/${real#/var/home/}"
+            [ "$(realpath -m "$alias")" = "$real" ] && add_home "$alias"
+            ;;
+        esac
+        # the same directory through the host filesystem of a toolbox
+        if [ -d "/run/host$real" ] && [ "$(stat -c '%d:%i' "/run/host$real" 2>/dev/null)" = "$(stat -c '%d:%i' "$real" 2>/dev/null)" ]; then
+            add_home "/run/host$real"
         fi
     done
     [ "${#HOMES[@]}" -gt 0 ] || { print_error "No home found; pass --home"; exit 1; }
@@ -230,17 +260,18 @@ claim_file() {
 }
 
 render_settings() {
-    node "$REPO_ROOT/lib/render-managed-settings.js" "$REPO_ROOT/config/managed-settings.json" "$HOOK_DIR" "$POLICY" "$AUTOUPDATE" "$HOOKS"
+    node "$REPO_ROOT/lib/render-managed-settings.js" "$REPO_ROOT/config/managed-settings.json" "$HOOK_DIR" "$POLICY" "$AUTOUPDATE" "$HOOKS" "$DBUS"
 }
 
 do_install() {
     require_root
     check_trusted_tools
     collect_homes
-    local f rendered
-    rendered="$(mktemp)"
-    trap 'rm -f "$rendered"' EXIT
-    render_settings >"$rendered"
+    local f
+    # global: the EXIT trap runs after this function's locals are gone
+    RENDERED="$(mktemp)"
+    trap 'rm -f "$RENDERED"' EXIT
+    render_settings >"$RENDERED"
 
     make_dir "$DEST"
     claim_file "$DEST/managed-settings.json"
@@ -257,7 +288,7 @@ do_install() {
     put_text "$POLICY" "$HOOK_DIR/policy-mode"
     put_text "$(printf '%s\n' "${HOMES[@]}")" "$HOOK_DIR/homes"
     put_text "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" "$HOOK_DIR/$MARKER"
-    put_file "$rendered" "$DEST/managed-settings.json" 644
+    put_file "$RENDERED" "$DEST/managed-settings.json" 644
     put_file "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" 644
     put_text "$HOOK_DIR" "$STATE_FILE"
     local old
@@ -339,6 +370,7 @@ do_check() {
     POLICY="$(head -n1 "$HOOK_DIR/policy-mode" 2>/dev/null || echo balanced)"
     grep -q '"DISABLE_AUTOUPDATER"' "$DEST/managed-settings.json" 2>/dev/null && AUTOUPDATE=off
     grep -q '"allowManagedHooksOnly"' "$DEST/managed-settings.json" 2>/dev/null || HOOKS=user
+    grep -q '"DBUS_SESSION_BUS_ADDRESS"' "$DEST/managed-settings.json" 2>/dev/null || DBUS=keep
     want="$(render_settings)" || problem "cannot render the managed policy"
     got="$(cat "$DEST/managed-settings.json" 2>/dev/null)"
     [ "$want" = "$got" ] || problem "$DEST/managed-settings.json differs from the rendered policy (reinstall)"
@@ -370,7 +402,22 @@ do_uninstall() {
         print_error "No guard installed by this script in $HOOK_DIR"
         exit 1
     fi
-    rm -f "$DEST/managed-settings.json" "$DEST/CLAUDE.md" "$STATE_FILE"
+    # Only the files this installer wrote: a managed policy that no longer
+    # wires the guard, or rules that are not ours, were put there by someone
+    # else after the install and stay.
+    if grep -q 'claude-guard-bash\.sh' "$DEST/managed-settings.json" 2>/dev/null; then
+        rm -f "$DEST/managed-settings.json"
+    elif [ -e "$DEST/managed-settings.json" ]; then
+        print_warning "Kept $DEST/managed-settings.json: it does not wire the guard (not written by this installer)"
+    fi
+    # (an older copy of the rules still carries their heading)
+    if cmp -s "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" ||
+        [ "$(head -n1 "$DEST/CLAUDE.md" 2>/dev/null)" = "$(head -n1 "$REPO_ROOT/config/session-rules.md")" ]; then
+        rm -f "$DEST/CLAUDE.md"
+    elif [ -e "$DEST/CLAUDE.md" ]; then
+        print_warning "Kept $DEST/CLAUDE.md: it is not the guard's session rules"
+    fi
+    rm -f "$STATE_FILE"
     if ours "$HOOK_DIR"; then rm -rf "$HOOK_DIR"; fi
     if ours "$LEGACY_DIR"; then rm -rf "$LEGACY_DIR"; fi
     local f

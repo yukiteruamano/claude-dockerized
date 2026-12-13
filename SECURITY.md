@@ -31,7 +31,9 @@ session changes).
   `/usr/bin:/bin` only, and cover secret paths, credential stores,
   environment dumps, cloud metadata, destructive targets, git hooks/config,
   host persistence (shell startup files, autostart, systemd user units,
-  cron/`at`), toolbox escapes and desktop secret stores.
+  cron/`at`), toolbox escapes (also over the host's D-Bus session bus, which
+  the managed policy cuts by default) and desktop secret stores, including
+  flatpak browser profiles.
 - **Write confinement for file tools.** The project, `/tmp/claude`, the
   session scratchpad (`/tmp/claude-<uid>`), plan files and auto memory.
 - **Remote flows stay allowed** in every mode (git over SSH, registries,

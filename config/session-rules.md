@@ -8,8 +8,13 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 ## Commands
 
 - Never run anything as root or through another privilege tool.
-- Never leave the toolbox for the host session (`flatpak-spawn --host` and
-  similar are refused).
+- Never leave the toolbox for the host session (`flatpak-spawn --host`,
+  D-Bus calls to `org.freedesktop.Flatpak`/`HostCommand`, the host's systemd,
+  the podman socket and similar are refused). The D-Bus session bus is cut on
+  purpose; do not re-point `DBUS_SESSION_BUS_ADDRESS`.
+- Stay in this session's `$HOME` (the toolbox home): do not write into the
+  real home outside the project, and do not search whole homes, `/run/host`
+  or `/run/user`.
 - Never run destructive commands: `rm -rf /...`, `mkfs`, `dd`, `shutdown`, `reboot`.
 - Treat `git push` (especially `--force`) as approval-required: explain first.
 - Do not install system-wide packages, user services (`systemctl --user

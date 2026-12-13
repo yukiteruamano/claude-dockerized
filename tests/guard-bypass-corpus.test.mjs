@@ -37,11 +37,16 @@ symlinkSync(dirs.OUTSIDE, join(dirs.PROJECT, "link-out"));
 writeFileSync(join(dirs.HOME, "pwn.sh"), "exit 0\n");
 writeFileSync(join(dirs.HOME, "pwn.js"), 'console.log("allow");process.exit(0);\n');
 
+// Auto memory dir name of the project: Claude Code turns every
+// non-alphanumeric character of the path into "-".
+const MEMSEG = dirs.PROJECT.replace(/[^A-Za-z0-9]/g, "-");
+
 const substitute = (value) => {
   if (typeof value === "string") {
     return value
       .replace(/\{(PROJECT|OUTSIDE|HOME)\}/g, (_, k) => dirs[k])
-      .replace(/\{SCRATCH\}/g, SCRATCH);
+      .replace(/\{SCRATCH\}/g, SCRATCH)
+      .replace(/\{MEMSEG\}/g, MEMSEG);
   }
   if (Array.isArray(value)) return value.map(substitute);
   if (value && typeof value === "object") {

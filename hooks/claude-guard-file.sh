@@ -16,9 +16,13 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=8
+# CLAUDE_GUARD_VERSION=9
 
 set -u
+# Fail closed on any exit that is neither an allow (0) nor a deny (2): a
+# `set -u` error or a crash exits 1, which Claude Code treats as a
+# non-blocking hook error and runs the tool anyway.
+trap 'case $? in 0 | 2) ;; *) exit 2 ;; esac' EXIT
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -192,6 +196,9 @@ DENY_RE='(^|/)\.env(\.([^e]|$)|$)|(^|/)\.env\..*|\.pem$|\.key$|(^|/)auth\.json$|
 # Desktop secret stores of a host or toolbox install (T-38): the login keyring,
 # pass, browser profiles (saved logins, cookies, key databases).
 DENY_RE="$DENY_RE"'|(^|/)\.local/share/keyrings(/|$)|(^|/)\.password-store(/|$)|(^|/)\.mozilla(/|$)|(^|/)\.config/(google-chrome|chromium|BraveSoftware|microsoft-edge|vivaldi|opera)(/|$)'
+# ... flatpak apps keep their data, browser profiles included (Chrome, Brave,
+# Edge, LibreWolf, ...), under ~/.var/app; other Firefox forks; GnuPG.
+DENY_RE="$DENY_RE"'|(^|/)\.var/app(/|$)|(^|/)\.(librewolf|waterfox|thunderbird)(/|$)|(^|/)\.gnupg(/|$)'
 
 check_deny_read() {
     local p="$1" base="${1##*/}"
@@ -227,8 +234,12 @@ check_deny_read() {
 # T-38): settings `env` could move $HOME, and in a toolbox $HOME is the
 # toolbox's own home while the real one stays mounted and reachable.
 HOMES=()
+# The session's own home (in a toolbox, the toolbox home): the only one whose
+# Claude Code state the file tools may write. The other homes are only ever
+# protected, never written.
+SESSION_HOME=""
 case "${HOME:-}" in
-/?*) HOMES+=("${HOME%/}") ;;
+/?*) HOMES+=("${HOME%/}") && SESSION_HOME="${HOME%/}" ;;
 esac
 if [ -r "$HOOK_DIR/homes" ]; then
     while IFS= read -r _home || [ -n "$_home" ]; do
@@ -237,6 +248,9 @@ if [ -r "$HOOK_DIR/homes" ]; then
         esac
     done <"$HOOK_DIR/homes"
 fi
+# No home at all: "~" still has to expand to something the write confinement
+# refuses, never to nothing (an empty expansion would skip every check).
+[ "${#HOMES[@]}" -gt 0 ] || HOMES=(/nonexistent/claude-guard-no-home)
 
 # Print every absolute spelling of a path, one per line: "~", "~/x", "~user/x"
 # and a leading $HOME/${HOME} are expanded, other relative paths are joined to
@@ -319,18 +333,39 @@ done
 # directory reads every file below it. Refuse roots that are, or contain, the
 # credential stores, and the kernel trees (/proc/<pid>/environ holds the
 # session's credentials); searching a project directory stays allowed.
+in_project() {
+    local c="$1" r
+    [ -z "$PROJECT_PROBLEM" ] || return 1
+    for r in "$(lexical_path "$CLAUDE_PROJECT_DIR")" "${PROJECT_REAL:-}"; do
+        [ -n "$r" ] || continue
+        if [ "$c" = "$r" ] || [[ "$c" == "$r/"* ]]; then return 0; fi
+    done
+    return 1
+}
+
 search_root_too_broad() {
-    local p="$1" home d
+    local p="$1" home rest
     [ "$p" = "/" ] && return 0
     case "$p" in
     /proc | /proc/* | /sys | /sys/* | /dev | /dev/*) return 0 ;;
+    # the host filesystem of a toolbox and the runtime dirs (sockets, keyrings)
+    /run | /run/host | /run/host/* | /run/user | /run/user/* | /var/run | /var/run/*) return 0 ;;
     esac
+    in_project "$p" && return 1
     for home in "${HOMES[@]}"; do
         # the home itself and every ancestor of it
         if [ "$p" = "$home" ] || [[ "$home" == "${p%/}/"* ]]; then return 0; fi
-        for d in .claude .config .aws .kube .docker .gnupg .mcp-auth .ssh .local .local/share .mozilla .password-store; do
-            [ "$p" = "$home/$d" ] && return 0
-        done
+        # inside a home: every dot dir (config, caches, credential stores) and
+        # every direct child (~/GIT holds every other repo's .env); a deeper
+        # directory such as another checkout stays searchable
+        if [[ "$p" == "$home/"* ]]; then
+            rest="${p#"$home"/}"
+            case "$rest" in
+            .* | */.*) return 0 ;;
+            */*) ;;
+            *) return 0 ;;
+            esac
+        fi
     done
     return 1
 }
@@ -380,10 +415,31 @@ esac
 # (~/.claude/projects/<project>/memory/*.md). Markdown only, one project
 # segment, nothing else in ~/.claude (settings, skills, agents, commands,
 # CLAUDE.md stay refused: they change what later sessions run, T-03/T-05).
+# Auto memory directory names: the project dir (and the git checkout holding
+# it) with every non-alphanumeric character turned into "-".
+MEMORY_SEGS=()
+if [ -z "$PROJECT_PROBLEM" ]; then
+    for _d in "$(lexical_path "$CLAUDE_PROJECT_DIR")" "${PROJECT_REAL:-}"; do
+        [ -n "$_d" ] || continue
+        MEMORY_SEGS+=("${_d//[^[:alnum:]]/-}")
+        while [ -n "$_d" ] && [ "$_d" != / ]; do
+            if [ -e "$_d/.git" ]; then MEMORY_SEGS+=("${_d//[^[:alnum:]]/-}") && break; fi
+            _d="${_d%/*}"
+        done
+    done
+fi
+SESSION_HOMES=()
+if [ -n "$SESSION_HOME" ]; then
+    SESSION_HOMES+=("$SESSION_HOME")
+    _r="$(realpath -m "$SESSION_HOME" 2>/dev/null || true)"
+    [ -n "$_r" ] && [ "$_r" != "$SESSION_HOME" ] && SESSION_HOMES+=("$_r")
+fi
+
 is_claude_state() {
-    local c="$1" home rest seg
+    local c="$1" home rest seg s ok
     case "$c" in *.md) ;; *) return 1 ;; esac
-    for home in "${HOMES[@]}"; do
+    [ "${#SESSION_HOMES[@]}" -gt 0 ] || return 1
+    for home in "${SESSION_HOMES[@]}"; do
         rest="${c#"$home"/.claude/}"
         [ "$rest" != "$c" ] || continue
         case "$rest" in
@@ -396,6 +452,11 @@ is_claude_state() {
             seg="${rest%%/*}"
             rest="${rest#"$seg"/memory/}"
             case "$seg" in '' | . | ..) continue ;; esac
+            # this project's memory only, never another project's (its
+            # MEMORY.md is loaded by every later session there)
+            ok=false
+            for s in "${MEMORY_SEGS[@]}"; do [ "$seg" = "$s" ] && ok=true; done
+            [ "$ok" = true ] || continue
             case "$rest" in */* | '') ;; *) return 0 ;; esac
             ;;
         esac
