@@ -131,6 +131,13 @@ The bash hook adds about 0.2 s per Bash call; the file hook about 15 ms.
   `~/.claude/settings.json`; needs `bubblewrap` and `socat`) for an OS-level
   limit on where Bash writes and what it connects to.
 - `mcp__*` tools and `WebFetch` are not routed through the hooks.
+- GnuPG: the guard refuses any Bash command that names `~/.gnupg`, secret
+  exports and agent control (`gpg-connect-agent` beyond
+  `updatestartuptty`/`getinfo`), but signing and decrypting through the agent
+  stay allowed. In a toolbox the agent socket in `/run/user/<uid>/gnupg` is
+  shared with the host, so the toolbox may be using the host's agent and
+  keys: set `GNUPGHOME` to the toolbox's GnuPG home spelled through `/home`
+  (e.g. `/home/<user>/toolboxes/<name>/.gnupg`) to give it its own socket.
 - Your shell environment is inherited: start Claude Code without unrelated
   tokens in it.
 

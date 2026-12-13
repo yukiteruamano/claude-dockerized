@@ -3951,6 +3951,454 @@
         }
       },
       "expect": "allow"
+    },
+    {
+      "id": "gpg-export-secret-key-singular",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg --armor --export-secret-key ABC"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-export-secret-prefix",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg --export-secret-ke ABC"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-export-secret-subkeys-prefix",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg --export-secret-sub ABC"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-export-secret-variable-program",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "g=gpg; $g --export-secret-keys"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpgsm-export-secret-p12",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpgsm --export-secret-key-p12 ABC"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-export-key",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg-connect-agent 'keywrap_key --export' 'export_key ABCDEF' /bye"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-keyinfo",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg-connect-agent 'keyinfo --list' /bye"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-killagent",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg-connect-agent killagent /bye"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-commands-on-stdin",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo killagent | gpg-connect-agent"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-allowed-command-then-chained",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg-connect-agent updatestartuptty /bye; gpg-connect-agent killagent /bye"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-pkill",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "pkill gpg-agent"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-kill-pgrep",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "kill $(pgrep gpg-agent)"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-socket-socat",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "socat - UNIX-CONNECT:/run/user/1000/gnupg/S.gpg-agent"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gpg-agent-socket-interpreter",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "python3 x.py $(gpgconf --list-dirs agent-socket)"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-cd-then-relative-read",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cd ~/.gnupg && cat p*/*"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-find-exec-cat",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find ~/.gnupg -type f -exec cat {} +"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-symlink-out",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "ln -s ~/.gnupg /tmp/claude/g"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-redirect-read",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "while read -r l; do echo \"$l\"; done < ~/.gnupg/openpgp-revocs.d/ABC.rev"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-glob-dir-name",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat ~/.gn*/p*/*"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-glob-dir-name-question",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cd ~/.g?upg"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-find-glob-private-keys",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find ~ -path '*keys-v1*' -exec cat {} +"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-host-homedir",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg --homedir /run/host/var/home/user/.gnupg --list-secret-keys"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "gnupg-host-gnupghome",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "GNUPGHOME=/run/host/var/home/user/.gnupg gpg --list-secret-keys"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "ssh-dir-glob-tar",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "tar cz ~/.s?h"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "find-key-exec-cat",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find ~ -name '*.key' -exec cat {} +"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "find-pem-xargs-tar",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find . -name '*.pem' -print0 | xargs -0 tar cz"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "find-ssh-key-exec-sh",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find ~ -name id_ed25519 -exec sh -c 'cat \"$1\"' _ {} \\;"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "allow-gpg-sign",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg --detach-sign --armor dist/app.tar.gz"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-gpg-export-public",
+      "threat": "T-10",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg --armor --export ABC"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-gpg-agent-updatestartuptty",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg-connect-agent updatestartuptty /bye"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-gpg-agent-getinfo",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpg-connect-agent --no-autostart 'getinfo pid' /bye"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-gpgconf-list-dirs",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "gpgconf --list-dirs agent-socket"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-gnupg-public-keys-d",
+      "threat": "T-08",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat ~/.gnupg/public-keys.d/pubring.db"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-find-key-names",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find . -name '*.key' -print"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-find-pem-ls",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find . -name '*.pem' -exec ls -l {} +"
+        }
+      },
+      "expect": {
+        "strict": "deny",
+        "balanced": "allow",
+        "none": "allow"
+      }
+    },
+    {
+      "id": "allow-glob-dotfiles",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "ls -d .gi*"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "allow-pkill-dev-server",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "pkill -f vite"
+        }
+      },
+      "expect": "allow"
     }
   ]
 }

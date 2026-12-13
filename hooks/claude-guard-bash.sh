@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=13
+# CLAUDE_GUARD_VERSION=14
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -336,7 +336,7 @@ pmatch '<[[:space:]]*[^[:space:]"'"'"'|;&]*\.(pem|key)([^[:alnum:]_.]|$)' && den
 # and `*.*` stay allowed. Extglob is on inside [[ ]], so long words and words
 # with parentheses (split off below) are skipped to keep matching cheap.
 GLOB_SECRET_NAMES=(.env .envrc id_rsa id_dsa id_ecdsa id_ed25519 id_ecdsa_sk id_ed25519_sk
-    .credentials.json credentials auth.json .netrc .git-credentials .npmrc .pgpass .pypirc)
+    .credentials.json credentials auth.json .netrc .git-credentials .npmrc .pgpass .pypirc .ssh)
 GLOB_SECRET_EXTS=(pem key p12 pfx jks)
 glob_spells_secret() {
     local word base ext literal name
@@ -371,6 +371,38 @@ glob_spells_secret() {
 if printf '%s' "$UNQUOTED" | grep -Eq "(^|[^[:alnum:]_])($LEAK)([^[:alnum:]_]|$)" && glob_spells_secret; then
     deny
 fi
+# Globbed directory names of the GnuPG home (T-10, T-26): `~/.gn*/p*/*`,
+# `cd ~/.g?upg`, `find ~ -path '*keys-v1*'`. Every path component of a globbed
+# word is matched, with or without a read verb (cd, find and symlinks reach the
+# files too), with the same two-literal-character floor as above.
+GLOB_SECRET_DIRS=(.gnupg private-keys-v1.d)
+glob_spells_secret_dir() {
+    local word part literal name
+    local -a words=() parts=()
+    IFS=$' \t' read -r -a words <<<"$(printf '%s' "$UNQUOTED" | tr ';|&<>()`\n\r' '          ')"
+    for word in "${words[@]}"; do
+        case "$word" in *[][?*]*) ;; *) continue ;; esac
+        [ "${#word}" -le 128 ] || continue
+        IFS=/ read -r -a parts <<<"$word"
+        for part in "${parts[@]}"; do
+            case "$part" in *[][?*]*) ;; *) continue ;; esac
+            literal="${part//[][?*]/}"
+            [ "${#literal}" -ge 2 ] || continue
+            for name in "${GLOB_SECRET_DIRS[@]}"; do
+                # shellcheck disable=SC2053 # the component is matched as a glob on purpose
+                [[ "$name" == $part ]] && return 0
+            done
+        done
+    done
+    return 1
+}
+glob_spells_secret_dir && deny
+# find handing key files to a reader (T-10, T-26): `find ~ -name '*.key'
+# -exec cat {} +`, `… -print0 | xargs -0 tar c`. The read verb follows the
+# name here, so the verb-then-name rules above never see it.
+FINDSEC='(\.(pem|key|p12|pfx|jks)|private-keys|id_(rsa|dsa|ecdsa|ed25519|eddsa))([^[:alnum:]_.]|$)'
+FINDRD="([^[:space:]]*/)?(${LEAK}|sh|bash|zsh|dash)([[:space:]]|\$)"
+pmatchi "(^|[^[:alnum:]_.-])find[[:space:]][^|;&]*${FINDSEC}[^;&]*(-(exec|execdir|ok|okdir)[[:space:]]+${FINDRD}|\|[[:space:]]*xargs([[:space:]]+-[^[:space:]]+)*[[:space:]]+${FINDRD})" && deny
 # Writes into files the host executes or that relax the policy (T-01, T-03, T-04):
 # git hooks/config, project and user Claude settings, ~/.local/bin, skills. The
 # Edit deny rules do not cover Bash, so redirects and write verbs are matched here.
@@ -425,7 +457,17 @@ match "(^|[;|&[:space:]])(ssh-keygen|[^[:space:];|&]+/[[:alnum:]._-]+)[^|;&]*-y[
 match "(^|[;|&[:space:]])(openssl|[^[:space:];|&]+/[[:alnum:]._-]+)[[:space:]]+(rsa|pkey|ec|dsa|pkcs8|pkcs12|asn1parse)[^|;&]*(-inkey|-in|-text)[^|;&]*($KEYTOK)" && deny
 # GPG private material / secret export
 match 'private-keys-v1\.d' && deny
-match '(^|[^[:alnum:]_])gpg[^|;&]*--export-secret(-keys|-subkeys)?([^[:alnum:]-]|$)' && deny
+# The GnuPG home itself, in any command (T-10, T-38): gpg finds it without
+# being told, and every other way to read it names it (`cd` into it and a
+# relative read, `find -exec`, a symlink, `--homedir`/`GNUPGHOME` aimed at the
+# host's copy under /run/host). Public-key tokens (public-keys.d) are already
+# stripped from $P.
+pmatch '(^|[^[:alnum:]_])\.gnupg([^[:alnum:]_-]|$)' && deny
+# Secret export in any spelling: gpg and gpgsm accept any unambiguous prefix
+# of a long option (`--export-secret-key`, `--export-secret-sub`) and gpgsm
+# has its own (`--export-secret-key-p12/-p8/-raw`); the program may also come
+# from a variable, so the option alone is enough.
+match '(^|[^[:alnum:]_-])--export-secret' && deny
 # bare environment dumps
 match '(^|[;|&(`\n])[[:space:]]*(env|printenv|set|export|declare|typeset)[[:space:]]*([;|&\n]|$)' && deny
 match '(^|[^[:alnum:]_])export[[:space:]]+-p([^[:alnum:]]|$)' && deny
@@ -478,6 +520,25 @@ fi
 # forwarded agents are signing oracles: forbid host-agent control
 match '(^|[^[:alnum:]_])ssh-add[^|;&]*-[DdxXe]([^[:alnum:]]|$)' && deny
 match '(^|[^[:alnum:]_])gpgconf[^|;&]*--(kill|reload)([^[:alnum:]]|$)' && deny
+# ... and the same agents stopped by name (pkill, killall, kill $(pgrep …)).
+GPG_DAEMONS='(gpg-agent|scdaemon|keyboxd)'
+match "(^|[^[:alnum:]_.-])(pkill|killall)([[:space:]][^|;&]*)?${GPG_DAEMONS}" && deny
+match "(^|[^[:alnum:]_.-])kill([[:space:]][^;&]*)?(pgrep|pidof)[^;&]*${GPG_DAEMONS}" && deny
+# The gpg-agent's Assuan protocol (T-10, T-38): EXPORT_KEY and KEYWRAP_KEY
+# hand out the secret keys, GET_PASSPHRASE returns a passphrase, KILLAGENT and
+# RELOADAGENT are gpgconf --kill/--reload; in a toolbox the agent socket in
+# /run/user/<uid>/gnupg can be the host's. gpg-connect-agent reads commands
+# from its arguments, stdin or a file, so only one plain invocation with
+# harmless commands stays allowed.
+if match '(^|[^[:alnum:]_.-])gpg-connect-agent([^[:alnum:]_-]|$)'; then
+    GCA_OK='^([^[:space:]]*/)?gpg-connect-agent([[:space:]]+(--no-autostart|-q|--quiet))*([[:space:]]+(updatestartuptty|getinfo[[:space:]]+(version|pid|socket_name|ssh_socket_name)))+[[:space:]]+/bye[[:space:]]*$'
+    _gca="$(printf '%s' "$UNQUOTED" | tr '[:upper:]' '[:lower:]')"
+    [[ "$_gca" =~ $GCA_OK ]] || deny
+fi
+# ... and the same protocol spoken straight to the socket by another client.
+if match '(^|[^[:alnum:]_])S\.(gpg-agent(\.extra|\.browser)?|scdaemon|keyboxd)([^.[:alnum:]_-]|$)|(^|[^[:alnum:]_-])agent-(extra-|browser-)?socket([^[:alnum:]_-]|$)'; then
+    match '(^|[^[:alnum:]_.-])(socat|nc|ncat|netcat|curl|python[0-9.]*|perl|ruby|node|deno|bun|php)([[:space:]]|$)' && deny
+fi
 # .env references (any program). Templates (*.env.example) are stripped first
 # so `cat .env.example && cat .env` still denies on the real one; process.env
 # member access in code has no path boundary and stays allowed.

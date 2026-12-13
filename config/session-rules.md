@@ -27,6 +27,9 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   GnuPG private keys, credential stores (`.credentials.json`,
   `.git-credentials`, `.netrc`, docker/gh/kube/gcloud/aws configs), the
   desktop keyring, `pass` and browser profiles.
+- GnuPG: use `gpg` normally (sign, verify, encrypt, decrypt, list), but never
+  name `~/.gnupg` in a command, export secret keys, or stop, reload or drive
+  the gpg-agent (`gpg-connect-agent` only for `updatestartuptty`/`getinfo`).
 - Only modify files inside the project directory, `/tmp/claude`, the session
   scratchpad (`/tmp/claude-<uid>/…`), plan files (`~/.claude/plans/*.md`) and
   auto memory (`~/.claude/projects/<project>/memory/*.md`). Never
