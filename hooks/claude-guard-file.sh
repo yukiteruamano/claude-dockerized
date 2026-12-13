@@ -2,11 +2,10 @@
 # claude-guard-file.sh - Claude Code PreToolUse hook
 # (matcher: Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep).
 #
-# Native security enforcement for claude-dockerized. Mounted read-only into the
-# container at /home/coder/.claude/hooks-guard/. Edit the repo copy (hooks/)
-# and run `claude-dockerized config sync`: the installed copy under
-# ~/.config/claude-dockerized/hooks/ is verified byte for byte, and local
-# edits there are reported as drift and restored (with a .bak).
+# Native security enforcement for Claude Code (claude-guard). install.sh
+# copies this file root-owned to /etc/claude-code/hooks-guard/, where the
+# managed policy wires it; `install.sh check` verifies the installed copy
+# byte for byte against the repo. Edit the repo copy (hooks/) and reinstall.
 #
 # Protocol: JSON via stdin, exit 2 + stderr blocks, exit 0 means no objection.
 # Any other exit is a non-blocking error for Claude Code (the tool still
@@ -16,14 +15,14 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_DOCKERIZED_GUARD_VERSION=7
+# CLAUDE_GUARD_VERSION=8
 
 set -u
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Trusted tool path (T-04): never the inherited PATH (see claude-guard-bash.sh).
-TRUSTED_PATH="/usr/local/lib/claude-dockerized/bin:/usr/bin:/bin"
+TRUSTED_PATH="/usr/bin:/bin"
 if [ -r "$HOOK_DIR/hook-path" ]; then
     IFS= read -r TRUSTED_PATH <"$HOOK_DIR/hook-path" || true
 fi
@@ -32,12 +31,12 @@ export PATH="$TRUSTED_PATH"
 unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 
 deny_reason() {
-    printf 'Blocked by claude-dockerized security policy: %s\n' "$1" >&2
+    printf 'Blocked by claude-guard security policy: %s\n' "$1" >&2
     exit 2
 }
 
 # Policy mode: ./policy-mode wins over the env fallback; unknown → strict.
-POLICY_MODE="${CLAUDE_DOCKERIZED_POLICY:-balanced}"
+POLICY_MODE="${CLAUDE_GUARD_POLICY:-balanced}"
 if [ -r "$HOOK_DIR/policy-mode" ]; then
     IFS= read -r POLICY_MODE <"$HOOK_DIR/policy-mode" || true
 fi
@@ -156,12 +155,12 @@ Edit | MultiEdit | Write | NotebookEdit) WRITES=true ;;
 esac
 
 deny_read() {
-    printf 'Blocked by claude-dockerized security policy: refusing to read %s\n' "$1" >&2
+    printf 'Blocked by claude-guard security policy: refusing to read %s\n' "$1" >&2
     exit 2
 }
 
 deny_write() {
-    printf 'Blocked by claude-dockerized security policy: write outside project directory: %s\n' "$1" >&2
+    printf 'Blocked by claude-guard security policy: write outside project directory: %s\n' "$1" >&2
     exit 2
 }
 
@@ -222,16 +221,14 @@ check_deny_read() {
 
 # --- Path forms ---
 # Claude Code expands a leading `~` itself, so `~/.bashrc` is the home's
-# .bashrc, never "<project>/~/.bashrc". The home is the hook's $HOME and the
-# container's /home/coder (settings `env` could move $HOME); both are checked.
-HOMES=(/home/coder)
-case "${HOME:-}" in
-/home/coder | "") ;;
-/*) HOMES=("$HOME" /home/coder) ;;
-esac
-# ./homes (root-owned next to the hook, written by guard/install-guard.sh; T-38)
-# lists more homes, one absolute path per line: in a toolbox $HOME is the
+# .bashrc, never "<project>/~/.bashrc". The homes are the hook's $HOME plus
+# every absolute path listed in ./homes (root-owned, written by install.sh,
+# T-38): settings `env` could move $HOME, and in a toolbox $HOME is the
 # toolbox's own home while the real one stays mounted and reachable.
+HOMES=()
+case "${HOME:-}" in
+/?*) HOMES+=("${HOME%/}") ;;
+esac
 if [ -r "$HOOK_DIR/homes" ]; then
     while IFS= read -r _home || [ -n "$_home" ]; do
         case "$_home" in
@@ -420,8 +417,8 @@ deny_outside() {
 
 # Strict mode also protects files the host executes or that relax the policy
 # (T-01, T-03): git hooks/config, submodules, MCP servers, project Claude
-# settings, commands and agents. In balanced mode
-# the wrapper's session integrity check reports changes to them instead.
+# settings, commands and agents. Balanced mode leaves them writable (review
+# their diffs: they run on the host or in later sessions).
 is_protected() {
     case "$1" in
     */.git/hooks/* | */.git/config | */.gitmodules | */.mcp.json | */.claude/settings.json | */.claude/settings.local.json | */.claude/commands/* | */.claude/agents/*) return 0 ;;

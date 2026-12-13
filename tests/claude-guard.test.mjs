@@ -9,10 +9,10 @@
 // in strict/balanced/none alike).
 //
 // Staging mirrors production: hooks + guard-eval.js + policies/*.json are
-// copied next to each other exactly like ensure_claude_dockerized_config does.
+// copied next to each other exactly like install.sh lays them out.
 //
 // Threats: T-19 (environment dumps), T-25 (cloud metadata), T-26 (secret
-// file reads, symlink escapes) - see docs/security/THREAT-MODEL.md.
+// file reads, symlink escapes) - see docs/THREAT-MODEL.md.
 //
 // Usage: node tests/claude-guard.test.mjs
 
@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stageHooks, runHook, cleanup } from "./lib/hook-runner.mjs";
 
-// Stage the hooks next to their ./policies data, exactly like the wrapper does.
+// Stage the hooks next to their ./policies data, exactly like install.sh does.
 const stage = stageHooks();
 
 // Real project tree so symlink escapes can be exercised with the real filesystem.

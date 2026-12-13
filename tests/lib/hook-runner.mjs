@@ -1,6 +1,6 @@
 // hook-runner.mjs - shared staging + invocation helpers for the guard tests.
 //
-// Staging mirrors production (ensure_claude_dockerized_config): the hooks,
+// Staging mirrors production (install.sh): the hooks,
 // guard-eval.js and policies/*.json sit next to each other in one directory.
 //
 // Verdicts follow the Claude Code hook protocol, not "any non-zero exit":
@@ -88,7 +88,7 @@ export function runHook(stage, script, { mode = "balanced", payload, raw, env = 
     input,
     encoding: "utf8",
     cwd,
-    env: { ...process.env, CLAUDE_DOCKERIZED_POLICY: mode, ...env },
+    env: { ...process.env, CLAUDE_GUARD_POLICY: mode, ...env },
   });
   const code = res.status ?? -1;
   const stderr = res.stderr ?? "";

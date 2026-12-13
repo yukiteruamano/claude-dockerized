@@ -1,5 +1,5 @@
 #!/bin/bash
-# Standalone guard install (guard/install-guard.sh, T-38): the guard is
+# Guard install (install.sh, T-38): the guard is
 # installed into a staging managed dir, wired to the installed hooks, pinned
 # to the trusted tool path, policy mode and extra homes; `check` verifies it
 # and reports drift; install refuses foreign managed files and non-root runs.
@@ -15,7 +15,7 @@ T_SUITE="guard-install"
 # shellcheck source=tests/lib/assert.sh
 source "$SCRIPT_DIR/lib/assert.sh"
 
-INSTALLER="$REPO_DIR/guard/install-guard.sh"
+INSTALLER="$REPO_DIR/install.sh"
 TMP="$(t_tmpdir)"
 trap 'rm -rf "$TMP"' EXIT
 export NO_COLOR=1
@@ -52,7 +52,7 @@ assert_eq "$(cat "$DEST/hooks-guard/policy-mode")" "balanced" "T-38 default poli
 homes="$(cat "$DEST/hooks-guard/homes")"
 check "T-38 homes lists the toolbox home" has_line "$(realpath "$FAKE_HOME")" "$homes"
 check "T-38 homes lists the --home directory" has_line "$(realpath "$REAL_HOME")" "$homes"
-check "T-38 session rules installed" cmp -s "$REPO_DIR/guard/session-rules.md" "$DEST/CLAUDE.md"
+check "T-38 session rules installed" cmp -s "$REPO_DIR/config/session-rules.md" "$DEST/CLAUDE.md"
 
 # --- managed policy -------------------------------------------------------
 assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.hooks[0].command).join(" ")')" \
@@ -60,26 +60,26 @@ assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.hooks[0].command).join(" ")')" \
     "T-38 managed hooks point at the installed copy"
 assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.matcher).join(" ")')" \
     "$(node -e 'const s=require(process.argv[1]);console.log(s.hooks.PreToolUse.map(h=>h.matcher).join(" "))' "$REPO_DIR/config/managed-settings.json")" \
-    "T-38 matchers are the container's"
+    "T-38 matchers are the template's"
 assert_eq "$(json 's.allowManagedHooksOnly')" "true" "T-38 only managed hooks run"
 assert_eq "$(json 's.permissions.disableBypassPermissionsMode')" "disable" "T-38 bypass mode disabled"
 assert_eq "$(json 's.env.BASH_ENV')" "" "T-38 BASH_ENV pinned empty"
-assert_eq "$(json 's.env.CLAUDE_DOCKERIZED_POLICY')" "balanced" "T-38 env policy matches the pin"
+assert_eq "$(json 's.env.CLAUDE_GUARD_POLICY')" "balanced" "T-38 env policy matches the pin"
 assert_eq "$(json '"sandbox" in s')" "false" "T-38 the native sandbox is not forced off"
 assert_eq "$(json '"DISABLE_AUTOUPDATER" in s.env')" "false" "T-38 native auto-updates stay on by default"
 check "T-38 host deny rules added" has_text "Bash(flatpak-spawn *)" "$(cat "$DEST/managed-settings.json")"
-check "T-38 the container's deny rules are kept" has_text "Read(//proc/*/environ)" "$(cat "$DEST/managed-settings.json")"
+check "T-38 the template's deny rules are kept" has_text "Read(//proc/*/environ)" "$(cat "$DEST/managed-settings.json")"
 
 # --- check ----------------------------------------------------------------
 check "T-38 check passes on a fresh install" check_staged
 printf '\n# local edit\n' >>"$DEST/hooks-guard/claude-guard-bash.sh"
 out="$(check_output)"
-check_not "T-38 check fails on an edited hook" check_staged
+check_not "T-15 check fails on an edited hook" check_staged
 check "T-38 check names the edited hook" has_text "claude-guard-bash.sh differs" "$out"
 check "T-38 reinstall restores the hook" install_staged
 check "T-38 check passes after reinstall" check_staged
 node -e 'const f=process.argv[1];const s=require(f);s.permissions.deny=[];require("fs").writeFileSync(f,JSON.stringify(s,null,2)+"\n")' "$DEST/managed-settings.json"
-check_not "T-38 check fails on an emptied deny list" check_staged
+check_not "T-15 check fails on an emptied deny list" check_staged
 check "T-38 reinstall restores the policy" install_staged
 
 # --- the installed hooks protect the extra home ---------------------------
@@ -129,7 +129,7 @@ if [ "$(id -u)" -ne 0 ]; then
     check_not "T-38 a real install needs root" test -e "$TMP/needs-root"
     check "T-38 the refusal says how to run it" has_text "needs root" "$out"
     out="$("$INSTALLER" check --dest "$DEST" 2>&1)"
-    check "T-38 check flags a user-owned guard" has_text "is not owned by root" "$out"
+    check "T-15 check flags a user-owned guard" has_text "is not owned by root" "$out"
 fi
 
 t_summary

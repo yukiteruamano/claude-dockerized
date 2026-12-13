@@ -63,7 +63,7 @@ for (const c of corpus.cases) {
   const script = SCRIPTS[c.hook];
   if (!script) throw new Error(`case ${c.id}: unknown hook ${c.hook}`);
   const payload = substitute(c.payload);
-  // policy_mode_file: stage a ./policy-mode with this content (the wrapper's
+  // policy_mode_file: stage a ./policy-mode with this content (install.sh's
   // read-only mode pin) for this case only.
   let caseStage = stage;
   if (typeof c.policy_mode_file === "string") {

@@ -102,7 +102,7 @@ for (const omit of [["jq"], ["jq", "python3"], ["jq", "python3", "node"]]) {
 report.check("mode STRICT folds to strict", bash(base, { mode: "STRICT", payload: DEV_IDIOM, env: env() }), "deny");
 report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", payload: DEV_IDIOM, env: env() }), "deny");
 {
-  // The wrapper writes the mode next to the hooks (read-only mount); an env
+  // install.sh writes the mode next to the hooks (root-owned); an env
   // override (e.g. from project settings "env") must not relax it.
   const s = freshStage();
   writeFileSync(join(s, "policy-mode"), "strict\n");

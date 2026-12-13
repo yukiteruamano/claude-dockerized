@@ -6,7 +6,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [master, solo-guard]
   pull_request:
 
 permissions:
@@ -28,8 +28,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          bash -n bin/claude-dockerized install.sh run-simple.sh
-          for f in lib/*.sh completions/*.sh hooks/*.sh guard/*.sh tests/*.sh tests/lib/*.sh tests/integration/*.sh; do
+          for f in install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do
             bash -n "$f"
           done
 
@@ -40,23 +39,8 @@ jobs:
         env:
           SHELLCHECK_OPTS: -x -S warning
 
-  dockerfile:
-    name: Dockerfile
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Hadolint
-        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
-        with:
-          dockerfile: Dockerfile
-          config: .hadolint.yaml
-
   tests:
-    name: Test suites (no Docker)
+    name: Test suites
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -71,20 +55,11 @@ jobs:
       - name: JS syntax
         run: |
           node --check hooks/guard-eval.js
-          node --check lib/migrate-settings.js
-          node --check lib/merge-allow-patterns.js
-          node --check guard/render-managed-settings.js
+          node --check lib/render-managed-settings.js
           for f in tests/*.mjs tests/lib/*.mjs; do node --check "$f"; done
 
-      - name: All suites (guard, corpus, wrapper, mounts, config, update, CLI)
+      - name: All suites (guard, corpus, evaluator, installer, threat matrix)
         run: bash tests/run-all.sh --verbose
-
-      - name: Config sync round-trip (ephemeral HOME)
-        run: |
-          export HOME="$RUNNER_TEMP/fakehome"
-          mkdir -p "$HOME"
-          bash bin/claude-dockerized config sync
-          bash bin/claude-dockerized config sync --check
 
   hooks-minimal:
     # The hooks' fallback parsers: no jq and no python3, only bash + node.
@@ -107,44 +82,3 @@ jobs:
           node tests/claude-guard.test.mjs
           node tests/guard-failure-modes.test.mjs
           node tests/guard-bypass-corpus.test.mjs
-
-  integration:
-    name: Container runtime (Docker)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    needs: [tests, dockerfile]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          load: true
-          tags: claude-dockerized:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Runtime security contract
-        run: bash tests/integration/container.test.sh
-
-      - name: Opt-in image options (no setuid bits, no Docker CLI)
-        run: |
-          docker build --build-arg STRIP_SETUID=1 --build-arg DOCKER_CLI=0 -t claude-dockerized:hardened .
-          test -z "$(docker run --rm --entrypoint bash claude-dockerized:hardened -c 'find / -xdev -perm /6000 -type f')"
-          ! docker run --rm --entrypoint bash claude-dockerized:hardened -c 'command -v docker'
-          docker run --rm --entrypoint bash claude-dockerized:hardened -c 'claude --version'
-
-      - name: Vulnerability scan (report only)
-        # v0.35.0+ are immutable releases (unaffected by CVE-2026-33634).
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        continue-on-error: true
-        with:
-          image-ref: claude-dockerized:latest
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "0"

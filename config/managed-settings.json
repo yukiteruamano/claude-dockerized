@@ -1,19 +1,14 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "env": {
-    "DISABLE_AUTOUPDATER": "1",
     "LD_PRELOAD": "",
     "BASH_ENV": "",
     "ENV": "",
     "NODE_OPTIONS": "",
     "NODE_PATH": "",
-    "CLAUDE_DOCKERIZED_POLICY": "balanced"
+    "CLAUDE_GUARD_POLICY": "balanced"
   },
   "allowManagedHooksOnly": true,
-  "sandbox": {
-    "enabled": false
-  },
-  "cleanupPeriodDays": 7,
   "permissions": {
     "disableBypassPermissionsMode": "disable",
     "ask": [
@@ -62,7 +57,37 @@
       "Bash(reboot *)",
       "Bash(docker * --privileged *)",
       "Bash(docker * -v /:/ *)",
-      "Bash(curl *169.254.169.254*)"
+      "Bash(curl *169.254.169.254*)",
+      "Read(~/.local/share/keyrings/**)",
+      "Read(~/.password-store/**)",
+      "Read(~/.mozilla/**)",
+      "Read(~/.config/google-chrome/**)",
+      "Read(~/.config/chromium/**)",
+      "Read(~/.config/BraveSoftware/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.kube/**)",
+      "Read(~/.docker/config.json)",
+      "Read(~/.config/gh/hosts.yml)",
+      "Read(~/.config/gcloud/**)",
+      "Read(~/.netrc)",
+      "Read(~/.git-credentials)",
+      "Read(~/.npmrc)",
+      "Read(~/.pypirc)",
+      "Edit(//etc/claude-code/**)",
+      "Edit(~/.bashrc)",
+      "Edit(~/.bash_profile)",
+      "Edit(~/.profile)",
+      "Edit(~/.zshrc)",
+      "Edit(~/.config/autostart/**)",
+      "Edit(~/.config/systemd/**)",
+      "Edit(~/.ssh/**)",
+      "Edit(~/.local/share/claude/**)",
+      "Bash(flatpak-spawn *)",
+      "Bash(host-spawn *)",
+      "Bash(distrobox-host-exec *)",
+      "Bash(pkexec *)",
+      "Bash(systemd-run *)",
+      "Bash(secret-tool *)"
     ]
   },
   "hooks": {
@@ -72,7 +97,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/coder/.claude/hooks-guard/claude-guard-bash.sh",
+            "command": "/etc/claude-code/hooks-guard/claude-guard-bash.sh",
             "timeout": 30
           }
         ]
@@ -82,7 +107,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/home/coder/.claude/hooks-guard/claude-guard-file.sh",
+            "command": "/etc/claude-code/hooks-guard/claude-guard-file.sh",
             "timeout": 30
           }
         ]

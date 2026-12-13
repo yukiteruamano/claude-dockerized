@@ -1,11 +1,10 @@
 #!/bin/bash -p
 # claude-guard-bash.sh - Claude Code PreToolUse hook (matcher: Bash).
 #
-# Native security enforcement for claude-dockerized. Mounted read-only into the
-# container at /home/coder/.claude/hooks-guard/. Edit the repo copy (hooks/)
-# and run `claude-dockerized config sync`: the installed copy under
-# ~/.config/claude-dockerized/hooks/ is verified byte for byte, and local
-# edits there are reported as drift and restored (with a .bak).
+# Native security enforcement for Claude Code (claude-guard). install.sh
+# copies this file root-owned to /etc/claude-code/hooks-guard/, where the
+# managed policy wires it; `install.sh check` verifies the installed copy
+# byte for byte against the repo. Edit the repo copy (hooks/) and reinstall.
 #
 # Protocol: Claude Code passes tool input as JSON via stdin. Exit 2 + stderr
 # blocks the action (feedback to Claude); exit 0 means no objection and the
@@ -16,10 +15,10 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_DOCKERIZED_GUARD_VERSION=9
+# CLAUDE_GUARD_VERSION=10
 #
-# Policy modes (./policy-mode, written by the wrapper next to this hook on the
-# read-only mount; CLAUDE_DOCKERIZED_POLICY is only a fallback because project
+# Policy modes (./policy-mode, written root-owned by install.sh next to this
+# hook; CLAUDE_GUARD_POLICY is only a fallback because project
 # settings can inject env vars; default "balanced"; unknown values → strict):
 #   strict   — every vendored policy pattern is enforced as-is.
 #   balanced — cloud-tenant rules, admin_bypass rules and patterns that fire on
@@ -39,8 +38,8 @@ POLICIES_DIR="$HOOK_DIR/policies"
 
 # Trusted tool path (T-04): never the inherited PATH, whose first entry is the
 # session-writable ~/.local/bin. ./hook-path (read-only mount; tests stage their
-# own) may pin it; the default holds the image's root-owned binaries.
-TRUSTED_PATH="/usr/local/lib/claude-dockerized/bin:/usr/bin:/bin"
+# own) may pin it; the default holds the system's root-owned binaries.
+TRUSTED_PATH="/usr/bin:/bin"
 if [ -r "$HOOK_DIR/hook-path" ]; then
     IFS= read -r TRUSTED_PATH <"$HOOK_DIR/hook-path" || true
 fi
@@ -49,12 +48,12 @@ export PATH="$TRUSTED_PATH"
 unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 
 deny_reason() {
-    printf 'Blocked by claude-dockerized security policy: %s\n' "$1" >&2
+    printf 'Blocked by claude-guard security policy: %s\n' "$1" >&2
     exit 2
 }
 
 # Policy mode: ./policy-mode wins over the env fallback; unknown → strict.
-POLICY_MODE="${CLAUDE_DOCKERIZED_POLICY:-balanced}"
+POLICY_MODE="${CLAUDE_GUARD_POLICY:-balanced}"
 if [ -r "$HOOK_DIR/policy-mode" ]; then
     IFS= read -r POLICY_MODE <"$HOOK_DIR/policy-mode" || true
 fi
@@ -108,7 +107,7 @@ MAX_COMMAND_CHARS=65536
 NORM="$(printf '%s' "$CMD" | sed -e 's/\${IFS[^}]*}/ /gI' -e 's/\$IFS\(\$[0-9@*]\)\{0,1\}/ /gI' -e "s/\\$'\\\\t'/ /g" -e "s/\\$'\\\\n'/ /g")"
 
 deny() {
-    printf 'Blocked by claude-dockerized security policy: %s\n' "$CMD" >&2
+    printf 'Blocked by claude-guard security policy: %s\n' "$CMD" >&2
     exit 2
 }
 
@@ -256,10 +255,9 @@ match "${DOCKER}"'--mount[^|;&]*(source|src)[[:space:]]*=[[:space:]]*/[/.]*([[:s
 match "${DOCKER}"'--cap-add([=[:space:]]|$)' && deny
 match "${DOCKER}"'--(pid|userns|ipc|uts|cgroupns)[=[:space:]]+["'"'"']?host' && deny
 match "${DOCKER}"'--security-opt[=[:space:]]+["'"'"']?[^[:space:]]*(unconfined|label[=:]disable)' && deny
-# Host and toolbox installs (guard/install-guard.sh, T-38). Leaving the
-# toolbox for the host session, other privilege tools, persistence through the
-# user's service manager or cron, and the desktop secret stores. None of these
-# exist in the claude-dockerized image, so they cost nothing there.
+# Host and toolbox installs (T-38): leaving the toolbox for the host session,
+# other privilege tools, persistence through the user's service manager or
+# cron, and the desktop secret stores.
 match '(^|[^[:alnum:]_.-])(flatpak-spawn|host-spawn|distrobox-host-exec|nsenter)([^[:alnum:]_-]|$)' && deny
 match '(^|[;&|(`{!]|\$\()[[:space:]]*(pkexec|doas|run0|su)([[:space:]]|$)' && deny
 match '(^|[^[:alnum:]_.-])systemd-run([^[:alnum:]_-]|$)' && deny
@@ -352,7 +350,7 @@ fi
 # Edit deny rules do not cover Bash, so redirects and write verbs are matched here.
 WRITEV='(>>?|(^|[^[:alnum:]_.-])(tee|cp|mv|ln|install|truncate|touch|chmod|chown|rm|dd|rsync|sed[[:space:]]+-[a-zA-Z]*i[^|;&]*)[[:space:]])'
 PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings(\.local)?\.json|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$)'
-# ... and, on a host or toolbox install (guard/install-guard.sh, T-38), the
+# ... and, on a host or toolbox install (T-38), the
 # files the user's next login or shell runs (shell startup files, autostart,
 # systemd user units, environment.d, SSH authorized_keys/rc), the Claude Code
 # binaries, the guard itself, and the rootless container storage, whose layers
@@ -460,7 +458,7 @@ if printf '%s' "$_STRIPPED" | grep -qE '(^|[^[:alnum:]_.])\.env([^[:alnum:]_]|$)
 # answer "ask" through the PreToolUse JSON protocol (exit 0 + permissionDecision).
 GITOPTS='([[:space:]]+(-[Cc][[:space:]]+[^[:space:];&|]+|--(git-dir|work-tree|namespace|exec-path|config-env|super-prefix)[[:space:]]+[^-[:space:];&|][^[:space:];&|]*|-[^[:space:];&|]*))*'
 if printf '%s\n%s' "$CMD" "$UNQUOTED" | grep -Eq "(^|[^[:alnum:]_.-])git${GITOPTS}[[:space:]]+push([[:space:];&|)]|\$)"; then
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-dockerized: git push needs your confirmation"}}'
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-guard: git push needs your confirmation"}}'
 fi
 
 exit 0

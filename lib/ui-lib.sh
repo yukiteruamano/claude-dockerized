@@ -1,12 +1,11 @@
 #!/bin/bash
-# ui-lib.sh - terminal output for claude-dockerized (colors, symbols, levels).
-# Sourced by lib/config-lib.sh (and through it by every script). Not
-# executable directly; no `set -e`.
+# ui-lib.sh - terminal output for claude-guard (colors, symbols, levels).
+# Sourced by install.sh. Not executable directly; no `set -e`.
 #
 # - info/success go to stdout; warnings/errors go to stderr, so piping the
 #   output of a command never mixes diagnostics into the data.
 # - Color only when the target stream is a terminal, never with NO_COLOR
-#   (https://no-color.org), TERM=dumb or --no-color; CLICOLOR_FORCE=1 forces
+#   (https://no-color.org) or TERM=dumb; CLICOLOR_FORCE=1 forces
 #   it (e.g. for `less -R`).
 # - ASCII symbols when the locale is not UTF-8.
 

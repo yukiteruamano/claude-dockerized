@@ -1,27 +1,24 @@
 #!/bin/bash
 # Run every test suite: Node (tests/*.test.mjs) and Bash (tests/*.test.sh).
-# The Docker integration suite runs with --integration (it skips by itself
-# when no daemon is reachable). Exits non-zero when any suite fails.
+# Exits non-zero when any suite fails.
 #
-# A suite that skips itself (missing gpg or Docker) is counted and listed, so a
-# green run never hides coverage that did not execute.
+# A suite that skips itself (missing node or timeout in /usr/bin:/bin) is
+# counted and listed, so a green run never hides coverage that did not execute.
 #
-# Usage: bash tests/run-all.sh [--integration] [--verbose] [--no-skip]
+# Usage: bash tests/run-all.sh [--verbose] [--no-skip]
 #   --verbose  also list every known gap (GUARD_TEST_VERBOSE=1)
 #   --no-skip  fail when any suite skipped itself
 set -e
 
 TESTS_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
-integration=false
 no_skip=false
 for arg in "$@"; do
     case "$arg" in
-    --integration) integration=true ;;
     --verbose) export GUARD_TEST_VERBOSE=1 ;;
     --no-skip) no_skip=true ;;
     -h | --help)
-        sed -n '2,12p' "${BASH_SOURCE[0]}"
+        sed -n '2,10p' "${BASH_SOURCE[0]}"
         exit 0
         ;;
     *)
@@ -35,7 +32,6 @@ suites=()
 for f in "$TESTS_DIR"/*.test.mjs "$TESTS_DIR"/*.test.sh; do
     [ -f "$f" ] && suites+=("$f")
 done
-[ "$integration" = true ] && suites+=("$TESTS_DIR/integration/container.test.sh")
 
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT

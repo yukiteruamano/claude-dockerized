@@ -7,8 +7,3 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-  # Base image tag/digest in the Dockerfile.
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: weekly

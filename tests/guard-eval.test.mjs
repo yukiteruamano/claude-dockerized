@@ -118,24 +118,6 @@ for (const mode of ["strict", "balanced"]) {
   cleanup(s);
 }
 
-// Profile allow rules (lib/merge-allow-patterns.js, T-36): a rule that would
-// cut everything or an attack out of a command is refused.
-{
-  const dir = mkdtempSync(join(tmpdir(), "merge-allow-"));
-  const globalFile = join(dir, "global.json");
-  const profileFile = join(dir, "profile.json");
-  writeFileSync(globalFile, readFileSync(join(repo, "policies/allow-patterns.json")));
-  const merge = (pattern) => {
-    writeFileSync(profileFile, JSON.stringify([{ id: "team-rule", pattern, reason: "test" }]));
-    return spawnSync("node", [join(repo, "lib/merge-allow-patterns.js"), globalFile, profileFile], { encoding: "utf8" }).status;
-  };
-  for (const pattern of [".*", "^", "x?", "\\bnc\\b", "/bin/sh", "rm\\s+-rf", "169\\.254"]) {
-    report.check(`profile allow rule ${JSON.stringify(pattern)} is refused`, merge(pattern), 3);
-  }
-  report.check("a narrow profile allow rule is accepted", merge("^make deploy-staging$"), 0);
-  cleanup(dir);
-}
-
 // Rules rewritten into the backtracking-free form (^(?=(?<g1>.*?A))\k<g1>…,
 // policies/README.md) only work line by line with the m flag.
 for (const rule of [...unsafe, ...injection]) {

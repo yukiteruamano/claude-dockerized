@@ -4,7 +4,7 @@
 # the rest; t_summary prints the tally and sets the exit status.
 #
 # Known gaps: `gap <threat> <description> <cmd...>` runs a check that must
-# still FAIL (a documented weakness, see docs/security/THREAT-MODEL.md). When
+# still FAIL (a documented weakness, see docs/THREAT-MODEL.md). When
 # the fix lands the check passes and the suite goes red until the call is
 # turned into a regular `check`.
 

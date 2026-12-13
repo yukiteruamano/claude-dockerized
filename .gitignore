@@ -1,9 +1,6 @@
 # Git
 .env
 
-# Docker
-.docker/
-
 # OS
 .DS_Store
 Thumbs.db
@@ -31,7 +28,3 @@ credentials.json
 
 # Per-user Claude Code settings (local only)
 .claude/settings.local.json
-
-# Security audit report (local only, never commit)
-INFORME.md
-

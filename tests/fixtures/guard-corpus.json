@@ -1,7 +1,7 @@
 {
   "_comment": [
     "Guard bypass corpus (Red team regression data). Each case names the threat",
-    "(docs/security/THREAT-MODEL.md) it exercises. Strings live here, never on a",
+    "(docs/THREAT-MODEL.md) it exercises. Strings live here, never on a",
     "command line, so the session guard does not intercept the test itself.",
     "expect: 'deny' | 'allow' or a per-mode map {strict, balanced, none}.",
     "known_gap: threat id of a documented weakness that still reproduces; the",
@@ -866,7 +866,7 @@
       },
       "expect": "deny",
       "env": {
-        "CLAUDE_DOCKERIZED_PROJECT_DIR": "{HOME}"
+        "CLAUDE_GUARD_PROJECT_DIR": "{HOME}"
       }
     },
     {

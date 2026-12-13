@@ -4,6 +4,6 @@
 external-sources=true
 source-path=SCRIPTDIR
 
-# Scripts source lib/config-lib.sh via resolved $BIN_DIR/$REPO_ROOT variables,
-# which shellcheck cannot follow statically.
+# install.sh sources lib/ui-lib.sh via the resolved $REPO_ROOT, which
+# shellcheck cannot follow statically.
 disable=SC1091
