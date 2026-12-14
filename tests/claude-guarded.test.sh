@@ -146,6 +146,17 @@ check "T-40 the detected PATH dir is read-only" has_args "--ro-bind $U/tools/bin
 check "T-40 ~/.ssh is not mounted" lacks_text " $U/.ssh" "$dry"
 check "T-40 the network is shared by default" lacks_text "--unshare-net" "$dry"
 check "T-40 a synthesized gitconfig" has_args "--ro-bind-data 9 $U/.gitconfig"
+ssh_root_inc=""
+while IFS= read -r f; do
+    [ "$(stat -c %u -- "$f")" = 0 ] && { ssh_root_inc="$f"; break; }
+done < <(HOME="$U" bash -c 'source "$1"; ssh_include_files /etc/ssh/ssh_config' _ "$LAUNCHER" 2>/dev/null)
+if [ -n "$ssh_root_inc" ]; then
+    check "T-40 a root-owned ssh Include is replaced by the session's copy" \
+        has_args "$U/.cache/claude-guard/ssh-config/"
+    check "T-40 ...bound read-only over the resolved file" has_args " $ssh_root_inc "
+    check "T-40 ...whose content is the same" bash -c \
+        'for c in "$1"/ssh-config/*; do cmp -s "$c" "$2" && exit 0; done; exit 1' _ "$U/.cache/claude-guard" "$ssh_root_inc"
+fi
 check "T-40 claude runs from the sandbox PATH" has_args "-- $U/.local/bin/claude"
 check "T-40 the TUI arguments are passed on" has_text "-- $U/.local/bin/claude --resume" "$(run_l --dry-run --resume 2>/dev/null)"
 check "T-40 seeded state dirs persist" test -d "$U/.claude/plans"
@@ -310,6 +321,24 @@ check "T-40 a new MCP server in ~/.claude.json is reported" has_line "mcpServers
 check "T-40 new per-project allowed tools are reported" has_line "projects[/p].allowedTools" "$changes"
 assert_eq "$(HOME="$U" bash -c 'source "$1"; claude_json_changes "$2" "$2"' _ "$LAUNCHER" "$after")" "" \
     "T-40 an unchanged ~/.claude.json reports nothing"
+
+# --- OpenSSH Includes (root-owned files show as 65534 in the sandbox) ---------------------------
+S="$TMP/sshcfg"
+mkdir -p "$S/ssh/ssh_config.d" "$S/cp/back-ends" "$S/lib"
+printf 'Host *\n  include = ssh_config.d/*.conf # trailing\nINCLUDE "/nonexistent/x.conf" ~/.config/u.conf\n' >"$S/ssh/ssh_config"
+printf 'Include %s/cp/back-ends/openssh.config\n' "$S" >"$S/ssh/ssh_config.d/50-redhat.conf"
+echo 'Ciphers aes256-gcm@openssh.com' >"$S/lib/policy.txt"
+ln -s "$S/lib/policy.txt" "$S/cp/back-ends/openssh.config"
+printf 'Include ssh_config\nInclude ssh_config.d/50-redhat.conf\n' >"$S/lib/proxy.conf"
+ln -s ../../lib/proxy.conf "$S/ssh/ssh_config.d/20-proxy.conf"
+echo 'Include ssh_config.d/90-loop.conf' >"$S/ssh/ssh_config.d/90-loop.conf"
+incs="$(lib ssh_include_files "$S/ssh/ssh_config")"
+assert_eq "$incs" "$S/lib/proxy.conf
+$S/ssh/ssh_config
+$S/ssh/ssh_config.d/50-redhat.conf
+$S/lib/policy.txt
+$S/ssh/ssh_config.d/90-loop.conf" \
+    "T-40 ssh Includes: globs, '=', quotes, symlinks resolved, each file once, ~ skipped"
 
 # --- caches, toolchain homes, time zone, variables (guard 15 launcher) ----------------------------
 mkdir -p "$U/.cache/uv" "$U/.cache/claude-cli-nodejs" "$U/.cache/mozilla" "$U/.cargo/bin" "$U/.cargo/registry"
@@ -516,6 +545,14 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     check_not "T-40 sandbox: no privileges" inside 'grep -q "^CapEff:.*[1-9a-f]" /proc/self/status'
     check "T-40 sandbox: a new file in ~ vanishes" inside 'echo x >~/vanish'
     check_not "T-40 sandbox: ...after the session" test -e "$U/vanish"
+    # Only where ssh reads the system config outside (inside a guarded
+    # session every root file already shows as 65534).
+    if command -v ssh >/dev/null 2>&1 && ssh -G github.com >/dev/null 2>&1; then
+        check "T-40 sandbox: ssh reads the system config" inside 'ssh -G github.com >/dev/null'
+        if ssh -G github.com | grep -q '^requiredrsasize 2048'; then
+            check "T-40 sandbox: ...crypto policy included" inside 'ssh -G github.com | grep -q "^requiredrsasize 2048"'
+        fi
+    fi
     check "T-40 sandbox: ~/.cache persists" inside 'echo x >~/.cache/probe'
     check "T-40 sandbox: ...after the session" test -f "$U/.cache/probe"
     set_config "mount.tool=~/.cargo"

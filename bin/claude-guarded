@@ -936,6 +936,87 @@ add_claude_dir() {
     fi
 }
 
+# --- OpenSSH system config -------------------------------------------------------
+# The sandbox maps only the session's uid: what the host owns as root shows as
+# 65534 inside. OpenSSH refuses an Included file owned by anyone but root or
+# the user ("Bad owner or permissions"), and /etc/ssh/ssh_config includes
+# ssh_config.d/*.conf (which include the crypto-policies back-end): every ssh,
+# git over SSH included, would fail. A bind cannot keep uid 0 (bwrap maps no
+# other uid without newuidmap), so each root-owned file the config includes is
+# copied into the state dir (CACHE_HIDDEN: the session never sees it) and
+# bound read-only over the file it replaces, now owned by the session. The
+# config itself is read without that check and stays as it is.
+SSH_SYSTEM_CONFIG=/etc/ssh/ssh_config
+SSH_INCLUDE_MAX_DEPTH=16 # OpenSSH's READCONF_MAX_DEPTH
+SSH_INCLUDE_MAX_FILES=64
+
+# Usage: ssh_include_files CONFIG
+# The files CONFIG includes, recursively, resolved (readlink -f), one per
+# line, each once. Relative patterns are taken from CONFIG's directory, as
+# OpenSSH takes the system config's from /etc/ssh; ~ and token patterns name
+# the user's own files and are skipped.
+ssh_include_files() {
+    local -A seen=()
+    local -i count=0
+    _ssh_includes "$1" "$(dirname -- "$1")" 0
+}
+_ssh_includes() {
+    local file="$1" base="$2" depth="$3" line rest tok match real
+    [ "$depth" -lt "$SSH_INCLUDE_MAX_DEPTH" ] || return 0
+    [ -f "$file" ] && [ -r "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*[Ii][Nn][Cc][Ll][Uu][Dd][Ee]([[:space:]]+|[[:space:]]*=[[:space:]]*)(.*)$ ]] || continue
+        rest="${BASH_REMATCH[2]}"
+        while [[ "$rest" =~ ^[[:space:]]*(\"([^\"]*)\"|([^[:space:]\"]+))(.*)$ ]]; do
+            tok="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+            rest="${BASH_REMATCH[4]}"
+            [[ "$tok" == \#* ]] && break
+            [[ "$tok" == "~"* || "$tok" == *[%\$]* || -z "$tok" ]] && continue
+            [[ "$tok" == /* ]] || tok="$base/$tok"
+            while IFS= read -r match; do
+                [ -n "$match" ] || continue
+                real=$(readlink -f -- "$match" 2>/dev/null) || continue
+                [ -f "$real" ] && [ -z "${seen[$real]:-}" ] || continue
+                [ "$count" -lt "$SSH_INCLUDE_MAX_FILES" ] || return 0
+                seen[$real]=1
+                count+=1
+                printf '%s\n' "$real"
+                _ssh_includes "$real" "$base" $((depth + 1))
+            done < <(shopt -s nullglob; IFS=; for m in $tok; do printf '%s\n' "$m"; done)
+        done
+    done <"$file"
+    return 0
+}
+
+add_ssh_config_binds() {
+    local dir="$STATE_DIR/ssh-config" src copy tmp h d hidden
+    [ -f "$SSH_SYSTEM_CONFIG" ] || return 0
+    while IFS= read -r src; do
+        # Only what ssh accepts outside: root's, not group/other-writable.
+        [ "$(stat -c %u -- "$src" 2>/dev/null)" = 0 ] || continue
+        (($(stat -c '0%a' -- "$src") & 022)) && continue
+        hidden=false
+        for h in "${HIDDEN_DIRS[@]}"; do within "$src" "$h" && hidden=true; done
+        [ "$hidden" = false ] || continue
+        if ! { [ -d "$dir" ] || { mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir"; }; }; then
+            warn "cannot write $dir: ssh may refuse the system config in the sandbox"
+            return 0
+        fi
+        d=$(printf '%s' "$src" | sha256sum | cut -c1-16)
+        copy="$dir/$d-${src##*/}"
+        # A fresh file renamed into place: a running session keeps the one it
+        # bound.
+        if tmp=$(mktemp "$dir/.tmp.XXXXXX" 2>/dev/null) && cat -- "$src" >"$tmp" 2>/dev/null &&
+            chmod 644 "$tmp" && mv -f -- "$tmp" "$copy"; then
+            BWRAP+=(--ro-bind "$copy" "$src")
+        else
+            [ -n "$tmp" ] && rm -f -- "$tmp"
+            warn "cannot copy $src: ssh may refuse it in the sandbox"
+        fi
+    done < <(ssh_include_files "$SSH_SYSTEM_CONFIG")
+    return 0
+}
+
 build_bwrap_args() {
     local p
     BWRAP=(
@@ -1003,6 +1084,7 @@ build_bwrap_args() {
     for p in "${RUN_KEEP[@]}"; do
         [ -f "$p" ] && ro_bind "$p"
     done
+    add_ssh_config_binds
     add_agent_binds
     add_claude_dir
 
