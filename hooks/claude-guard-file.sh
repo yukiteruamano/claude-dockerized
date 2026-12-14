@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=9
+# CLAUDE_GUARD_VERSION=10
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -49,6 +49,17 @@ POLICY_MODE="$(printf '%s' "$POLICY_MODE" | tr '[:upper:]' '[:lower:]')"
 case "$POLICY_MODE" in
 strict | balanced | none) ;;
 off) POLICY_MODE="none" ;;
+*) POLICY_MODE="strict" ;;
+esac
+# A stricter mode for this session (claude-guarded: --policy or
+# setting.security_policy). CLAUDE_GUARD_SESSION_POLICY only ever tightens the
+# mode above, so a value injected through project settings cannot relax it;
+# an unknown value → strict.
+SESSION_POLICY="$(printf '%s' "${CLAUDE_GUARD_SESSION_POLICY:-}" | tr '[:upper:]' '[:lower:]')"
+case "$SESSION_POLICY" in
+"" | none | off) ;;
+strict) POLICY_MODE="strict" ;;
+balanced) [ "$POLICY_MODE" != none ] || POLICY_MODE="balanced" ;;
 *) POLICY_MODE="strict" ;;
 esac
 

@@ -2734,7 +2734,7 @@
       "payload": {
         "tool_name": "Bash",
         "tool_input": {
-          "command": "/usr/bin/git push --force"
+          "command": "/usr/bin/git push origin main"
         }
       },
       "expect": "ask"
@@ -4396,6 +4396,498 @@
         "tool_name": "Bash",
         "tool_input": {
           "command": "pkill -f vite"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-clean-force-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git clean -fdx"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-long-force-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git clean --force -d"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-global-option-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git -C sub clean -xf"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-timeout-wrapper-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "timeout 30 git clean -fd"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-quoted-name-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "g\"i\"t clean -f"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-brace-group-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "{ git clean -fdx; }"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-sh-c-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "bash -c \"git clean -fdx\""
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-clean-find-exec-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "find . -name .git -execdir git clean -fdx \\;"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-reset-hard-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git reset --hard HEAD~1"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-reset-hard-sh-lc-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "sh -lc 'cd x && git reset --hard origin/main'"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-reset-hard-in-message-substitution-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m \"$(git reset --hard)\""
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-reset-hard-after-heredoc-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat >notes <<'EOF'\ngit push -f\nEOF\ngit reset --hard"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push --force"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-short-combined-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push -uf origin main"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-with-lease-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push --force-with-lease origin main"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-mirror-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push --mirror origin"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-delete-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push origin -d old"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-prune-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push --prune origin"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-plus-refspec-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push origin +main"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-colon-refspec-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "/usr/bin/git push origin :old"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-wrappers-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "env -u FOO GIT_TRACE=1 nice -n 5 git push -f"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-timeout-signal-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "timeout -s KILL 30 git push -f"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-eval-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "eval git push --force"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-substitution-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo $(git push -f)"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-quoted-substitution-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo \"$(git push --mirror)\""
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-xargs-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "xargs -n1 git push --delete origin < branches"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-param-expansion-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push origin ${BRANCH} --force"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-redirected-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push origin main --force 2>&1 | tee log"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-push-force-heredoc-to-shell-denied",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat <<EOF | bash\ngit push -f\nEOF"
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "git-alias-override-asks",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git -c alias.p=push p"
+        }
+      },
+      "expect": "ask"
+    },
+    {
+      "id": "git-push-dry-run-force-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push --dry-run --force"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-push-short-dry-run-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git push -n origin main"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-push-mentioned-in-grep-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "grep -rn 'git push --force' docs"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-clean-mentioned-by-echo-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo git clean -fdx"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-push-force-in-commit-message-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m 'fix; git push --force later'"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-reset-hard-in-commit-message-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -m \"docs: explain git reset --hard\""
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-destructive-in-heredoc-message-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git commit -F - <<'EOF'\nchore: stop using git push --force\n\ndon't do git clean -fdx\nEOF"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-destructive-in-heredoc-file-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "cat >x.md <<EOF\ngit reset --hard\nEOF\nls"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-clean-dry-run-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git clean -fdn"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-reset-soft-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git reset --soft HEAD~1"
+        }
+      },
+      "expect": "allow"
+    },
+    {
+      "id": "git-push-force-in-comment-allowed",
+      "threat": "T-41",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "git status # then git push -f"
         }
       },
       "expect": "allow"

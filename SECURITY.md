@@ -37,7 +37,18 @@ session changes).
 - **Write confinement for file tools.** The project, `/tmp/claude`, the
   session scratchpad (`/tmp/claude-<uid>`), plan files and auto memory.
 - **Remote flows stay allowed** in every mode (git over SSH, registries,
-  remote MCP); `git push` asks for confirmation.
+  remote MCP); a plain `git push` asks for confirmation.
+- **Git hardening.** `git clean -f`, `git reset --hard` and forced,
+  mirroring, pruning or deleting pushes are refused in every session and
+  spelling (pinned in `/opt/claude-guard/system.conf`; relaxable to a
+  confirmation only on an install made with `--git-hardening-optional`).
+- **Optional OS boundary (`claude-guarded`).** Starts Claude Code in a
+  bubblewrap sandbox: empty tmpfs home, hidden `/run`, `/tmp` and host home,
+  an environment rebuilt from the env file and the `env.pass` names only,
+  `~/.claude` read-only except runtime state, read-only `.git`, no
+  capabilities. Before every start it checks the install's ownership and
+  manifests and runs a hook self-test; it never starts on a failure. The
+  session policy may be stricter than the installed mode, never weaker.
 
 ## Reporting a vulnerability
 

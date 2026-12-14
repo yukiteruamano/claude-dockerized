@@ -9,18 +9,19 @@ CI runs all of these:
 
 ```bash
 # 1. Syntax
-for f in install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
+for f in install.sh bin/claude-guarded lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
 node --check hooks/guard-eval.js
 node --check lib/render-managed-settings.js
 
 # 2. ShellCheck (any of these)
-shellcheck -x -S warning install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
-uvx --from shellcheck-py shellcheck -x -S warning install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
+shellcheck -x -S warning install.sh bin/claude-guarded lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
+uvx --from shellcheck-py shellcheck -x -S warning install.sh bin/claude-guarded lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
 
 # 3. All test suites (Node.js 22+)
-bash tests/run-all.sh                 # guard, corpus, evaluator, installer, threat matrix
+bash tests/run-all.sh                 # guard, corpus, evaluator, installer, launcher, threat matrix
 bash tests/run-all.sh --verbose       # …and list every documented known gap
 bash tests/run-all.sh --no-skip       # fail instead of skipping a suite that skips itself
+CLAUDE_GUARD_TEST_SANDBOX=1 bash tests/claude-guarded.test.sh   # launcher checks inside a real sandbox
 ```
 
 To try a change end to end without touching `/opt` or `/etc`:
@@ -28,6 +29,14 @@ To try a change end to end without touching `/opt` or `/etc`:
 ```bash
 ./install.sh install --staging --root /tmp/claude-guard-stage
 ./install.sh check --staging --root /tmp/claude-guard-stage
+```
+
+The launcher against that tree (a throwaway `HOME`; never the real one):
+
+```bash
+HOME=/tmp/cg-home ./install.sh user --staging --root /tmp/claude-guard-stage
+cd /some/project && HOME=/tmp/cg-home CLAUDE_GUARD_TEST=1 \
+    CLAUDE_GUARD_TEST_ROOT=/tmp/claude-guard-stage /tmp/cg-home/.local/bin/claude-guarded --dry-run
 ```
 
 ## Style

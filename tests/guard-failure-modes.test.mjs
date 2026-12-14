@@ -113,6 +113,71 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
   );
 }
 
+// --- Session policy (claude-guarded, T-40): only ever stricter (T-03) ---
+{
+  const session = (policy) => env({ CLAUDE_GUARD_SESSION_POLICY: policy });
+  report.check("no session policy: the installed balanced mode", bash(base, { payload: DEV_IDIOM, env: env() }), "allow");
+  report.check(
+    "T-40 session strict tightens balanced",
+    bash(base, { payload: DEV_IDIOM, env: session("strict") }),
+    "deny",
+  );
+  report.check(
+    "T-40 session STRICT folds to strict",
+    bash(base, { payload: DEV_IDIOM, env: session("STRICT") }),
+    "deny",
+  );
+  report.check(
+    "T-40 session balanced turns vendored rules on over none",
+    bash(base, { mode: "none", payload: VENDORED_ONLY, env: session("balanced") }),
+    "deny",
+  );
+  report.check(
+    "T-40 unknown session policy fails closed to strict",
+    bash(base, { payload: DEV_IDIOM, env: session("bogus") }),
+    "deny",
+  );
+  const s = freshStage();
+  writeFileSync(join(s, "policy-mode"), "strict\n");
+  for (const relaxed of ["none", "off", "balanced"]) {
+    report.check(
+      `T-03 session ${relaxed} never relaxes the installed strict mode`,
+      bash(s, { payload: DEV_IDIOM, env: session(relaxed) }),
+      "deny",
+    );
+  }
+  // Git hardening (T-41): only an install without the floor in ./system.conf
+  // lets CLAUDE_GUARD_GIT_HARDENING=0 turn the refusal into a confirmation.
+  const destructive = bashPayload("git clean -fdx");
+  const relax = env({ CLAUDE_GUARD_GIT_HARDENING: "0" });
+  report.check("T-41 destructive git denied without system.conf", bash(base, { payload: destructive, env: env() }), "deny");
+  report.check("T-41 the env cannot relax it without system.conf", bash(base, { payload: destructive, env: relax }), "deny");
+  const floored = freshStage();
+  writeFileSync(join(floored, "system.conf"), "setting.git_readonly=true\nsetting.git_hardening=true\n");
+  report.check("T-41 the env cannot relax the floor", bash(floored, { payload: destructive, env: relax }), "deny");
+  const optional = freshStage();
+  writeFileSync(join(optional, "system.conf"), "setting.git_readonly=true\n");
+  report.check("T-41 optional install: still denied by default", bash(optional, { payload: destructive, env: env() }), "deny");
+  report.check("T-41 optional install: hardening off asks", bash(optional, { payload: destructive, env: relax }), "ask");
+  report.check(
+    "T-41 optional install: only 0 turns it off",
+    bash(optional, { payload: destructive, env: env({ CLAUDE_GUARD_GIT_HARDENING: "false" }) }),
+    "deny",
+  );
+  report.check(
+    "T-41 hardening off: other backstops still deny",
+    bash(optional, { payload: bashPayload("git clean -fdx; cat ~/.ssh/id_ed25519"), env: relax }),
+    "deny",
+  );
+  const gitHook = { tool_name: "Write", tool_input: { file_path: join(PROJECT, ".git/hooks/post-checkout"), content: "x" } };
+  report.check("file hook: balanced allows a write into .git", file(base, { payload: gitHook, env: env() }), "allow");
+  report.check(
+    "T-40 file hook: session strict refuses it",
+    file(base, { payload: gitHook, env: session("strict") }),
+    "deny",
+  );
+}
+
 // --- Hijacked helper binaries earlier on PATH (writable ~/.local/bin) ---
 {
   const fake = join(root, "fakebin");

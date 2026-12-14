@@ -12,6 +12,10 @@ Linux host or inside a toolbox/distrobox container. It consists of:
   precedence: hooks, deny/ask rules, pinned startup variables);
 - the session rules `/etc/claude-code/CLAUDE.md`.
 
+- the optional launcher `claude-guarded` (`bin/claude-guarded`, installed in
+  `/opt/claude-guard/bin/`), which starts Claude Code inside a bubblewrap
+  sandbox configured from `~/.config/claude-guard/` (T-40).
+
 `install.sh` installs all of it root-owned. The session runs as the user, so
 it can read and write whatever the user can; the guard is the only control
 between the model and that reach. Assumptions: root is not available to the
@@ -64,13 +68,25 @@ guard was extracted from, so the numbering has holes.
 | T-25 | Cloud metadata / link-local exfiltration | mitigated (dotted, decimal, hex, octal and IPv6 forms) | `claude-guard` metadata cases |
 | T-26 | Secret file reads through tools (`.env`, keys, `auth.json`, symlinks, `~` paths, quotes, backslashes, globs) | mitigated · known gaps `brace-expansion-env`, `variable-concat-env` in balanced/none | `claude-guard` read cases; corpus `glob-*`, `quote-split-*`, `grep-home-root`, `gnupg-glob-*`, `ssh-dir-glob-tar`, `find-*` |
 | T-38 | Host and toolbox reach: persistence into the next login (shell startup files, autostart, systemd user units, cron/`at`, `authorized_keys`), leaving the toolbox (`flatpak-spawn --host`, Flatpak's `HostCommand` and the host's systemd over the shared D-Bus session bus, the rootless podman socket), desktop secret stores (keyring, `pass`, browser profiles), replacing the Claude Code binary, rewriting the toolbox's `/etc` through `~/.local/share/containers`; the host's GnuPG home (`--homedir`/`GNUPGHOME` under `/run/host`) and the gpg-agent socket in the shared `/run/user/<uid>/gnupg` (stopping, reloading or driving it); a toolbox `$HOME` that is not the real home | partial (denied by the hooks and the managed policy; the managed policy pins `DBUS_SESSION_BUS_ADDRESS` to a dead socket unless `--allow-dbus`; `gpg-connect-agent` is limited to `updatestartuptty`/`getinfo`, and other clients of the agent socket are refused; `homes` adds the real home and its `/home` and `/run/host` spellings; Claude state is writable only in the session's `$HOME`, for the current project; anything outside the text patterns — an interpreter writing a startup file, a passwordless privilege tool inside the toolbox — stays reachable) | `guard-install`; corpus `host-*` |
+| T-40 | Reach beyond what the hooks' text patterns see: an interpreter reading a secret or writing a start-up file through a computed path, the host home and credential stores, host sockets in `/run` (D-Bus, Wayland, SSH/GnuPG agents), unrelated tokens in the inherited environment, Claude Code state that later sessions load (settings, skills, `CLAUDE.md`, plugins) | opt-in (`claude-guarded`: bubblewrap sandbox with an empty tmpfs home, hidden `/run`, `/tmp` and host home, a rebuilt environment (env file and `env.pass` names only, runtime/shell/git/sandbox variables refused), `~/.claude` read-only except runtime state, read-only `.git`, no capabilities; before every start it checks root ownership, the install manifests and the hooks, and the session policy only tightens the installed mode; `~/.claude.json` and the shared network stay reachable, MCP/allowed-tools changes and Git metadata changes are reported after the session) | `claude-guarded`; failure-modes `session *` |
+| T-41 | Destructive git that read-only `.git` does not stop: `git clean -f` deleting untracked and ignored files (`.env`, build output) git cannot restore, `git reset --hard` discarding uncommitted work, a forced, mirroring, pruning or deleting push (`--force`, `--force-with-lease`, `--mirror`, `--delete`, `--prune`, `+ref`, `:ref`) rewriting the remote | partial (git hardening: the bash hook refuses them in command position after a quote-aware tokenization, through wrappers, `VAR=` prefixes, git's global options, `sh -c`, `eval`, `find -exec`, `$(…)` and heredocs fed to a shell, in every mode and session; prose stays allowed; pinned by `setting.git_hardening=true` in the root-owned `system.conf`, relaxable to `ask` only on an install made with `--git-hardening-optional`; a git command name computed at run time or an alias defined in `.git/config` before the session is not recognized) | corpus `git-*-denied`, `git-*-allowed`; failure-modes `T-41 *`; `claude-guarded` |
 
 ## 5. Residual risk (accepted)
 
 - **The guard is a heuristic.** It matches command text; quoting, encoding
-  and interpreters can always produce a command it does not recognize. The
-  session can reach everything the user can. Enable Claude Code's native
-  sandbox and remove passwordless privilege escalation for an OS-level limit.
+  and interpreters can always produce a command it does not recognize. A
+  plain `claude` session can reach everything the user can. Start sessions
+  with `claude-guarded` (T-40), or enable Claude Code's native sandbox, and
+  remove passwordless privilege escalation for an OS-level limit.
+- **`claude-guarded` is opt-in and shares some state.** A plain `claude`
+  still runs unsandboxed. Inside the sandbox `~/.claude.json` (MCP servers,
+  allowed tools), the project, `/tmp`, `~/.npm`, Claude Code's runtime state
+  and the `mount.rw` entries are writable, and the network namespace is the
+  toolbox's (host services on localhost and abstract sockets stay
+  reachable unless `setting.network=none`). A forwarded SSH or GnuPG agent
+  signs and authenticates for the session. The toolbox's storage is the
+  user's on the host: from outside both, `/opt/claude-guard` can be
+  rewritten.
 - **The project is read-write.** Code that runs later on the host (tests,
   build scripts, a nested repository's git config) needs human review.
 - **Tools without a hook.** `mcp__*` tools and `WebFetch` are not routed

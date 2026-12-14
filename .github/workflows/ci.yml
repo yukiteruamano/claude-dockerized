@@ -28,7 +28,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          for f in install.sh lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do
+          for f in install.sh bin/claude-guarded lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do
             bash -n "$f"
           done
 
@@ -60,6 +60,31 @@ jobs:
 
       - name: All suites (guard, corpus, evaluator, installer, threat matrix)
         run: bash tests/run-all.sh --verbose
+
+  sandbox:
+    # claude-guarded from inside a real bubblewrap sandbox (the default suite
+    # run only checks the command it builds).
+    name: Launcher in a real sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # Ubuntu restricts unprivileged user namespaces through AppArmor.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Launcher suite with in-sandbox checks
+        run: CLAUDE_GUARD_TEST_SANDBOX=1 bash tests/claude-guarded.test.sh
 
   hooks-minimal:
     # The hooks' fallback parsers: no jq and no python3, only bash + node.

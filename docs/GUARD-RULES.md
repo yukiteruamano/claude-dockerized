@@ -38,10 +38,18 @@
   counts only while it is a real directory owned by that uid [T-17]; in
   `~/.claude` only Markdown plan files (`plans/*.md`) and auto memory
   (`projects/<one segment>/memory/*.md`) are writable [T-05].
-- **`ask` is not `allow`.** The bash hook answers `git push` in any spelling
-  with the JSON `permissionDecision: "ask"` and exit 0, after every deny
-  check passed. An alias configured earlier (`git config alias.p push`)
+- **`ask` is not `allow`.** The bash hook answers a plain `git push` in any
+  spelling with the JSON `permissionDecision: "ask"` and exit 0, after every
+  deny check passed. An alias configured earlier (`git config alias.p push`)
   still evades it.
+- **Destructive git is judged in command position** [T-41]. `git_scan`
+  tokenizes like the shell (quotes, escapes, heredocs, `$(…)`), follows
+  wrappers, `sh -c`, `eval` and `find -exec`, and judges each simple
+  command: prose (commit messages, heredoc bodies, `echo`, `grep`) is never
+  a match. It stays linear (one `grep -oz` pass, never per-character bash
+  loops). The refusal relaxes to `ask` only when `./system.conf` lacks
+  `setting.git_hardening=true` **and** `CLAUDE_GUARD_GIT_HARDENING=0`; a
+  missing `system.conf` keeps it on.
 - **Dump denials are best effort.** Environment dumps are matched by their
   common spellings; a program can always print its environment in a way no
   pattern foresees [T-19].
@@ -64,6 +72,32 @@
 - Output through `print_*` (`lib/ui-lib.sh`): errors to stderr, no raw
   escapes. `set -e` traps: a function must not end with `[ … ] && cmd`.
 
+## Launcher (`bin/claude-guarded`, T-40)
+
+- **Fail closed before the sandbox.** Ownership, manifests, the managed
+  policy wiring and the hook self-test run before every start; any failure
+  exits 5 and starts nothing. A config error exits 2. Never add a "warn and
+  go on" path for the guard's integrity.
+- **Floors only tighten.** The installed `policy-mode` and `system.conf` are
+  floors: the user config and `--policy` may be stricter, never weaker. The
+  hooks accept `CLAUDE_GUARD_SESSION_POLICY` only when it is stricter
+  (unknown → strict) [T-03].
+- **The environment is rebuilt, never inherited.** Only the terminal/locale
+  defaults, `env.pass` names and the env file reach the session, exported in
+  a subshell (never on a command line). `env_key_forbidden` is the single
+  list of refused names: extend it, never special-case a caller.
+- **One gate per question.** `protected_source` decides what may be mounted
+  (and the project), `persistence_target` what may be writable;
+  `install.sh user` sources them from the launcher, so the detection never
+  proposes what the launcher refuses. `~/.claude` entries that later
+  sessions load (`AGENT_RO_FORCED`) are never writable.
+- **No sandbox in the default test run.** The suite runs the launcher with
+  `--check`/`--dry-run` through the test seam (`CLAUDE_GUARD_TEST=1`,
+  never for root or a root-owned launcher); `CLAUDE_GUARD_TEST_SANDBOX=1`
+  adds the checks from inside a real sandbox.
+- `bin/claude-guarded` must stay sourceable: the top level only defines
+  variables and functions; `main` runs only when executed.
+
 ## Adding an attack
 
 1. Reproduce it as data: a case in `tests/fixtures/guard-corpus.json`
@@ -83,4 +117,6 @@
 - [ ] New behavior has a positive **and** a negative test (blocked and still
       allowed; remote flows and Claude Code features keep working)
 - [ ] `CLAUDE_GUARD_VERSION` bumped if a hook changed
+- [ ] Launcher changes: `CLAUDE_GUARD_TEST_SANDBOX=1 bash tests/claude-guarded.test.sh`
+      run where unprivileged user namespaces work
 - [ ] Docs: README (user-visible), THREAT-MODEL (status)

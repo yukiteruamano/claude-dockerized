@@ -1,0 +1,1246 @@
+#!/bin/bash
+set -e # Exit on first error
+
+# claude-guarded - run a native Claude Code inside a bubblewrap sandbox, on top
+# of the claude-guard hooks and managed policy. install.sh installs it
+# root-owned as /opt/claude-guard/bin/claude-guarded; `install.sh user` links
+# ~/.local/bin/claude-guarded to it and writes ~/.config/claude-guard/.
+#
+#   claude-guarded [CLAUDE ARGS...]     Claude Code in the current directory
+#   claude-guarded --check              preflight only (guard ownership,
+#                                       manifest, hook self-test), then the
+#                                       sandbox summary
+#   claude-guarded --shell [BASH ARGS]  bash in the same sandbox (debugging)
+#   claude-guarded --dry-run [ARGS]     print the bwrap command, run nothing
+#   claude-guarded --policy MODE ...    strict | balanced | none for this run
+#                                       (never below the installed mode)
+#
+# Fail closed: a guard that is not root-owned, differs from its manifest or
+# fails its self-test stops the launch (exit 5); a bad config exits 2.
+#
+# What the sandbox adds to the hooks (see SECURITY.md):
+#   clean environment      -> rebuilt from nothing: terminal/locale variables,
+#                             env.pass names and the env file only
+#   private filesystem     -> tmpfs over the host home, the toolbox home, all
+#                             of /run and /tmp; only the project, /tmp and
+#                             Claude Code's runtime state are writable
+#   Claude Code state      -> ~/.claude is a tmpfs with each entry bound on
+#                             top: settings, CLAUDE.md, skills, agents,
+#                             commands, hooks and plugins stay read-only
+#   read-only Git metadata -> .git/.gitmodules (nested too) as read-only binds
+#   no privileges          -> no_new_privs, all capabilities dropped
+
+E_CONFIG=2
+E_GUARD=5
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+MANAGED_DIR=/etc/claude-code
+STATE_NAME=.claude-guard
+LOCK_UID=0
+TEST_MODE=false
+
+# The guard dir install.sh recorded in the managed dir (one absolute path).
+recorded_guard_dir() {
+    local line=""
+    if [ -f "$1/$STATE_NAME" ] && [ ! -L "$1/$STATE_NAME" ]; then
+        IFS= read -r line <"$1/$STATE_NAME" || true
+    fi
+    case "$line" in /?*) printf '%s' "${line%/}" ;; esac
+    return 0
+}
+GUARD_DIR=$(recorded_guard_dir "$MANAGED_DIR")
+[ -n "$GUARD_DIR" ] || GUARD_DIR=/opt/claude-guard
+# Test seam (tests/claude-guarded.test.sh): a staged tree written by
+# `install.sh install --staging --root DIR`, owned by the test user. Only with
+# CLAUDE_GUARD_TEST=1, never for root, and never for a root-owned launcher
+# (the installed one: an .envrc cannot turn its checks off).
+if [ "${CLAUDE_GUARD_TEST:-}" = 1 ] && [ -n "${CLAUDE_GUARD_TEST_ROOT:-}" ] && [ "$(id -u)" != 0 ] &&
+    [ "$(stat -c %u -- "$SELF" 2>/dev/null)" != 0 ] &&
+    [ "$SELF" != "$(readlink -m "$GUARD_DIR/bin/claude-guarded")" ]; then
+    MANAGED_DIR="${CLAUDE_GUARD_TEST_ROOT%/}/etc/claude-code"
+    GUARD_DIR=$(recorded_guard_dir "$MANAGED_DIR")
+    LOCK_UID=$(id -u)
+    TEST_MODE=true
+fi
+
+CLAUDE_DIR="$HOME/.claude"
+CLAUDE_JSON="$HOME/.claude.json"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-guard"
+CONFIG_FILE="$CONFIG_DIR/config"
+AUTO_FILE="$CONFIG_DIR/auto.conf"
+# Writable for the file tools (the hook allows /tmp/claude); Claude Code puts
+# its scratchpad in /tmp/claude-<uid> itself. /tmp is private to the session.
+SCRATCH_DIR=/tmp/claude
+
+# ~/.claude entries the session writes (Claude Code's runtime state). Every
+# other existing entry is bound read-only; agent.rw= adds to this list.
+AGENT_RW_DEFAULT=(projects plans todos tasks sessions session-env shell-snapshots file-history
+    history.jsonl .credentials.json statsig stats-cache.json telemetry paste-cache backups cache
+    debug ide state downloads mcp-needs-auth-cache.json .last-cleanup
+    policy-limits.json policy-limits.json.signature.json policy-limits.json.stamp.json
+    remote-settings.json remote-settings.json.signature.json remote-settings.json.synced-at)
+# Seeded when missing, so they persist (a new entry lands in the tmpfs and
+# vanishes with the session).
+AGENT_SEED_DIRS=(projects plans todos sessions session-env shell-snapshots file-history)
+# Never writable, whatever the config says: what later sessions load as
+# settings, instructions or code (also a plain, unsandboxed claude).
+AGENT_RO_FORCED=(settings.json settings.local.json CLAUDE.md skills agents commands hooks plugins
+    output-styles rules workflows keybindings.json)
+# Git metadata scan limits.
+GIT_SCAN_DEPTH=4
+GIT_MOUNT_MAX=64
+
+# --- output ------------------------------------------------------------------
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+    RED=$'\033[0;31m' YELLOW=$'\033[1;33m' BLUE=$'\033[0;34m' NC=$'\033[0m'
+else
+    RED="" YELLOW="" BLUE="" NC=""
+fi
+strip_ctl() { printf '%s' "$1" | tr -d '\000-\010\013-\037\177'; }
+info() { printf '%s[claude-guarded]%s %s\n' "$BLUE" "$NC" "$(strip_ctl "$*")" >&2; }
+warn() { printf '%s[claude-guarded] WARNING:%s %s\n' "$YELLOW" "$NC" "$(strip_ctl "$*")" >&2; }
+die() {
+    local code="$1"
+    shift
+    printf '%s[claude-guarded] ERROR:%s %s\n' "$RED" "$NC" "$(strip_ctl "$*")" >&2
+    exit "$code"
+}
+
+# --- paths -------------------------------------------------------------------
+# shellcheck disable=SC2088 # a literal ~ from the config, expanded here
+expand_tilde() {
+    case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+    *) printf '%s' "$1" ;;
+    esac
+}
+canonical() { readlink -m -- "$1"; }
+# True when $1 is $2 or lies inside it (canonical paths).
+within() { [ "$2" = / ] || [ "$1" = "$2" ] || [[ "$1" == "$2/"* ]]; }
+
+HOME_REAL=$(canonical "$HOME")
+CLAUDE_REAL=$(canonical "$CLAUDE_DIR")
+# The host home: the passwd entry (a toolbox home lives inside it).
+HOST_HOME=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
+HOST_HOME_REAL=""
+[ -n "$HOST_HOME" ] && HOST_HOME_REAL=$(canonical "$HOST_HOME")
+# The launcher's own scratch files: in the toolbox home, never in the /tmp a
+# toolbox shares with the host.
+STATE_DIR="$HOME_REAL/.cache/claude-guard"
+
+# Directories a toolbox shares with the host that the sandbox never shows:
+# all of /run (the host root at /run/host, the session and system buses,
+# journald, resolved, Kerberos KCM, pcscd, avahi, udev, logind state), /tmp
+# (the host's X11/ICE sockets, other sessions' scratchpads), removable media,
+# and the host's journal and core dumps.
+HIDDEN_ALWAYS=(/run /tmp /var/mnt /var/log/journal /var/lib/systemd/coredump)
+# Host files a toolbox links /etc to (/etc/resolv.conf -> /run/host/etc/...):
+# bound back, read-only, so DNS, /etc/hosts and the time zone keep working.
+# Plus the markers that tell tools they run in a toolbox.
+RUN_KEEP=(/run/.containerenv /run/.toolboxenv /run/.toolbxenv)
+
+# Paths a read-write mount (or the project) may never be: what the user's
+# shell, desktop, PATH or a plain claude run outside the sandbox.
+persistence_target() {
+    local src="$1" p
+    for p in "$HOME_REAL/.local/bin" "$HOME_REAL/.local/share/claude" \
+        "$HOME_REAL/.local/share/applications" "$HOME_REAL/.local/share/systemd" \
+        "$HOME_REAL/.local/share/flatpak" "$HOME_REAL/.config" "$HOME_REAL/.ssh" \
+        "$HOME_REAL/bin" "$CLAUDE_REAL"; do
+        within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "${src##*/}" == .* ]] && [ ! -d "$src" ] &&
+        return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
+    local part
+    local -a parts=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        p=$(canonical "$(expand_tilde "$part")")
+        within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    return 1
+}
+
+# Sources that may never be mounted into the sandbox: they are, contain or sit
+# inside credential stores, the guard's own state or the host's.
+protected_source() {
+    local src="$1" p
+    for p in / "$HOME_REAL" "$HOST_HOME_REAL" "$CLAUDE_REAL"; do
+        [ -n "$p" ] && within "$p" "$src" && return 0 # $src is $p or an ancestor
+    done
+    for p in "$HOME_REAL/.ssh" "$HOME_REAL/.gnupg" "$HOME_REAL/.claude" "$HOME_REAL/.claude.json" \
+        "$HOME_REAL/.config" "$HOME_REAL/.local/share/keyrings" "$HOME_REAL/.local/share/containers" \
+        "$HOME_REAL/.keychain" "$HOME_REAL/.composio" "$HOME_REAL/.mcp-auth" "$HOME_REAL/.pi" \
+        "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
+        "$HOME_REAL/.pypirc" "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" \
+        "$HOME_REAL/.password-store" "$(canonical "$CONFIG_DIR")" \
+        /run/host /run/user /run/dbus /proc /sys /dev; do
+        within "$src" "$p" && return 0
+    done
+    if [ -n "$HOST_HOME_REAL" ] && [[ "$src" == "$HOST_HOME_REAL/."* ]]; then
+        return 0 # the host's dot-directories (credentials, browser profiles)
+    fi
+    return 1
+}
+
+# --- config ------------------------------------------------------------------
+# Three layers, later ones win for single settings and add to lists:
+#   1. the defaults below
+#   2. auto.conf  what `install.sh user` detected (PATH tools, the variables
+#                 ~/.claude.json references, exported API keys); rewritten by
+#                 every `install.sh user`, skipped with setting.autodetect=false
+#   3. config     yours; never touched by the installer
+# Then the floors of the install (policy-mode, system.conf) apply.
+SECURITY_POLICY="" # empty: the installed mode
+GIT_READONLY=true
+GIT_HARDENING=true
+NETWORK=host
+SSH_AGENT=false
+GPG_AGENT=false
+AUTOUPDATE=false
+ENV_FILE="$CONFIG_DIR/env"
+# shellcheck disable=SC2088 # expanded by expand_tilde
+SANDBOX_PATH="~/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL LC_CTYPE TZ NO_COLOR)
+DEFAULT_PASS_COUNT=${#ENV_PASS[@]}
+# ~/.gitconfig is not mounted (in a toolbox it is often the host's, with
+# credential helpers and url rewrites): the session gets a synthesized one
+# with the identity and the harmless keys (GIT_SAFE_KEYS).
+# shellcheck disable=SC2088 # expanded by expand_tilde
+MOUNT_RO=("~/.local/bin" "~/.local/share/claude")
+# shellcheck disable=SC2088 # expanded by expand_tilde
+MOUNT_RW=("~/.npm")
+# The defaults above are conveniences: one that resolves to a protected place
+# is skipped with a warning. Mounts from auto.conf or config that do are an
+# error.
+DEFAULT_RO_COUNT=${#MOUNT_RO[@]}
+DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
+AGENT_RW=()
+# ~/.claude directories that look writable in the session but keep nothing:
+# a discarded overlay (Claude Code refreshes plugin marketplaces at start).
+AGENT_TMP=(plugins)
+AGENT_TMP_ALLOWED=(plugins)
+HIDE=()
+AUTODETECT=true
+
+bool_setting() {
+    case "$3" in
+    true | false) printf '%s' "$3" ;;
+    *) die "$E_CONFIG" "$1: $2 must be true or false" ;;
+    esac
+}
+
+# Usage: policy_value <where> <value>  (prints strict|balanced|none)
+policy_value() {
+    case "$2" in
+    strict | balanced | none) printf '%s' "$2" ;;
+    off) printf none ;;
+    *) die "$E_CONFIG" "$1: security_policy must be strict, balanced or none" ;;
+    esac
+}
+
+# Usage: load_config_file <file>
+load_config_file() {
+    local file="$1" key value lineno=0 where
+    [ -f "$file" ] || return 0
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        lineno=$((lineno + 1))
+        where="$file:$lineno"
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        value="${value%$'\r'}"
+        case "$key" in
+        "" | "#"*) continue ;;
+        setting.security_policy) SECURITY_POLICY=$(policy_value "$where" "$value") ;;
+        setting.git_readonly) GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
+        setting.git_hardening) GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
+        setting.autodetect) bool_setting "$where" "$key" "$value" >/dev/null ;;
+        setting.ssh_agent) SSH_AGENT=$(bool_setting "$where" "$key" "$value") ;;
+        setting.gpg_agent) GPG_AGENT=$(bool_setting "$where" "$key" "$value") ;;
+        setting.autoupdate) AUTOUPDATE=$(bool_setting "$where" "$key" "$value") ;;
+        setting.network)
+            case "$value" in host | none) NETWORK="$value" ;;
+            *) die "$E_CONFIG" "$where: network must be host or none" ;;
+            esac
+            ;;
+        setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
+        setting.path) SANDBOX_PATH="$value" ;;
+        env.pass) ENV_PASS+=("$value") ;;
+        mount.ro) MOUNT_RO+=("$value") ;;
+        mount.rw) MOUNT_RW+=("$value") ;;
+        agent.rw) AGENT_RW+=("$value") ;;
+        agent.tmp) AGENT_TMP+=("$value") ;;
+        hide) HIDE+=("$value") ;;
+        *) die "$E_CONFIG" "$where: unknown key '$key'" ;;
+        esac
+    done <"$file"
+}
+
+load_config() {
+    if [ -f "$CONFIG_FILE" ] && grep -qE '^[[:space:]]*setting\.autodetect[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$CONFIG_FILE"; then
+        AUTODETECT=false
+    else
+        AUTODETECT=true
+        load_config_file "$AUTO_FILE"
+    fi
+    load_config_file "$CONFIG_FILE"
+}
+
+# The install's floors: the policy mode the hooks were installed with
+# (./policy-mode; unknown -> strict, as the hooks read it) and system.conf
+# (install.sh: git_readonly=true unless --git-writable, network=none with
+# --network-none). The user config and --policy may be stricter, never weaker.
+FLOOR_POLICY=strict
+FLOOR_GIT_READONLY=false
+FLOOR_GIT_HARDENING=false
+FLOOR_NETWORK_NONE=false
+load_system_floors() {
+    local mode="" file="$GUARD_DIR/system.conf" key value lineno=0 where
+    [ -r "$GUARD_DIR/policy-mode" ] && { IFS= read -r mode <"$GUARD_DIR/policy-mode" || true; }
+    mode=$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]')
+    case "$mode" in
+    strict | balanced | none) FLOOR_POLICY="$mode" ;;
+    off) FLOOR_POLICY=none ;;
+    *) FLOOR_POLICY=strict ;;
+    esac
+    [ -f "$file" ] || die "$E_GUARD" "$file is missing; reinstall the guard"
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        lineno=$((lineno + 1))
+        where="$file:$lineno"
+        key="${key//[[:space:]]/}"
+        value="${value//[[:space:]]/}"
+        case "$key" in
+        "" | "#"*) continue ;;
+        setting.git_readonly) FLOOR_GIT_READONLY=$(bool_setting "$where" "$key" "$value") ;;
+        setting.git_hardening) FLOOR_GIT_HARDENING=$(bool_setting "$where" "$key" "$value") ;;
+        setting.network)
+            case "$value" in host) ;; none) FLOOR_NETWORK_NONE=true ;;
+            *) die "$E_GUARD" "$where: network must be host or none" ;;
+            esac
+            ;;
+        *) die "$E_GUARD" "$where: '$key' cannot be set in system.conf" ;;
+        esac
+    done <"$file"
+}
+
+policy_rank() {
+    case "$1" in strict) echo 2 ;; balanced) echo 1 ;; *) echo 0 ;; esac
+}
+
+apply_system_floors() {
+    if [ -z "$SECURITY_POLICY" ]; then
+        SECURITY_POLICY="$FLOOR_POLICY"
+    elif [ "$(policy_rank "$SECURITY_POLICY")" -lt "$(policy_rank "$FLOOR_POLICY")" ]; then
+        warn "policy '$SECURITY_POLICY' is below the installed mode; using '$FLOOR_POLICY'"
+        SECURITY_POLICY="$FLOOR_POLICY"
+    fi
+    if [ "$FLOOR_GIT_READONLY" = true ] && [ "$GIT_READONLY" != true ]; then
+        warn "git_readonly=false is not allowed by the install (install.sh --git-writable allows it)"
+        GIT_READONLY=true
+    fi
+    if [ "$FLOOR_GIT_HARDENING" = true ] && [ "$GIT_HARDENING" != true ]; then
+        warn "git_hardening=false is not allowed by the install (install.sh --git-hardening-optional allows it)"
+        GIT_HARDENING=true
+    fi
+    if [ "$FLOOR_NETWORK_NONE" = true ] && [ "$NETWORK" != none ]; then
+        NETWORK=none
+    fi
+    return 0
+}
+
+# Keys that steer the runtime, Claude Code's shell, the guard, git or the
+# sandbox are never taken from the env file or env.pass.
+env_key_forbidden() {
+    case "$1" in
+    LD_* | NODE_OPTIONS | NODE_PATH | NODE_REPL_EXTERNAL_MODULE | BUN_* | BASH_ENV | ENV | \
+        PROMPT_COMMAND | PATH | HOME | USER | LOGNAME | SHELL | \
+        PYTHONPATH | PYTHONSTARTUP | PERL5OPT | PERL5LIB | RUBYOPT | \
+        CLAUDE_CONFIG_DIR | CLAUDE_GUARD* | CLAUDE_PROJECT_DIR | CLAUDE_ENV_FILE | \
+        CLAUDE_CODE_SHELL | CLAUDE_CODE_SHELL_PREFIX | CLAUDE_CODE_TMPDIR | CLAUDE_CODE_GIT_BASH_PATH | \
+        DISABLE_AUTOUPDATER | npm_config_* | NPM_CONFIG_* | \
+        GIT_CONFIG* | GIT_SSH | GIT_SSH_COMMAND | GIT_ASKPASS | SSH_ASKPASS | \
+        GIT_EXEC_PATH | GIT_TEMPLATE_DIR | GIT_DIR | GIT_WORK_TREE | GIT_COMMON_DIR | \
+        GIT_EXTERNAL_DIFF | GIT_PAGER | GIT_EDITOR | GIT_SEQUENCE_EDITOR | GNUPGHOME | SSH_AUTH_SOCK | \
+        DBUS_* | XDG_RUNTIME_DIR | TMPDIR)
+        return 0
+        ;;
+    esac
+    return 1
+}
+
+# The env.pass names and the env file, checked before anything runs (so
+# --check reports them). Fills ENV_FILE_NAMES/ENV_FILE_VALUES.
+ENV_FILE_NAMES=()
+ENV_FILE_VALUES=()
+check_env_config() {
+    local name v value lineno=0
+    for name in "${ENV_PASS[@]}"; do
+        [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
+        env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
+    done
+    [ -f "$ENV_FILE" ] || return 0
+    if [ "$(stat -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -c %a -- "$ENV_FILE")" != 400 ]; then
+        warn "$ENV_FILE is readable by other users (chmod 600 it)"
+    fi
+    while IFS= read -r v || [ -n "$v" ]; do
+        lineno=$((lineno + 1))
+        v="${v%$'\r'}"
+        [[ -z "${v//[[:space:]]/}" || "$v" =~ ^[[:space:]]*# ]] && continue
+        v="${v#export }"
+        name="${v%%=*}"
+        value="${v#*=}"
+        [[ "$v" == *=* && "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] ||
+            die "$E_CONFIG" "$ENV_FILE:$lineno: not a KEY=VALUE line"
+        env_key_forbidden "$name" && die "$E_CONFIG" "$ENV_FILE:$lineno: $name controls the sandbox or the runtime"
+        # One pair of matching quotes around the whole value is dropped
+        # (dotenv style); nothing is expanded.
+        if [[ ${#value} -ge 2 && (("$value" == \"*\") || ("$value" == \'*\')) ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        ENV_FILE_NAMES+=("$name")
+        ENV_FILE_VALUES+=("$value")
+    done <"$ENV_FILE"
+    return 0
+}
+
+# --- arguments -----------------------------------------------------------------
+MODE=run
+DRY_RUN=false
+POLICY_OVERRIDE=""
+ARGS=()
+usage() { awk 'NR > 3 && /^#/ { sub(/^# ?/, ""); print; next } NR > 3 { exit }' "$SELF"; }
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --check) MODE=check ;;
+        --shell) MODE=shell ;;
+        --dry-run) DRY_RUN=true ;;
+        --policy)
+            [ -n "${2:-}" ] || die "$E_CONFIG" "--policy needs strict, balanced or none"
+            POLICY_OVERRIDE=$(policy_value "--policy" "$2")
+            shift
+            ;;
+        --policy=*) POLICY_OVERRIDE=$(policy_value "--policy" "${1#--policy=}") ;;
+        --help-guarded)
+            usage
+            exit 0
+            ;;
+        *) break ;;
+        esac
+        shift
+    done
+    ARGS=("$@")
+    [ "$MODE" = run ] || return 0
+    local arg
+    for arg in "${ARGS[@]}"; do
+        case "$arg" in
+        --dangerously-skip-permissions | --allow-dangerously-skip-permissions)
+            die "$E_CONFIG" "'$arg' is refused by the guard; not allowed here"
+            ;;
+        esac
+    done
+    case "${ARGS[0]:-}" in
+    update | upgrade | install | migrate-installer | plugin | plugins)
+        die "$E_CONFIG" "'claude ${ARGS[0]}' changes Claude Code itself; run it outside the sandbox (plain 'claude'), then 'claude-guarded --check'"
+        ;;
+    esac
+    return 0
+}
+
+# --- preflight (fail closed) ---------------------------------------------------
+# Every file of the install is root-owned and not writable by this user or by
+# group/other, and every directory above it is root-owned and not writable
+# (or sticky): otherwise a root-owned file could still be renamed away.
+lock_check() {
+    local bad p dir
+    for p in "$GUARD_DIR" "$MANAGED_DIR/managed-settings.json" "$MANAGED_DIR/CLAUDE.md" \
+        "$MANAGED_DIR/$STATE_NAME"; do
+        [ -e "$p" ] || die "$E_GUARD" "$p is missing; reinstall the guard"
+        if [ "$TEST_MODE" = true ]; then
+            bad=$(find "$p" ! -user "$LOCK_UID" -print -quit 2>/dev/null) || die "$E_GUARD" "cannot inspect $p"
+        else
+            bad=$(find "$p" \( ! -user 0 -o -writable -o -perm /022 \) -print -quit 2>/dev/null) ||
+                die "$E_GUARD" "cannot inspect $p"
+        fi
+        [ -z "$bad" ] || die "$E_GUARD" "$bad is not locked (not root-owned, or writable by $(id -un)); reinstall the guard"
+    done
+    if find "$GUARD_DIR" -type l -print -quit | grep -q .; then
+        die "$E_GUARD" "the guard install contains a symlink; reinstall it"
+    fi
+    [ "$TEST_MODE" = true ] && return 0
+    for dir in "$GUARD_DIR" "$MANAGED_DIR"; do
+        [ "$(canonical "$dir")" = "$dir" ] || die "$E_GUARD" "$dir resolves through a symlink"
+        while [ "$dir" != / ]; do
+            dir=$(dirname "$dir")
+            [ "$(stat -c %u "$dir")" = 0 ] || die "$E_GUARD" "directory not root-owned: $dir"
+            if [ -w "$dir" ] && [ ! -k "$dir" ]; then
+                die "$E_GUARD" "directory writable without the sticky bit: $dir"
+            fi
+        done
+    done
+    return 0
+}
+
+# The install is exactly what install.sh wrote: no guard file changed, added
+# or removed, and the managed policy and rules are the rendered ones.
+verify_manifest() {
+    local manifest="$GUARD_DIR/manifest.sha256" expected actual
+    [ -f "$manifest" ] && [ -f "$GUARD_DIR/managed.sha256" ] ||
+        die "$E_GUARD" "install manifest missing in $GUARD_DIR; reinstall the guard"
+    expected=$(cut -c67- "$manifest" | LC_ALL=C sort)
+    actual=$(cd "$GUARD_DIR" && find . -type f ! -path ./manifest.sha256 ! -path ./managed.sha256 -printf '%P\n' |
+        LC_ALL=C sort)
+    if [ "$expected" != "$actual" ] ||
+        ! (cd "$GUARD_DIR" && sha256sum --quiet --strict -c manifest.sha256 >/dev/null 2>&1); then
+        die "$E_GUARD" "the installed guard differs from its manifest; reinstall it"
+    fi
+    (cd "$MANAGED_DIR" && sha256sum --quiet --strict -c "$GUARD_DIR/managed.sha256" >/dev/null 2>&1) ||
+        die "$E_GUARD" "the managed policy in $MANAGED_DIR differs from what install.sh wrote; reinstall the guard"
+    grep -qF "\"$GUARD_DIR/claude-guard-bash.sh\"" "$MANAGED_DIR/managed-settings.json" &&
+        grep -qF "\"$GUARD_DIR/claude-guard-file.sh\"" "$MANAGED_DIR/managed-settings.json" ||
+        die "$E_GUARD" "the managed policy does not wire the hooks in $GUARD_DIR; reinstall the guard"
+}
+
+# JSON string literal (quotes and backslashes escaped, control bytes dropped).
+json_str() {
+    local s
+    s=$(strip_ctl "$1")
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '"%s"' "$s"
+}
+
+# Usage: hook_rc <hook> <payload>; prints the exit code. Run as Claude Code
+# runs it, with this session's policy, from a clean environment.
+hook_rc() {
+    local rc=0
+    printf '%s' "$2" | env -i HOME="$HOME_REAL" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$PROJECT" \
+        CLAUDE_GUARD_SESSION_POLICY="$SECURITY_POLICY" "$GUARD_DIR/$1" >/dev/null 2>&1 || rc=$?
+    printf '%s' "$rc"
+}
+
+# The hooks' own behavior, in the mode this session uses: a harmless call
+# passes, a secret read and a write outside the project are denied.
+self_test() {
+    local bash_hook=claude-guard-bash.sh file_hook=claude-guard-file.sh
+    [ "$(hook_rc "$bash_hook" '{"tool_name":"Bash","tool_input":{"command":"git status"}}')" = 0 ] ||
+        die "$E_GUARD" "self-test: the bash hook refuses a harmless command"
+    [ "$(hook_rc "$bash_hook" '{"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_ed25519"}}')" = 2 ] ||
+        die "$E_GUARD" "self-test: the bash hook does not deny a private key read"
+    [ "$(hook_rc "$file_hook" "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":$(json_str "$PROJECT/claude-guarded-selftest.txt"),\"content\":\"x\"}}")" = 0 ] ||
+        die "$E_GUARD" "self-test: the file hook refuses a write inside the project"
+    [ "$(hook_rc "$file_hook" "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":$(json_str "$HOME_REAL/.bashrc"),\"content\":\"x\"}}")" = 2 ] ||
+        die "$E_GUARD" "self-test: the file hook does not deny a write to the home"
+}
+
+# Node for the preflight checks, without what the calling shell (or a
+# project .envrc) could preload into it.
+node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
+
+preflight() {
+    command -v bwrap >/dev/null 2>&1 || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+    lock_check
+    verify_manifest
+    self_test
+    check_env_config
+    # The managed env (install.sh --no-autoupdate) wins over the session's.
+    if [ "$AUTOUPDATE" = true ] && grep -q '"DISABLE_AUTOUPDATER"' "$MANAGED_DIR/managed-settings.json"; then
+        warn "setting.autoupdate=true has no effect: the guard was installed with --no-autoupdate"
+        AUTOUPDATE=false
+    fi
+    if [ ! -f "$CLAUDE_JSON" ]; then
+        [ "$MODE" = run ] &&
+            die "$E_CONFIG" "no ~/.claude.json: run a plain 'claude' once (login, onboarding), then claude-guarded"
+        warn "no ~/.claude.json yet: run a plain 'claude' once before claude-guarded"
+    fi
+    [ -n "${CLAUDE_CONFIG_DIR:-}" ] &&
+        warn "CLAUDE_CONFIG_DIR is set but ignored: the sandbox uses ~/.claude and ~/.claude.json"
+    return 0
+}
+
+# Runtime state Claude Code writes; seeded so it persists.
+seed_state() {
+    (
+        umask 077
+        local d
+        mkdir -p "$CLAUDE_DIR"
+        for d in "${AGENT_SEED_DIRS[@]}"; do mkdir -p "$CLAUDE_DIR/$d"; done
+        [ -e "$CLAUDE_DIR/history.jsonl" ] || : >"$CLAUDE_DIR/history.jsonl"
+        [ -d "$HOME/.npm" ] || mkdir -p "$HOME/.npm"
+    )
+}
+
+# --- project -------------------------------------------------------------------
+resolve_project() {
+    PROJECT=$(canonical "$PWD")
+    [ -d "$PROJECT" ] || die "$E_CONFIG" "not a directory: $PROJECT"
+    within "$HOME_REAL" "$PROJECT" && die "$E_CONFIG" "refusing to run in $PROJECT: it is the home or one of its ancestors"
+    if [ -n "$HOST_HOME_REAL" ] && within "$HOST_HOME_REAL" "$PROJECT"; then
+        die "$E_CONFIG" "refusing to run in $PROJECT: it is the host home or one of its ancestors"
+    fi
+    protected_source "$PROJECT" && die "$E_CONFIG" "refusing to run in $PROJECT: protected location"
+    # Where the file hook refuses a project dir (it would allow no writes).
+    local h d
+    for h in "$HOME_REAL" "$HOST_HOME_REAL"; do
+        [ -n "$h" ] || continue
+        for d in .claude .config .local .cache .ssh .gnupg .mcp-auth .aws .kube .docker; do
+            within "$PROJECT" "$h/$d" && die "$E_CONFIG" "refusing to run in $PROJECT: inside $h/$d"
+        done
+    done
+    persistence_target "$PROJECT" &&
+        die "$E_CONFIG" "refusing to run in $PROJECT: the shell, desktop or PATH run what is there"
+    within "$PROJECT" "$GUARD_DIR" || within "$PROJECT" "$MANAGED_DIR" &&
+        die "$E_CONFIG" "refusing to run in $PROJECT: it is the guard's install"
+    return 0
+}
+
+# --- SSH and GnuPG agents (opt-in) -----------------------------------------------
+# setting.ssh_agent / setting.gpg_agent forward the agent's socket, never a
+# key: the session can authenticate and sign (what a forwarded agent allows)
+# but cannot read or export a private key. Each socket must be this user's
+# and answer as that agent, so a variable pointing at another socket (the
+# session D-Bus, a project .envrc) gets nothing through.
+SSH_SOCK_SRC=""
+KNOWN_HOSTS_SRC=""
+GPG_SOCK_SRC=""
+GPG_TTY_VALUE=""
+# Paths inside the sandbox: where ssh and gpg look by default.
+RUN_USER="/run/user/$(id -u)"
+SSH_SOCK_DEST="$RUN_USER/ssh-agent.socket"
+GPG_SOCK_DEST="$RUN_USER/gnupg/S.gpg-agent"
+AGENT_TIMEOUT=3
+
+user_socket() { [ -S "$1" ] && [ "$(stat -c %u -- "$1")" = "$(id -u)" ]; }
+
+setup_ssh_agent() {
+    [ "$SSH_AGENT" = true ] || return 0
+    local src out="" rc=0
+    if [ -z "${SSH_AUTH_SOCK:-}" ] || ! command -v ssh-add >/dev/null 2>&1; then
+        warn "ssh_agent=true, but SSH_AUTH_SOCK is not set (or ssh-add is missing): no SSH agent in the session"
+        return 0
+    fi
+    src=$(canonical "$SSH_AUTH_SOCK")
+    # An agent answered: `ssh-add -l` lists keys (0) or says it has none (1;
+    # a failed exchange is 1 too, but without that message).
+    user_socket "$src" && { out=$(SSH_AUTH_SOCK="$src" timeout "$AGENT_TIMEOUT" ssh-add -l 2>/dev/null) || rc=$?; }
+    if ! user_socket "$src" || { [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [[ "$out" != *"has no identities"* ]]; }; }; then
+        warn "ssh_agent=true, but $SSH_AUTH_SOCK is not an SSH agent socket of yours: no SSH agent in the session"
+        return 0
+    fi
+    SSH_SOCK_SRC="$src"
+    # Host keys (public) so ssh can verify the servers it reaches; read-only.
+    # ~/.ssh/config is not: it names key files and may run commands.
+    src=$(canonical "$HOME_REAL/.ssh/known_hosts")
+    [ -f "$src" ] && KNOWN_HOSTS_SRC="$src"
+    return 0
+}
+
+# GnuPG: the agent's restricted "extra" socket (the one meant for forwarding:
+# signing and decryption, no secret-key export, no passphrase presets), bound
+# where the session's gpg looks for its agent. The session's GnuPG home is a
+# private tmpfs that holds only the signing key's public part (git_signing).
+setup_gpg_agent() {
+    [ "$GPG_AGENT" = true ] || return 0
+    local src
+    if ! command -v gpgconf >/dev/null 2>&1 || ! command -v gpg-connect-agent >/dev/null 2>&1; then
+        warn "gpg_agent=true, but GnuPG (gpgconf, gpg-connect-agent) is not installed: no GnuPG agent in the session"
+        return 0
+    fi
+    gpgconf --launch gpg-agent >/dev/null 2>&1 || true
+    src=$(gpgconf --list-dirs agent-extra-socket 2>/dev/null) || src=""
+    [ -n "$src" ] && src=$(canonical "$src")
+    if [ "${src##*/}" != S.gpg-agent.extra ] || ! user_socket "$src" ||
+        ! timeout "$AGENT_TIMEOUT" gpg-connect-agent --no-autostart -S "$src" 'GETINFO version' /bye 2>/dev/null |
+        grep -q '^OK'; then
+        warn "gpg_agent=true, but the GnuPG agent's extra socket is not available (${src:-none}): no GnuPG agent in the session"
+        warn "  it needs the default extra-socket in gpg-agent.conf (not 'extra-socket /dev/null')"
+        return 0
+    fi
+    GPG_SOCK_SRC="$src"
+    GPG_TTY_VALUE="${GPG_TTY:-}"
+    [ -n "$GPG_TTY_VALUE" ] || GPG_TTY_VALUE=$(tty 2>/dev/null) || GPG_TTY_VALUE=""
+    return 0
+}
+
+add_agent_binds() {
+    if [ -n "$SSH_SOCK_SRC" ]; then
+        BWRAP+=(--ro-bind "$SSH_SOCK_SRC" "$SSH_SOCK_DEST")
+        [ -n "$KNOWN_HOSTS_SRC" ] && BWRAP+=(--ro-bind "$KNOWN_HOSTS_SRC" "$HOME_REAL/.ssh/known_hosts")
+    fi
+    if [ -n "$GPG_SOCK_SRC" ]; then
+        BWRAP+=(--perms 0700 --dir "$RUN_USER/gnupg" --ro-bind "$GPG_SOCK_SRC" "$GPG_SOCK_DEST")
+        BWRAP+=(--perms 0700 --dir "$HOME_REAL/.gnupg")
+        # The signing key's public part (fd 8, opened by main).
+        [ -n "$GPG_PUBKEY_B64" ] && BWRAP+=(--ro-bind-data 8 "$HOME_REAL/.gnupg/pubring.gpg")
+    fi
+    return 0
+}
+
+# --- bwrap arguments -----------------------------------------------------------
+BWRAP=()
+# Everything bound into the hidden parts (home, host home): the claude binary
+# must lie in one of them to be found.
+VISIBLE=()
+AGENT_RO_LIST=()
+
+ro_bind() {
+    BWRAP+=(--ro-bind "$1" "$1")
+    VISIBLE+=("$1")
+}
+rw_bind() {
+    BWRAP+=(--bind "$1" "$1")
+    VISIBLE+=("$1")
+}
+
+# bubblewrap 0.10+ and a kernel that allows overlayfs in a user namespace;
+# otherwise agent.tmp entries stay plain read-only binds. (Test seam: the
+# suite never starts a sandbox unless asked to.)
+overlay_works() {
+    if [ "$TEST_MODE" = true ] && [ "${CLAUDE_GUARD_TEST_NO_SANDBOX:-}" = 1 ]; then
+        return 1
+    fi
+    bwrap --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
+}
+
+# Read-only .git entries (project, nested repositories, in-project gitdirs).
+GIT_RO_COUNT=0
+add_git_readonly() {
+    [ "$GIT_READONLY" = true ] || return 0
+    local entry line target
+    local -a sources=()
+    while IFS= read -r -d '' entry; do
+        if [ -L "$entry" ]; then
+            target=$(canonical "$entry")
+            [ -e "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
+            continue
+        fi
+        sources+=("$entry")
+        if [ -f "$entry" ] && [ "${entry##*/}" = .git ]; then
+            IFS= read -r line 2>/dev/null <"$entry" || true
+            [[ "$line" == "gitdir: "* ]] || continue
+            target="${line#gitdir: }"
+            [[ "$target" == /* ]] || target="$(dirname "$entry")/$target"
+            target=$(canonical "$target")
+            [ -d "$target" ] && within "$target" "$PROJECT" && sources+=("$target")
+        fi
+    done < <(find "$PROJECT" -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
+        -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
+    [ "${#sources[@]}" -gt 0 ] || return 0
+    local src
+    while IFS= read -r -d '' src; do
+        if [ "$GIT_RO_COUNT" -ge "$GIT_MOUNT_MAX" ]; then
+            warn "more than $GIT_MOUNT_MAX git entries; the rest stay writable (reported at exit)"
+            break
+        fi
+        ro_bind "$src"
+        GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+    done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
+    add_worktree_common
+}
+
+# A linked worktree's main repository (outside the project): read-only, and
+# only when its pointers have the shape git creates.
+add_worktree_common() {
+    local line gitdir common back
+    [ -f "$PROJECT/.git" ] && [ ! -L "$PROJECT/.git" ] || return 0
+    IFS= read -r line 2>/dev/null <"$PROJECT/.git" || return 0
+    [[ "$line" == "gitdir: "* ]] || return 0
+    gitdir="${line#gitdir: }"
+    [[ "$gitdir" == /* ]] || gitdir="$PROJECT/$gitdir"
+    gitdir=$(canonical "$gitdir")
+    [ "$(basename "$(dirname "$gitdir")")" = worktrees ] || return 0
+    common=$(dirname "$(dirname "$gitdir")")
+    within "$common" "$PROJECT" && return 0
+    IFS= read -r back 2>/dev/null <"$gitdir/gitdir" || return 0
+    [ "$(canonical "$back")" = "$PROJECT/.git" ] || return 0
+    protected_source "$common" && return 0
+    ro_bind "$common"
+    GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+}
+
+# ~/.claude: an empty tmpfs, then every existing entry bound on top,
+# read-only except the runtime state. Entries Claude Code creates next to its
+# files (lock directories, temp files of atomic writes) land in the tmpfs and
+# vanish with the session, so nothing new persists and nothing existing
+# changes unless it is runtime state. Stale *.lock entries are left out.
+add_claude_dir() {
+    local entry forced path ok
+    local -A writable=() scratch=()
+    for entry in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}"; do
+        [[ "$entry" == */* || "$entry" == . || "$entry" == .. || -z "$entry" ]] &&
+            die "$E_CONFIG" "agent.rw '$entry': give one entry name of ~/.claude"
+        for forced in "${AGENT_RO_FORCED[@]}"; do
+            [ "$entry" = "$forced" ] && die "$E_CONFIG" "agent.rw '$entry' must stay read-only"
+        done
+        writable[$entry]=1
+    done
+    for entry in "${AGENT_TMP[@]}"; do
+        ok=false
+        for forced in "${AGENT_TMP_ALLOWED[@]}"; do [ "$entry" = "$forced" ] && ok=true; done
+        [ "$ok" = true ] || die "$E_CONFIG" "agent.tmp '$entry': only ${AGENT_TMP_ALLOWED[*]}"
+        scratch[$entry]=1
+    done
+    BWRAP+=(--tmpfs "$CLAUDE_REAL")
+    for path in "$CLAUDE_REAL"/* "$CLAUDE_REAL"/.[!.]* "$CLAUDE_REAL"/..?*; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        entry="${path##*/}"
+        case "$entry" in *.lock) continue ;; esac
+        if [ -L "$path" ]; then
+            BWRAP+=(--symlink "$(readlink "$path")" "$path")
+        elif [ -n "${writable[$entry]:-}" ]; then
+            rw_bind "$path"
+        elif [ -n "${scratch[$entry]:-}" ] && [ -d "$path" ] && overlay_works "$path"; then
+            BWRAP+=(--overlay-src "$path" --tmp-overlay "$path")
+        else
+            ro_bind "$path"
+            AGENT_RO_LIST+=("$entry")
+        fi
+    done
+    # ~/.claude.json: Claude Code's global state (login account, onboarding,
+    # project trust, MCP servers). Written in place: an atomic rename over a
+    # bind mount fails and Claude Code falls back to rewriting the file.
+    if [ -f "$CLAUDE_JSON" ]; then
+        BWRAP+=(--bind "$(canonical "$CLAUDE_JSON")" "$HOME_REAL/.claude.json")
+    fi
+}
+
+build_bwrap_args() {
+    local p
+    BWRAP=(
+        --ro-bind / /
+        --dev /dev
+        --proc /proc
+        --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+        --hostname claude-guarded
+        --die-with-parent
+        --cap-drop ALL
+    )
+    [ "$NETWORK" = none ] && BWRAP+=(--unshare-net)
+    # TIOCSTI keystroke injection into the terminal: only where the kernel
+    # still allows it (new session = no controlling tty for the TUI).
+    if [ "$(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null || echo 1)" != 0 ]; then
+        BWRAP+=(--new-session)
+    fi
+
+    # Hide the host and every shared runtime directory.
+    HIDDEN=("${HIDDEN_ALWAYS[@]}")
+    [ -n "$HOST_HOME_REAL" ] && HIDDEN+=("$HOST_HOME_REAL")
+    HIDDEN+=("$HOME_REAL")
+    for p in "${HIDE[@]}"; do HIDDEN+=("$(canonical "$(expand_tilde "$p")")"); done
+    for p in "${HIDDEN[@]}"; do
+        [ -d "$p" ] && [ "$p" != / ] && BWRAP+=(--tmpfs "$p")
+    done
+    # /run/user/<uid> is 0700 as systemd makes it: GnuPG refuses a socket dir
+    # under a looser one.
+    BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "$RUN_USER")
+    local link target
+    for link in /etc/*; do
+        [ -L "$link" ] || continue
+        target=$(readlink "$link")
+        [[ "$target" == /run/host/* ]] && [ -f "$target" ] && ro_bind "$target"
+    done
+    for p in "${RUN_KEEP[@]}"; do
+        [ -f "$p" ] && ro_bind "$p"
+    done
+    add_agent_binds
+    add_claude_dir
+
+    # The synthesized ~/.gitconfig (fd 9, opened by main); an explicit
+    # mount.ro of a real one, below, replaces it.
+    [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
+
+    # Extra home content, read-only then read-write.
+    local src i
+    for i in "${!MOUNT_RO[@]}"; do
+        src=$(expand_tilde "${MOUNT_RO[$i]}")
+        [ -e "$src" ] || continue
+        src=$(canonical "$src")
+        if protected_source "$src"; then
+            [ "$i" -lt "$DEFAULT_RO_COUNT" ] ||
+                die "$E_CONFIG" "mount.ro '$src' is a protected location"
+            warn "default mount ${MOUNT_RO[$i]} skipped: it resolves to a protected location ($src)"
+            continue
+        fi
+        ro_bind "$src"
+    done
+    for i in "${!MOUNT_RW[@]}"; do
+        src=$(expand_tilde "${MOUNT_RW[$i]}")
+        [ -e "$src" ] || continue
+        src=$(canonical "$src")
+        if protected_source "$src"; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
+                die "$E_CONFIG" "mount.rw '$src' is a protected location"
+            warn "default mount ${MOUNT_RW[$i]} skipped: it resolves to a protected location ($src)"
+            continue
+        fi
+        persistence_target "$src" &&
+            die "$E_CONFIG" "mount.rw '$src': the shell, desktop, PATH or a plain claude run what is there; mount it read-only"
+        rw_bind "$src"
+    done
+
+    # The project, then its git metadata read-only on top.
+    rw_bind "$PROJECT"
+    add_git_readonly
+    BWRAP+=(--chdir "$PROJECT")
+}
+
+# Is PATH visible inside the sandbox? Outside the hidden directories it is
+# (the root is bound read-only); inside them only through a bind.
+visible_in_sandbox() {
+    local path="$1" h v
+    for h in "${HIDDEN[@]}"; do
+        within "$path" "$h" || continue
+        for v in "${VISIBLE[@]}"; do
+            within "$path" "$v" && return 0
+        done
+        return 1
+    done
+    return 0
+}
+
+# The claude the sandbox runs: the first on its PATH, which must be visible
+# there together with what its link points to (~/.local/share/claude).
+CLAUDE_BIN=""
+resolve_claude() {
+    local part dir real
+    local -a parts=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        dir=$(expand_tilde "$part")
+        if [ -x "$dir/claude" ] && [ -f "$dir/claude" ]; then
+            CLAUDE_BIN="$dir/claude"
+            break
+        fi
+    done
+    # The native installer's link, when the PATH does not name its directory.
+    if [ -z "$CLAUDE_BIN" ] && [ -x "$HOME_REAL/.local/bin/claude" ]; then
+        CLAUDE_BIN="$HOME_REAL/.local/bin/claude"
+    fi
+    [ -n "$CLAUDE_BIN" ] || die "$E_CONFIG" "no claude on the sandbox PATH ($SANDBOX_PATH); install Claude Code or set setting.path"
+    real=$(canonical "$CLAUDE_BIN")
+    if ! visible_in_sandbox "$(canonical "$(dirname "$CLAUDE_BIN")")" || ! visible_in_sandbox "$real"; then
+        die "$E_CONFIG" "$CLAUDE_BIN ($real) is not visible in the sandbox; add its directory with mount.ro="
+    fi
+    return 0
+}
+
+# --- git identity -------------------------------------------------------------------
+# The keys of the user's global git config the session may see: identity and
+# harmless behavior. Never credential helpers, url rewrites, includes, hooks,
+# signing programs or anything else that runs or reaches something.
+GIT_SAFE_KEYS=(user.name user.email init.defaultBranch core.autocrlf core.eol
+    pull.rebase pull.ff push.default push.autoSetupRemote merge.conflictStyle)
+GITCONFIG_DATA=""
+GITCONFIG_SECTION=""
+# Usage: gitconfig_add <section.name> <value>
+gitconfig_add() {
+    local sec="${1%%.*}" value
+    value=$(strip_ctl "$2")
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    [ "$sec" = "$GITCONFIG_SECTION" ] || GITCONFIG_DATA+="[$sec]"$'\n'
+    GITCONFIG_SECTION="$sec"
+    GITCONFIG_DATA+=$'\t'"${1#*.} = \"$value\""$'\n'
+}
+synth_gitconfig() {
+    command -v git >/dev/null 2>&1 || return 0
+    local key value
+    for key in "${GIT_SAFE_KEYS[@]}"; do
+        value=$(git config --global --get "$key" 2>/dev/null) || continue
+        gitconfig_add "$key" "$value"
+    done
+    git_signing
+}
+
+# Commit and tag signing, when the agent it needs is forwarded: the switches,
+# gpg.format and user.signingkey, never gpg.program/gpg.*.program (those run
+# a program). An SSH signing key named by path becomes `key::<public key>`,
+# since ~/.ssh is not in the session.
+SIGNING="off"
+GPG_PUBKEY_B64=""
+git_signing() {
+    local format key wanted=false sw value spec pub
+    format=$(git config --global --get gpg.format 2>/dev/null) || format=openpgp
+    key=$(git config --global --get user.signingkey 2>/dev/null) || key=""
+    for sw in commit.gpgsign tag.gpgsign; do
+        [ "$(git config --global --type=bool --get "$sw" 2>/dev/null)" = true ] && wanted=true
+    done
+    [ "$wanted" = true ] || [ "$SSH_AGENT" = true ] || [ "$GPG_AGENT" = true ] || return 0
+    case "$format" in
+    openpgp)
+        if [ -z "$GPG_SOCK_SRC" ]; then
+            signing_unavailable "$wanted" "setting.gpg_agent=true forwards the GnuPG agent"
+            return 0
+        fi
+        spec="${key:-$(git config --global --get user.email 2>/dev/null)}"
+        [ -n "$spec" ] && GPG_PUBKEY_B64=$(gpg --batch --no-tty --export -- "$spec" 2>/dev/null | base64 -w0)
+        if [ -z "$GPG_PUBKEY_B64" ]; then
+            signing_unavailable "$wanted" "no public key for '${spec:-user.signingkey}' in your GnuPG keyring"
+            return 0
+        fi
+        ;;
+    ssh)
+        if [ -z "$SSH_SOCK_SRC" ]; then
+            signing_unavailable "$wanted" "setting.ssh_agent=true forwards the SSH agent"
+            return 0
+        fi
+        if [ -n "$key" ] && [[ "$key" != key::* ]]; then
+            # A path (the public key, or the private key next to its .pub):
+            # only the .pub is read, and only its first line.
+            pub=$(expand_tilde "$key")
+            [[ "$pub" == *.pub ]] || pub="$pub.pub"
+            key=""
+            if [ -f "$pub" ] && IFS= read -r value <"$pub" &&
+                [[ "$value" =~ ^(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+\ [A-Za-z0-9+/=]+ ]]; then
+                key="key::$value"
+            fi
+        fi
+        if [ -z "$key" ]; then
+            signing_unavailable "$wanted" "user.signingkey names no readable SSH public key"
+            return 0
+        fi
+        ;;
+    *)
+        signing_unavailable "$wanted" "gpg.format=$format is not supported in the sandbox"
+        return 0
+        ;;
+    esac
+    gitconfig_add gpg.format "$format"
+    [ -n "$key" ] && gitconfig_add user.signingkey "$key"
+    for sw in commit.gpgsign tag.gpgsign; do
+        value=$(git config --global --type=bool --get "$sw" 2>/dev/null) && gitconfig_add "$sw" "$value"
+    done
+    SIGNING="$format"
+}
+# Usage: signing_unavailable <wanted> <reason>
+signing_unavailable() {
+    SIGNING="off"
+    GPG_PUBKEY_B64=""
+    # Commits are only possible with a writable .git: say so only then.
+    [ "$1" = true ] && [ "$GIT_READONLY" = false ] &&
+        warn "commit/tag signing is on in your git config, but commits made in this session are unsigned: $2"
+    return 0
+}
+
+# --- environment -----------------------------------------------------------------
+# Rebuild the environment from nothing: the pass-through names, the env file
+# and the sandbox's own settings. Exported in a subshell (never on a command
+# line, where /proc/*/cmdline would show the secrets). check_env_config has
+# validated the names and read the env file.
+launch_env() {
+    local v name path_out="" part i
+    local -a parts=()
+    local -A keep=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        path_out="${path_out:+$path_out:}$(expand_tilde "$part")"
+    done
+    for name in "${ENV_PASS[@]}"; do
+        [ -n "${!name+x}" ] && keep[$name]="${!name}"
+    done
+    while IFS= read -r v; do
+        unset "$v" 2>/dev/null || true
+    done < <(compgen -e)
+    # die() below still needs coreutils.
+    export PATH=/usr/bin:/bin
+    for name in "${!keep[@]}"; do export "$name=${keep[$name]}"; done
+    for i in "${!ENV_FILE_NAMES[@]}"; do
+        export "${ENV_FILE_NAMES[$i]}=${ENV_FILE_VALUES[$i]}"
+    done
+    for ((i = DEFAULT_PASS_COUNT; i < ${#ENV_PASS[@]}; i++)); do
+        name="${ENV_PASS[$i]}"
+        [ -n "${!name+x}" ] ||
+            warn "env.pass $name is not set: export it before claude-guarded or put it in $ENV_FILE"
+    done
+
+    export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
+    export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="$RUN_USER"
+    [ -n "$SSH_SOCK_SRC" ] && export SSH_AUTH_SOCK="$SSH_SOCK_DEST"
+    [ -n "$GPG_SOCK_SRC" ] && [ -n "$GPG_TTY_VALUE" ] && export GPG_TTY="$GPG_TTY_VALUE"
+    # The binary directory is read-only in the sandbox, so an update can only
+    # be installed outside it (plain `claude update`). setting.autoupdate=true
+    # leaves the updater's check on, to hear of new versions. The hooks read
+    # the session's policy (only ever stricter than the installed mode).
+    [ "$AUTOUPDATE" = true ] || export DISABLE_AUTOUPDATER=1
+    export CLAUDE_GUARDED=1 CLAUDE_GUARD_SESSION_POLICY="$SECURITY_POLICY"
+    # Destructive git (clean -f, reset --hard, forced pushes): refused by the
+    # bash hook, or (0, honored only on an install without the hardening
+    # floor) a confirmation.
+    if [ "$GIT_HARDENING" = true ]; then export CLAUDE_GUARD_GIT_HARDENING=1; else export CLAUDE_GUARD_GIT_HARDENING=0; fi
+    return 0
+}
+
+# --- post-session checks ---------------------------------------------------------
+GIT_RISKY_CONFIG_RE='^[[:space:]]*(\[include(if)?|(hookspath|fsmonitor|sshcommand|askpass|pager|editor|helper|program|external|clean|smudge|process|templatedir)[[:space:]]*=)'
+git_watch_reason() {
+    local path="$1" keys
+    case "$path" in
+    */hooks/*.sample) return 0 ;;
+    */hooks/*) echo "hook written" ;;
+    */config | */config.worktree)
+        [ -f "$path" ] && [ ! -L "$path" ] || return 0
+        keys=$(LC_ALL=C grep -Eio "$GIT_RISKY_CONFIG_RE" "$path" 2>/dev/null |
+            tr -d ' \t=[' | tr '[:upper:]' '[:lower:]' | LC_ALL=C sort -u | paste -s -d, -)
+        [ -z "$keys" ] || echo "config sets $keys"
+        ;;
+    */commondir) echo "commondir written (points git at another directory)" ;;
+    */.gitmodules) echo ".gitmodules written" ;;
+    */.git) if [ -L "$path" ]; then echo "symlinked .git created"; else echo "gitfile written"; fi ;;
+    esac
+}
+git_watch_report() {
+    [ -n "${GIT_MARK:-}" ] && [ -f "$GIT_MARK" ] || return 0
+    local path reason header=false
+    while IFS= read -r -d '' path; do
+        reason=$(git_watch_reason "$path")
+        [ -n "$reason" ] || continue
+        if [ "$header" = false ]; then
+            warn "Git metadata changed during the session; review it before running git there:"
+            header=true
+        fi
+        warn "  ${path#"$PROJECT"/}: $reason"
+    done < <(find "$PROJECT" -maxdepth $((GIT_SCAN_DEPTH + 4)) \
+        \( -name node_modules -o -path '*/.git/objects' -o -path '*/.git/modules/*/objects' \
+        -o -path '*/.git/lfs' -o -path '*/.git/logs' \) -prune -o \
+        -cnewer "$GIT_MARK" \
+        \( -path '*/.git/hooks/*' -o -path '*/.git/modules/*/hooks/*' \
+        -o -path '*/.git/config' -o -path '*/.git/config.worktree' -o -path '*/.git/commondir' \
+        -o -path '*/.git/modules/*/config' -o \( -name .git ! -type d \) -o -name .gitmodules \) \
+        -print0 2>/dev/null)
+    rm -f "$GIT_MARK"
+}
+
+# ~/.claude.json is writable in the session and holds what later sessions
+# (sandboxed or not) start: MCP servers, approved project MCP servers and
+# allowed tools. A digest of those keys before and after the session; the
+# ones that changed are reported.
+claude_json_digest() {
+    [ -f "$CLAUDE_JSON" ] || return 0
+    node_clean -e '
+        const fs = require("node:fs"), crypto = require("node:crypto");
+        let j;
+        try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(0); }
+        const stable = (v) => Array.isArray(v) ? `[${v.map(stable).join(",")}]`
+            : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}`
+            : JSON.stringify(v ?? null);
+        const h = (v) => crypto.createHash("sha256").update(stable(v)).digest("hex").slice(0, 16);
+        const keys = ["mcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
+            "enableAllProjectMcpServers", "allowedTools"];
+        const out = [];
+        for (const k of keys) if (j && k in j) out.push(`${k}\t${h(j[k])}`);
+        for (const [p, v] of Object.entries((j && j.projects) || {})) {
+            for (const k of keys) if (v && typeof v === "object" && k in v) out.push(`projects[${p}].${k}\t${h(v[k])}`);
+        }
+        console.log(out.sort().join("\n"));
+    ' "$CLAUDE_JSON" 2>/dev/null || true
+}
+# Usage: claude_json_changes <before> <after>; prints the changed keys.
+claude_json_changes() {
+    {
+        printf '%s\n' "$1"
+        printf '%s\n' "$2"
+    } | LC_ALL=C sort | uniq -u | cut -f1 | LC_ALL=C sort -u | sed '/^$/d'
+}
+claude_json_report() {
+    local after changed key
+    after=$(claude_json_digest)
+    changed=$(claude_json_changes "$CLAUDE_JSON_BEFORE" "$after")
+    [ -n "$changed" ] || return 0
+    # shellcheck disable=SC2088 # the literal name, for the message
+    warn "~/.claude.json changed during the session (MCP servers start commands in later sessions, also in a plain claude); review:"
+    while IFS= read -r key; do warn "  $key"; done <<<"$changed"
+}
+
+summary() {
+    local hooks_v ro="${AGENT_RO_LIST[*]}"
+    hooks_v="bash v$(grep -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-bash.sh" | cut -d= -f2)"
+    hooks_v="$hooks_v, file v$(grep -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-file.sh" | cut -d= -f2)"
+    info "Project:  $PROJECT"
+    info "Guard:    $GUARD_DIR ($hooks_v) policy=$SECURITY_POLICY installed=$FLOOR_POLICY$([ "$TEST_MODE" = true ] && echo ' [test]')"
+    info "Sandbox:  bwrap network=$NETWORK home=tmpfs host-home=hidden /tmp=private autoupdate=$AUTOUPDATE${CLAUDE_BIN:+ claude=$CLAUDE_BIN}"
+    info "Git:      read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
+    info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"
+    info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]}"
+    [ -z "$ro" ] || info "Read-only in ~/.claude: $ro"
+}
+
+# --- main ---------------------------------------------------------------------------
+main() {
+    if [ "${1:-}" = --help-guarded ]; then
+        usage
+        return 0
+    fi
+    [ -n "$GUARD_DIR" ] && [ -d "$GUARD_DIR" ] ||
+        die "$E_GUARD" "claude-guard is not installed (sudo --preserve-env=HOME ./install.sh install)"
+    # Only the installed launcher runs: another copy (the repo's) hands over.
+    local installed="$GUARD_DIR/bin/claude-guarded"
+    [ -x "$installed" ] || die "$E_GUARD" "$installed is missing; reinstall the guard"
+    if [ "$SELF" != "$(canonical "$installed")" ]; then
+        exec "$installed" "$@"
+    fi
+    parse_args "$@"
+    load_config
+    load_system_floors
+    [ -n "$POLICY_OVERRIDE" ] && SECURITY_POLICY="$POLICY_OVERRIDE"
+    apply_system_floors
+    CURRENT_USER=$(id -un)
+
+    resolve_project
+    preflight
+    seed_state
+    setup_ssh_agent
+    setup_gpg_agent
+    synth_gitconfig
+    build_bwrap_args
+    [ "$MODE" = shell ] || resolve_claude
+    summary
+
+    local -a cmd
+    case "$MODE" in
+    check)
+        info "preflight passed"
+        return 0
+        ;;
+    shell) cmd=(/bin/bash --noprofile --norc "${ARGS[@]}") ;;
+    run) cmd=("$CLAUDE_BIN" "${ARGS[@]}") ;;
+    esac
+
+    if [ "$DRY_RUN" = true ]; then
+        printf '%q ' bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    GIT_MARK=""
+    if mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
+        # Marks left by sessions that were killed (a closed terminal).
+        find "$STATE_DIR" -maxdepth 1 -name 'git-mark.*' -mmin +1440 -delete 2>/dev/null || true
+        GIT_MARK=$(mktemp "$STATE_DIR/git-mark.XXXXXX" 2>/dev/null) || GIT_MARK=""
+    fi
+    CLAUDE_JSON_BEFORE=$(claude_json_digest)
+    # A handler (not an ignore): children get the default action back.
+    trap ':' INT
+    local status=0
+    (
+        # The synthesized .gitconfig travels through a pipe, never a file.
+        exec 9< <(printf '%s' "$GITCONFIG_DATA")
+        if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
+        launch_env
+        exec bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+    ) || status=$?
+    trap - INT
+    git_watch_report
+    claude_json_report
+    return "$status"
+}
+
+# Sourced (install.sh reuses protected_source, env_key_forbidden and the path
+# helpers; the tests call single functions): define everything, run nothing.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

@@ -1,0 +1,107 @@
+# claude-guarded configuration (~/.config/claude-guard/config) — yours; the
+# installer never rewrites it.
+#
+# INI-style `key=value`, one per line; `#` starts a comment. Keys marked
+# (repeatable) add to a list. A leading `~` means $HOME (the toolbox home, not
+# the host's). The sandbox never sees this directory.
+#
+# Read in three layers: the launcher's defaults, then auto.conf (what
+# `install.sh user` detected: PATH tools, variables; rewritten by every
+# `install.sh user`), then this file. Single settings here win; repeatable
+# keys add to the earlier layers. The install's floors apply last: the policy
+# mode it was installed with, Git read-only (unless installed with
+# --git-writable) and network=none (when installed with --network-none).
+
+# Guard policy for the hooks: strict | balanced | none. Never below the mode
+# the guard was installed with (`install.sh --policy`); the built-in
+# backstops stay on in every mode. Empty: the installed mode.
+# Per run: `claude-guarded --policy strict`.
+# setting.security_policy=strict
+
+# Mount the project's .git/.gitmodules (and nested ones) read-only. With false
+# (needs an install with --git-writable), git add/commit/stash work inside the
+# session; the hooks still refuse writes to .git/hooks and .git/config and
+# unsafe `git config` keys, and git_hardening below still applies.
+setting.git_readonly=true
+
+# Destructive git, which read-only .git does not stop: `git clean -f` deletes
+# untracked and ignored files (.env, build output) that git cannot restore,
+# `git reset --hard` discards uncommitted work, and a forced, mirroring,
+# pruning or deleting push (--force, --force-with-lease, --mirror, --delete,
+# --prune, +branch, :branch) rewrites the remote. true (default): the hooks
+# refuse them in any spelling (wrappers, `git -C`, `sh -c`, `find -exec`);
+# --dry-run/-n and commands that only mention them (commit messages, echo,
+# grep) stay allowed, and a plain push asks first. false: they ask for your
+# confirmation instead; only on an install made with
+# `install.sh --git-hardening-optional` (otherwise it stays true, with a
+# warning).
+setting.git_hardening=true
+
+# Network: host (shared, Claude Code needs it for the API) | none.
+setting.network=host
+
+# Agents (off by default). Forward the socket only, never a key file:
+# gpg_agent: the GnuPG agent's restricted extra socket plus the public part
+#   of user.signingkey, so commits and tags are OpenPGP-signed.
+# ssh_agent: the agent SSH_AUTH_SOCK names plus ~/.ssh/known_hosts
+#   (read-only), for pushes over SSH and gpg.format=ssh signing.
+# The session can then sign and authenticate with your loaded keys.
+setting.gpg_agent=false
+setting.ssh_agent=false
+
+# Claude Code's auto-updater inside the sandbox. false (default): off
+# (DISABLE_AUTOUPDATER=1), no update check. true: the check runs and Claude
+# Code tells you when a new version is out, but it cannot install it here
+# (the binaries are read-only in the sandbox): update with a plain
+# `claude update` outside, then `claude-guarded --check`. An install made with
+# `install.sh --no-autoupdate` keeps it off whatever this says.
+setting.autoupdate=false
+
+# Ignore auto.conf entirely (then list PATH, mounts and variables here).
+# setting.autodetect=false
+
+# Secrets for the session: KEY=VALUE lines (`export KEY=VALUE` and one pair of
+# surrounding quotes are accepted; nothing is expanded), passed as
+# environment. Only these, the env.pass names and the terminal/locale
+# variables reach the session. Keep it chmod 600. Default:
+# setting.env_file=~/.config/claude-guard/env
+
+# PATH inside the sandbox (replaces the detected one).
+# setting.path=~/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# More variables of the shell that starts claude-guarded, passed by name
+# (repeatable; values are never stored). Defaults: TERM, COLORTERM,
+# TERM_PROGRAM, TERM_PROGRAM_VERSION, COLORFGBG, LANG, LC_ALL, LC_CTYPE, TZ,
+# NO_COLOR. Names that steer the runtime, the shell, git or the sandbox
+# (LD_*, NODE_OPTIONS, PATH, HOME, GIT_CONFIG*, CLAUDE_CONFIG_DIR,
+# CLAUDE_CODE_SHELL_PREFIX, ...) are refused, here and in the env file.
+# env.pass=ANTHROPIC_API_KEY
+# env.pass=GITHUB_TOKEN
+
+# The home is an empty tmpfs inside the sandbox. Always there: ~/.local/bin
+# and ~/.local/share/claude (read-only), ~/.npm (read-write), ~/.claude.json
+# and the runtime state in ~/.claude (read-write), a synthesized ~/.gitconfig.
+# Read-only (repeatable):
+# mount.ro=~/.cargo/bin
+# Read-write, kept after the session (repeatable; never what runs outside the
+# sandbox: shell start-up files, ~/.local/bin, ~/.config, the PATH):
+# mount.rw=~/.cache/uv
+
+# ~/.claude entries the session may write besides projects/, plans/, todos/,
+# sessions/, shell-snapshots/, file-history/, history.jsonl, the login and
+# the other runtime state (repeatable). settings.json, settings.local.json,
+# CLAUDE.md, skills/, agents/, commands/, hooks/, plugins/, output-styles/,
+# rules/, workflows/ and keybindings.json always stay read-only.
+# `claude-guarded --check` lists the entries that are read-only.
+# agent.rw=my-state-dir
+
+# ~/.claude directories writable in the session but keeping nothing (a
+# discarded overlay). plugins/ is one by default (marketplace refreshes);
+# only plugins is accepted.
+# agent.tmp=plugins
+
+# Extra paths hidden behind an empty tmpfs (repeatable). Always hidden: the
+# host home, the toolbox home, all of /run, /tmp (the session gets a private
+# one, with /tmp/claude as its scratch dir), /var/mnt, the host's journal and
+# core dumps.
+# hide=/var/log

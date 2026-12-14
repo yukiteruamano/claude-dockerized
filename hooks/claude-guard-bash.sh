@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=14
+# CLAUDE_GUARD_VERSION=16
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -66,6 +66,17 @@ POLICY_MODE="$(printf '%s' "$POLICY_MODE" | tr '[:upper:]' '[:lower:]')"
 case "$POLICY_MODE" in
 strict | balanced | none) ;;
 off) POLICY_MODE="none" ;;
+*) POLICY_MODE="strict" ;;
+esac
+# A stricter mode for this session (claude-guarded: --policy or
+# setting.security_policy). CLAUDE_GUARD_SESSION_POLICY only ever tightens the
+# mode above, so a value injected through project settings cannot relax it;
+# an unknown value → strict.
+SESSION_POLICY="$(printf '%s' "${CLAUDE_GUARD_SESSION_POLICY:-}" | tr '[:upper:]' '[:lower:]')"
+case "$SESSION_POLICY" in
+"" | none | off) ;;
+strict) POLICY_MODE="strict" ;;
+balanced) [ "$POLICY_MODE" != none ] || POLICY_MODE="balanced" ;;
 *) POLICY_MODE="strict" ;;
 esac
 
@@ -545,13 +556,318 @@ fi
 _STRIPPED="$(printf '%s' "$T" | sed 's/\.env\.example//g')"
 if printf '%s' "$_STRIPPED" | grep -qE '(^|[^[:alnum:]_.])\.env([^[:alnum:]_]|$)'; then deny; fi
 
-# git push asks for confirmation in every spelling. The managed `Bash(git push *)`
-# ask rule is prefix-based, so `git -C . push`, `command git push` or
-# `/usr/bin/git push` would slip past it. Nothing above denied the command, so
-# answer "ask" through the PreToolUse JSON protocol (exit 0 + permissionDecision).
-GITOPTS='([[:space:]]+(-[Cc][[:space:]]+[^[:space:];&|]+|--(git-dir|work-tree|namespace|exec-path|config-env|super-prefix)[[:space:]]+[^-[:space:];&|][^[:space:];&|]*|-[^[:space:];&|]*))*'
-if printf '%s\n%s' "$CMD" "$UNQUOTED" | grep -Eq "(^|[^[:alnum:]_.-])git${GITOPTS}[[:space:]]+push([[:space:];&|)]|\$)"; then
-    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-guard: git push needs your confirmation"}}'
+# --- Destructive git and git push (git hardening, T-41) ---
+# `git clean -f` deletes untracked and ignored files (.env, build output) that
+# git cannot restore, `git reset --hard` discards uncommitted work, and a
+# forced, mirroring, pruning or deleting push rewrites the remote: refused
+# while git hardening is on. It is on unless ./system.conf (root-owned,
+# install.sh) lacks setting.git_hardening=true (an install made with
+# --git-hardening-optional) and CLAUDE_GUARD_GIT_HARDENING=0 (claude-guarded's
+# setting.git_hardening=false); then they ask instead. A plain git push asks
+# in every spelling: the managed `Bash(git push *)` rule is prefix-based, so
+# `git -C . push`, `command git push` or `/usr/bin/git push` slip past it.
+#
+# Unlike the text backstops above, this judges git in command position only,
+# from a quote-aware tokenization: a commit message, a heredoc body, `echo` or
+# a grep pattern that names these commands is prose. Wrappers (env, timeout,
+# xargs, nice, ...), VAR= prefixes, git's global options, `sh -c '...'`, eval,
+# `find -exec`, $(...) (also inside double quotes) and heredocs fed to a shell
+# are followed. A git command name computed at run time is not.
+GIT_HARDENING=true
+if [ -f "$HOOK_DIR/system.conf" ] &&
+    ! grep -Eq '^[[:space:]]*setting\.git_hardening[[:space:]]*=[[:space:]]*true[[:space:]]*$' "$HOOK_DIR/system.conf"; then
+    [ "${CLAUDE_GUARD_GIT_HARDENING:-}" = 0 ] && GIT_HARDENING=false
+fi
+# Shell tokens: quoted strings (spanning lines), escapes, operators, blanks,
+# plain word pieces, and any other single character (so the tokens cover the
+# input exactly and their lengths give byte offsets).
+GIT_TOKEN_RE="'[^']*'|\"([^\"\\\\]|\\\\.)*\"|\\\\.|[;&|()\`{}<>]|[[:space:]]+|[^'\"\\\\;&|()\`{}<>[:space:]]+|."
+GIT_SHELL_RE='^(bash|sh|zsh|dash|ksh|mksh|fish|busybox)$'
+GIT_PUSH_REWRITE_RE='^(--force(-with-lease(=.*)?|-if-includes)?|--mirror|--delete|--prune|-[A-Za-z]*[fd][A-Za-z]*)$'
+GIT_FOUND_DENY=""
+GIT_FOUND_ASK=""
+
+# Usage: git_verdict <words after git>
+git_verdict() {
+    local -a w=("$@")
+    local n=${#w[@]} i=0 sub a force=false dry=false
+    while [ "$i" -lt "$n" ] && [[ "${w[i]}" == -* ]]; do
+        case "${w[i]}" in
+        -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix)
+            [ "${w[i]}" = -c ] && [[ "${w[i + 1]:-}" == alias.* ]] &&
+                GIT_FOUND_ASK="git -c alias.* defines an alias that can run any git command"
+            i=$((i + 2))
+            ;;
+        *) i=$((i + 1)) ;;
+        esac
+    done
+    sub="${w[i]:-}"
+    local -a rest=("${w[@]:i+1}")
+    case "$sub" in
+    clean)
+        for a in "${rest[@]}"; do
+            [[ "$a" == --force || "$a" =~ ^-[A-Za-z]*f ]] && force=true
+            [[ "$a" == --dry-run || "$a" =~ ^-[A-Za-z]*n ]] && dry=true
+        done
+        if [ "$force" = true ] && [ "$dry" = false ]; then
+            GIT_FOUND_DENY="git clean -f deletes untracked and ignored files that git cannot restore"
+        fi
+        ;;
+    reset)
+        for a in "${rest[@]}"; do
+            [ "$a" = --hard ] && GIT_FOUND_DENY="git reset --hard discards uncommitted changes"
+        done
+        ;;
+    push)
+        for a in "${rest[@]}"; do
+            [[ "$a" == --dry-run || "$a" =~ ^-[A-Za-z]*n[A-Za-z]*$ ]] && return 0
+        done
+        for a in "${rest[@]}"; do
+            if [[ "$a" =~ $GIT_PUSH_REWRITE_RE || "$a" == [+:]* ]]; then
+                GIT_FOUND_DENY="a forced, mirroring, pruning or deleting git push rewrites the remote"
+                return 0
+            fi
+        done
+        GIT_FOUND_ASK="git push needs your confirmation"
+        ;;
+    esac
+    return 0
+}
+
+# Usage: git_judge <depth> <words...>: one simple command.
+git_judge() {
+    local depth="$1"
+    shift
+    local -a w=("$@")
+    local n=${#w[@]} i=0 base kind opt
+    while [ "$i" -lt "$n" ]; do
+        base="${w[i]##*/}"
+        if [ "$base" = git ]; then
+            git_verdict "${w[@]:i+1}"
+            return 0
+        fi
+        if [[ "${w[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+            i=$((i + 1))
+            continue
+        fi
+        if [[ "$base" =~ $GIT_SHELL_RE ]]; then
+            # sh -c 'SCRIPT': the script is a command line of its own.
+            for ((i = i + 1; i < n; i++)); do
+                [[ "${w[i]}" == -* ]] || return 0
+                if [[ "${w[i]}" =~ ^-[A-Za-z]*c[A-Za-z]*$ ]]; then
+                    [ $((i + 1)) -lt "$n" ] && git_scan $((depth + 1)) "${w[i + 1]}"
+                    return 0
+                fi
+            done
+            return 0
+        fi
+        case "$base" in
+        eval)
+            git_scan $((depth + 1)) "${w[*]:i+1}"
+            return 0
+            ;;
+        find)
+            for ((i = i + 1; i < n; i++)); do
+                case "${w[i]}" in
+                -exec | -execdir | -ok | -okdir)
+                    git_judge "$depth" "${w[@]:i+1}"
+                    return 0
+                    ;;
+                esac
+            done
+            return 0
+            ;;
+        env | command | exec | nohup | time | builtin | setsid | chronic | xargs | nice | ionice | stdbuf | timeout | watch | unbuffer)
+            kind="$base"
+            i=$((i + 1))
+            while [ "$i" -lt "$n" ] && [[ "${w[i]}" == -?* ]]; do
+                opt="${w[i]}"
+                i=$((i + 1))
+                if [ "$kind" = env ] && [ "$opt" = -S ]; then
+                    [ "$i" -lt "$n" ] && git_scan $((depth + 1)) "${w[*]:i}"
+                    return 0
+                fi
+                [[ "$opt" == *=* ]] && continue
+                case "$kind:$opt" in
+                env:-u | env:-C | env:--unset | env:--chdir | timeout:-s | timeout:-k | timeout:--signal | \
+                    timeout:--kill-after | nice:-n | nice:--adjustment | ionice:-c | ionice:-n | ionice:-p | \
+                    xargs:-I | xargs:-n | xargs:-P | xargs:-L | xargs:-d | xargs:-a | xargs:-E | xargs:-s | \
+                    xargs:--max-args | xargs:--max-procs | xargs:--delimiter | xargs:--arg-file | stdbuf:-i | \
+                    stdbuf:-o | stdbuf:-e | watch:-n | watch:--interval | time:-f | time:-o | time:--format | time:--output)
+                    i=$((i + 1))
+                    ;;
+                esac
+            done
+            [ "$kind" = timeout ] && [ "$i" -lt "$n" ] && i=$((i + 1)) # the duration
+            continue
+            ;;
+        *) return 0 ;;
+        esac
+    done
+    return 0
+}
+
+# Word and segment assembly for git_scan (dynamic scope: they work on its
+# locals).
+_git_flush_word() {
+    if [ "$have" = true ]; then
+        if [ "$skip_word" = true ]; then
+            skip_word=false
+        elif [ "$heredoc_next" = true ]; then
+            heredoc_next=false
+            pending+=("$word")
+        else
+            words+=("$word")
+            [[ "${word##*/}" =~ $GIT_SHELL_RE || "$word" == eval || "$word" == source || "$word" == . ]] &&
+                line_shell=true
+        fi
+    fi
+    word=""
+    have=false
+    in_param=false
+}
+_git_flush_segment() {
+    _git_flush_word
+    [ "${#words[@]}" -eq 0 ] || git_judge "$depth" "${words[@]}"
+    words=()
+}
+
+# Usage: git_after_heredoc <text> <delimiter> <strip-tabs>: prints the text
+# after the delimiter line; fails when there is none (the body runs to the end).
+git_after_heredoc() {
+    local re ln
+    re="$(printf '%s' "$2" | sed 's/[][\.*^$+?(){}|/]/\\&/g')"
+    [ "$3" = true ] && re=$'\t*'"$re"
+    ln="$(printf '%s\n' "$1" | grep -naxE -m1 -- "$re")" || return 1
+    printf '%s\n' "$1" | sed -n "$((${ln%%:*} + 1)),\$p"
+}
+
+# Usage: git_scan <depth> <command line>: judges every simple command in it.
+git_scan() {
+    local depth="$1" s="$2"
+    if [ "$depth" -gt 4 ]; then
+        GIT_FOUND_ASK="${GIT_FOUND_ASK:-nested shell commands too deep to judge}"
+        return 0
+    fi
+    local LC_ALL=C
+    local tok prev word have in_param skip_word heredoc_next line_shell lt_run consumed restart pre off d
+    local -a words pending
+    while [ -n "$s" ]; do
+        prev="" word="" have=false in_param=false skip_word=false heredoc_next=false line_shell=false
+        lt_run=0 consumed=0 restart=""
+        words=() pending=()
+        while IFS= read -r -d '' tok; do
+            consumed=$((consumed + ${#tok}))
+            if [ "$tok" = "<" ]; then
+                lt_run=$((lt_run + 1))
+                _git_flush_word
+                prev="$tok"
+                continue
+            fi
+            if [ "$lt_run" -gt 0 ]; then
+                # << is a heredoc (its delimiter is the next word), < and <<<
+                # redirect from the next word.
+                if [ "$lt_run" -eq 2 ]; then heredoc_next=true; else skip_word=true; fi
+                lt_run=0
+            fi
+            case "$tok" in
+            [[:space:]]*)
+                if [[ "$tok" == *$'\n'* ]]; then
+                    _git_flush_segment
+                    if [ "${#pending[@]}" -gt 0 ] && [ "$line_shell" = false ]; then
+                        # Heredoc bodies of non-shell commands are data: go on
+                        # after the last delimiter line.
+                        pre="${tok%%$'\n'*}"
+                        off=$((consumed - ${#tok} + ${#pre} + 1))
+                        restart="${s:off}"
+                        for d in "${pending[@]}"; do
+                            if [[ "$d" == -* ]]; then
+                                restart="$(git_after_heredoc "$restart" "${d#-}" true)" || restart=""
+                            else
+                                restart="$(git_after_heredoc "$restart" "$d" false)" || restart=""
+                            fi
+                            [ -n "$restart" ] || break
+                        done
+                        [ -n "$restart" ] || restart=" "
+                        break
+                    fi
+                    pending=()
+                    line_shell=false
+                else
+                    _git_flush_word
+                fi
+                ;;
+            "'"*"'")
+                word+="${tok:1:${#tok}-2}"
+                have=true
+                ;;
+            '"'*'"')
+                tok="${tok:1:${#tok}-2}"
+                case "$tok" in *'$('* | *'`'*) git_scan $((depth + 1)) "$tok" ;; esac
+                tok="${tok//\\\"/\"}"
+                word+="${tok//\\\\/\\}"
+                have=true
+                ;;
+            \\?)
+                if [ "$tok" != $'\\\n' ]; then
+                    word+="${tok:1}"
+                    have=true
+                fi
+                ;;
+            '{')
+                if [ "$have" = true ]; then
+                    word+="{"
+                    in_param=true
+                else
+                    _git_flush_segment
+                fi
+                ;;
+            '}')
+                if [ "$in_param" = true ]; then
+                    word+="}"
+                    in_param=false
+                else
+                    _git_flush_segment
+                fi
+                ;;
+            '>')
+                _git_flush_word
+                skip_word=true
+                ;;
+            '&')
+                # >& and <& duplicate a descriptor; anything else ends a command.
+                if [ "$prev" = ">" ] || [ "$prev" = "<" ]; then
+                    skip_word=true
+                else
+                    _git_flush_segment
+                fi
+                ;;
+            ';' | '|' | '(' | ')' | '`') _git_flush_segment ;;
+            *)
+                word+="$tok"
+                have=true
+                ;;
+            esac
+            prev="$tok"
+        done < <(printf '%s' "$s" | grep -oaEz "$GIT_TOKEN_RE")
+        [ -n "$restart" ] || _git_flush_segment
+        s="${restart# }"
+        [ -z "$restart" ] && break
+    done
+    return 0
+}
+
+if match '(^|[^[:alnum:]_.-])git([^[:alnum:]_-]|$)'; then
+    git_scan 0 "$NORM"
+fi
+if [ -n "$GIT_FOUND_DENY" ]; then
+    if [ "$GIT_HARDENING" = true ]; then
+        deny_reason "$GIT_FOUND_DENY (git hardening). Ask the user to run it themselves if it is really wanted."
+    fi
+    GIT_FOUND_ASK="$GIT_FOUND_DENY"
+fi
+if [ -n "$GIT_FOUND_ASK" ]; then
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-guard: %s"}}\n' "$GIT_FOUND_ASK"
 fi
 
 exit 0

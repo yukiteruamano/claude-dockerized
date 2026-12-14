@@ -16,7 +16,10 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   real home outside the project, and do not search whole homes, `/run/host`
   or `/run/user`.
 - Never run destructive commands: `rm -rf /...`, `mkfs`, `dd`, `shutdown`, `reboot`.
-- Treat `git push` (especially `--force`) as approval-required: explain first.
+- Treat `git push` as approval-required: explain first. `git clean -f`,
+  `git reset --hard` and forced, mirroring, pruning or deleting pushes are
+  refused (git hardening): prefer safe alternatives (`git stash`,
+  `git clean -n`, `git revert`) or ask the user to run them.
 - Do not install system-wide packages, user services (`systemctl --user
   enable`, `systemd-run`), cron or `at` jobs.
 
@@ -50,6 +53,18 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 git over SSH, remote MCP servers, registries and APIs work in every policy
 mode. The guard blocks destruction, exfiltration and secrets, never the fact
 of operating against a remote.
+
+## Sandboxed sessions (`CLAUDE_GUARDED=1`)
+
+A session started with `claude-guarded` runs inside a bubblewrap sandbox:
+the home is an empty tmpfs (only what the user's config mounts is there),
+`/run` and the host home are hidden, `/tmp` is private, `.git` is usually
+read-only and the environment holds only what the user passed. Missing
+files, tools or variables are the sandbox's design, not a fault to work
+around: say what is missing and how the user can add it (`mount.ro=`,
+`env.pass=` or the env file in `~/.config/claude-guard/`). Updates, plugins
+and logins (`claude update`, `claude plugin`, `/login`) belong outside the
+sandbox.
 
 ## Tool usage
 

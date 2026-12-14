@@ -2,20 +2,28 @@
 set -e # Exit on first error
 
 # install.sh - install claude-guard (native PreToolUse hooks + vendored
-# policy data + managed policy) on a host or toolbox install of Claude Code
-# (T-38).
+# policy data + managed policy + the claude-guarded sandbox launcher) on a
+# host or toolbox install of Claude Code (T-38, T-40).
 #
 # Everything is root-owned, so the session (which runs as the user) cannot
 # rewrite its own guard:
 #   /opt/claude-guard/                       hooks, guard-eval.js, policies/,
-#                                            hook-path, policy-mode, homes
+#                                            hook-path, policy-mode, homes,
+#                                            bin/claude-guarded, system.conf,
+#                                            config.example, manifests
 #   /etc/claude-code/managed-settings.json   rendered from config/managed-settings.json
 #                                            by lib/render-managed-settings.js,
 #                                            wires the hooks in /opt/claude-guard
 #   /etc/claude-code/CLAUDE.md               config/session-rules.md
 # Claude Code reads the managed policy and rules only from /etc/claude-code.
 #
-# Usage: ./install.sh [install|check|uninstall] [options]
+# The user side of claude-guarded (`user`, run as yourself, no root):
+#   ~/.local/bin/claude-guarded              link to the installed launcher
+#   ~/.config/claude-guard/auto.conf         detected PATH tools and variables
+#                                            (rewritten by every `user`)
+#   ~/.config/claude-guard/config, env       yours (created once, kept)
+#
+# Usage: ./install.sh [install|check|uninstall|user] [options]
 #   --policy MODE      strict | balanced (default) | none
 #   --home DIR         extra home the file hook treats as the home (repeatable);
 #                      default: $HOME and the user's passwd home (in a toolbox
@@ -26,6 +34,13 @@ set -e # Exit on first error
 #   --allow-dbus       let session commands reach the D-Bus session bus
 #                      (default: cut; in a toolbox it is the host's bus and
 #                      Flatpak's HostCommand runs commands on the host)
+#   --git-writable     claude-guarded: let the user config make .git writable
+#                      (default: read-only in every sandboxed session)
+#   --network-none     claude-guarded: no network in any sandboxed session
+#   --git-hardening-optional
+#                      let claude-guarded's setting.git_hardening=false turn the
+#                      refusal of git clean -f, reset --hard and forced pushes
+#                      into a confirmation (default: always refused)
 #   --force            replace a managed-settings.json/CLAUDE.md not written
 #                      by this installer (the previous copy is kept as .bak)
 #   --prefix DIR       guard directory (default /opt/claude-guard)
@@ -33,11 +48,15 @@ set -e # Exit on first error
 #                      scratch tree; Claude Code never reads it)
 #   --staging          no root and no ownership checks, for a --root tree used
 #                      for inspection or tests
+#   --dry-run          user: print what would be detected, write nothing
+#   --remove           user: remove the link and auto.conf (config and env stay)
 #   -h, --help         this help
 #
 # Without --staging, install and uninstall need root: run them with your
 # privilege tool, e.g. `sudo --preserve-env=HOME ./install.sh` (HOME
-# keeps the toolbox home), or pass --home explicitly.
+# keeps the toolbox home), or pass --home explicitly. `user` runs as
+# yourself, from the shell you start Claude Code from (its PATH and
+# exported variables are detected).
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/ui-lib.sh
@@ -46,6 +65,9 @@ source "$REPO_ROOT/lib/ui-lib.sh"
 HOOK_FILES=(claude-guard-bash.sh claude-guard-file.sh guard-eval.js)
 POLICY_FILES=(unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION)
 MARKER=".installed-by-claude-guard"
+# Hash lists of the install, read by claude-guarded before every launch.
+MANIFEST=manifest.sha256
+MANAGED_MANIFEST=managed.sha256
 # In the managed dir: the guard dir of the current install (one absolute path).
 STATE_NAME=".claude-guard"
 TRUSTED_PATH="/usr/bin:/bin"
@@ -55,6 +77,11 @@ POLICY=balanced
 AUTOUPDATE=keep
 HOOKS=managed
 DBUS=off
+GIT_FLOOR=true
+GIT_HARDENING_FLOOR=true
+NETWORK_NONE=false
+DRY_RUN=false
+REMOVE=false
 FORCE=false
 STAGING=false
 PREFIX=/opt/claude-guard
@@ -69,7 +96,7 @@ usage() { awk 'NR > 3 && /^#/ { sub(/^# ?/, ""); print; next } NR > 3 { exit }' 
 parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
-        install | check | uninstall) ACTION="$1" ;;
+        install | check | uninstall | user) ACTION="$1" ;;
         --policy)
             [ $# -ge 2 ] || { print_error "--policy needs a value"; exit 1; }
             POLICY="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
@@ -84,6 +111,11 @@ parse_args() {
         --no-autoupdate) AUTOUPDATE=off ;;
         --allow-user-hooks) HOOKS=user ;;
         --allow-dbus) DBUS=keep ;;
+        --git-writable) GIT_FLOOR=false ;;
+        --git-hardening-optional) GIT_HARDENING_FLOOR=false ;;
+        --network-none) NETWORK_NONE=true ;;
+        --dry-run) DRY_RUN=true ;;
+        --remove) REMOVE=true ;;
         --force) FORCE=true ;;
         --prefix | --root)
             [ $# -ge 2 ] || { print_error "$1 needs a directory"; exit 1; }
@@ -121,7 +153,7 @@ parse_args() {
         IFS= read -r RECORDED <"$STATE_FILE" || true
         case "$RECORDED" in /?*) ;; *) RECORDED="" ;; esac
     fi
-    # check and uninstall find the install where it was put.
+    # check, uninstall and user find the install where it was put.
     if [ "$ACTION" != install ] && [ "$PREFIX_SET" = false ] && [ -n "$RECORDED" ]; then
         HOOK_DIR="$RECORDED"
     fi
@@ -263,6 +295,43 @@ render_settings() {
     node "$REPO_ROOT/lib/render-managed-settings.js" "$REPO_ROOT/config/managed-settings.json" "$HOOK_DIR" "$POLICY" "$AUTOUPDATE" "$HOOKS" "$DBUS"
 }
 
+# The floors of every claude-guarded session (T-40); the policy floor is
+# ./policy-mode.
+system_conf() {
+    printf '# system.conf: floors for every claude-guarded session. The user config\n'
+    printf '# and --policy may be stricter, never weaker. Written by install.sh.\n'
+    [ "$GIT_FLOOR" = true ] && printf 'setting.git_readonly=true\n'
+    # Read by the bash hook too: destructive git stays refused in every
+    # session, sandboxed or not (T-41).
+    [ "$GIT_HARDENING_FLOOR" = true ] && printf 'setting.git_hardening=true\n'
+    [ "$NETWORK_NONE" = true ] && printf 'setting.network=none\n'
+    return 0
+}
+
+# Hash lists claude-guarded checks before every launch: every file of the
+# guard dir, and the managed files this installer wrote.
+write_manifests() {
+    local tmp
+    tmp="$(mktemp)"
+    (cd "$HOOK_DIR" && find . -type f ! -path "./$MANIFEST" ! -path "./$MANAGED_MANIFEST" -printf '%P\n' |
+        LC_ALL=C sort | xargs -d '\n' sha256sum) >"$tmp"
+    put_file "$tmp" "$HOOK_DIR/$MANIFEST" 644
+    (cd "$DEST" && sha256sum managed-settings.json CLAUDE.md "$STATE_NAME") >"$tmp"
+    put_file "$tmp" "$HOOK_DIR/$MANAGED_MANIFEST" 644
+    rm -f "$tmp"
+}
+
+# Do the manifests still describe the install? (check)
+manifests_ok() {
+    local expected actual
+    [ -f "$HOOK_DIR/$MANIFEST" ] && [ -f "$HOOK_DIR/$MANAGED_MANIFEST" ] || return 1
+    expected="$(cut -c67- "$HOOK_DIR/$MANIFEST" | LC_ALL=C sort)"
+    actual="$(cd "$HOOK_DIR" && find . -type f ! -path "./$MANIFEST" ! -path "./$MANAGED_MANIFEST" -printf '%P\n' | LC_ALL=C sort)"
+    [ "$expected" = "$actual" ] &&
+        (cd "$HOOK_DIR" && sha256sum --quiet --strict -c "$MANIFEST" >/dev/null 2>&1) &&
+        (cd "$DEST" && sha256sum --quiet --strict -c "$HOOK_DIR/$MANAGED_MANIFEST" >/dev/null 2>&1)
+}
+
 do_install() {
     require_root
     check_trusted_tools
@@ -284,6 +353,10 @@ do_install() {
     for f in "${POLICY_FILES[@]}"; do
         put_file "$REPO_ROOT/policies/$f" "$HOOK_DIR/policies/$f" 644
     done
+    make_dir "$HOOK_DIR/bin"
+    put_file "$REPO_ROOT/bin/claude-guarded" "$HOOK_DIR/bin/claude-guarded" 755
+    put_file "$REPO_ROOT/share/config.example" "$HOOK_DIR/config.example" 644
+    put_text "$(system_conf)" "$HOOK_DIR/system.conf"
     put_text "$TRUSTED_PATH" "$HOOK_DIR/hook-path"
     put_text "$POLICY" "$HOOK_DIR/policy-mode"
     put_text "$(printf '%s\n' "${HOMES[@]}")" "$HOOK_DIR/homes"
@@ -291,6 +364,7 @@ do_install() {
     put_file "$RENDERED" "$DEST/managed-settings.json" 644
     put_file "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" 644
     put_text "$HOOK_DIR" "$STATE_FILE"
+    write_manifests
     local old
     for old in "$LEGACY_DIR" "$RECORDED"; do
         if [ "$old" != "$HOOK_DIR" ] && ours "$old"; then
@@ -307,6 +381,10 @@ do_install() {
     [ -n "$ROOT" ] && hint="$hint --root $ROOT"
     [ "$STAGING" = true ] && hint="$hint --staging"
     print_info "Restart running Claude Code sessions; verify with: $hint"
+    hint="$0 user"
+    [ -n "$ROOT" ] && hint="$hint --root $ROOT"
+    [ "$STAGING" = true ] && hint="$hint --staging"
+    print_info "Sandboxed sessions: run '$hint' as yourself (no root), then 'claude-guarded' in a project"
 }
 
 # --- check ---------------------------------------------------------------
@@ -363,9 +441,16 @@ do_check() {
         check_owner "$HOOK_DIR/policies/$f"
         cmp -s "$REPO_ROOT/policies/$f" "$HOOK_DIR/policies/$f" || problem "$HOOK_DIR/policies/$f differs from the repo copy (reinstall)"
     done
-    for f in hook-path policy-mode homes managed-settings.json CLAUDE.md "$STATE_NAME"; do
-        case "$f" in hook-path | policy-mode | homes) check_owner "$HOOK_DIR/$f" ;; *) check_owner "$DEST/$f" ;; esac
+    for f in hook-path policy-mode homes system.conf config.example bin bin/claude-guarded "$MANIFEST" "$MANAGED_MANIFEST" \
+        managed-settings.json CLAUDE.md "$STATE_NAME"; do
+        case "$f" in managed-settings.json | CLAUDE.md | "$STATE_NAME") check_owner "$DEST/$f" ;; *) check_owner "$HOOK_DIR/$f" ;; esac
     done
+    cmp -s "$REPO_ROOT/bin/claude-guarded" "$HOOK_DIR/bin/claude-guarded" ||
+        problem "$HOOK_DIR/bin/claude-guarded differs from the repo copy (reinstall)"
+    cmp -s "$REPO_ROOT/share/config.example" "$HOOK_DIR/config.example" ||
+        problem "$HOOK_DIR/config.example differs from share/config.example (reinstall)"
+    grep -Evq '^[[:space:]]*(#.*)?$|^setting\.(git_readonly=true|git_hardening=true|network=none)$' "$HOOK_DIR/system.conf" 2>/dev/null &&
+        problem "$HOOK_DIR/system.conf holds unexpected settings (reinstall)"
     [ "$RECORDED" = "$HOOK_DIR" ] || problem "$STATE_FILE does not name $HOOK_DIR (reinstall)"
     POLICY="$(head -n1 "$HOOK_DIR/policy-mode" 2>/dev/null || echo balanced)"
     grep -q '"DISABLE_AUTOUPDATER"' "$DEST/managed-settings.json" 2>/dev/null && AUTOUPDATE=off
@@ -375,6 +460,7 @@ do_check() {
     got="$(cat "$DEST/managed-settings.json" 2>/dev/null)"
     [ "$want" = "$got" ] || problem "$DEST/managed-settings.json differs from the rendered policy (reinstall)"
     cmp -s "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" || problem "$DEST/CLAUDE.md differs from config/session-rules.md"
+    manifests_ok || problem "the manifests in $HOOK_DIR do not match the install: claude-guarded refuses to start (reinstall)"
 
     mapfile -t HOMES <"$HOOK_DIR/homes"
     [ "${#HOMES[@]}" -gt 0 ] || HOMES=("${HOME:-/nonexistent}")
@@ -426,6 +512,285 @@ do_uninstall() {
     done
     rmdir "$DEST" 2>/dev/null || true
     print_success "Guard removed from $HOOK_DIR and $DEST"
+    print_info "As yourself, '$0 user --remove' removes the claude-guarded link and auto.conf"
+}
+
+# --- user side of claude-guarded (no root, T-40) ---------------------------
+
+USER_BIN_DIR="$HOME/.local/bin"
+USER_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-guard"
+
+# protected_source, env_key_forbidden and the ~/.claude lists come from the
+# installed launcher itself, so the detection never proposes a mount or a
+# variable the launcher would refuse.
+is_protected() (
+    # shellcheck source=bin/claude-guarded
+    source "$LAUNCHER_SRC"
+    protected_source "$(canonical "$1")"
+)
+env_name_ok() (
+    [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || exit 1
+    # shellcheck source=bin/claude-guarded
+    source "$LAUNCHER_SRC"
+    ! env_key_forbidden "$1"
+)
+# ~/.claude entries the sandbox binds read-only (neither runtime state nor
+# always read-only): candidates for agent.rw=.
+readonly_claude_entries() (
+    # shellcheck source=bin/claude-guarded
+    source "$LAUNCHER_SRC"
+    local path entry e skip
+    for path in "$CLAUDE_REAL"/* "$CLAUDE_REAL"/.[!.]* "$CLAUDE_REAL"/..?*; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        entry="${path##*/}"
+        case "$entry" in *.lock) continue ;; esac
+        skip=false
+        for e in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RO_FORCED[@]}" "${AGENT_TMP[@]}"; do
+            [ "$entry" = "$e" ] && skip=true
+        done
+        [ "$skip" = true ] || printf '%s\n' "$entry"
+    done
+    return 0
+)
+under_home() { [[ "$1" == "$HOME_REAL/"* ]]; }
+# shellcheck disable=SC2088 # a literal ~ for the config file
+tilde() { if under_home "$1"; then printf '~/%s' "${1#"$HOME_REAL"/}"; else printf '%s' "$1"; fi; }
+
+# The directory to mount for a file a PATH link points to: the tool's own
+# root (~/.local/share/uv, ~/.bun/install), never the whole home.
+install_root() {
+    local rel="${1#"$HOME_REAL"/}"
+    local -a parts
+    IFS=/ read -r -a parts <<<"$rel"
+    if [ "${parts[0]}" = .local ] && [ "${#parts[@]}" -ge 4 ]; then
+        printf '%s/.local/%s/%s' "$HOME_REAL" "${parts[1]}" "${parts[2]}"
+    elif [ "${#parts[@]}" -ge 3 ]; then
+        printf '%s/%s/%s' "$HOME_REAL" "${parts[0]}" "${parts[1]}"
+    else
+        printf '%s/%s' "$HOME_REAL" "${parts[0]}"
+    fi
+}
+
+# auto.conf on stdout: settings derived from this shell and ~/.claude.json.
+detect_auto_conf() {
+    local d real link target root name joined entry kept=""
+    local -a entries=() path_out=() ro=() names=() skipped=() ro_entries=()
+    local -A seen_ro=() seen_path=() seen_name=()
+    # The launcher's default mounts are not repeated.
+    seen_ro["$HOME_REAL/.local/bin"]=1
+    seen_ro["$HOME_REAL/.local/share/claude"]=1
+
+    # PATH: system directories stay (the root is there read-only), home
+    # directories are mounted read-only, anything hidden in the sandbox is
+    # dropped.
+    IFS=: read -r -a entries <<<"$PATH"
+    for d in "${entries[@]}"; do
+        [ -n "$d" ] && [ -d "$d" ] || continue
+        real="$(realpath -m "$d")"
+        [ -n "${seen_path[$real]:-}" ] && continue
+        seen_path[$real]=1
+        if under_home "$real"; then
+            if is_protected "$real"; then
+                skipped+=("$(tilde "$real") (protected location)")
+                continue
+            fi
+            path_out+=("$(tilde "$real")")
+            [ -z "${seen_ro[$real]:-}" ] && ro+=("$real") && seen_ro[$real]=1
+            # Links out of the directory: mount the tool roots they need.
+            for link in "$real"/*; do
+                [ -L "$link" ] || continue
+                target="$(realpath -m "$link")"
+                [ -e "$target" ] && under_home "$target" || continue
+                [[ "$target" == "$real"/* ]] && continue
+                root="$(install_root "$target")"
+                [ -n "${seen_ro[$root]:-}" ] && continue
+                seen_ro[$root]=1
+                if is_protected "$root"; then
+                    skipped+=("$(tilde "$root") for ${link##*/} (protected location)")
+                    continue
+                fi
+                ro+=("$root")
+            done
+        elif [ -n "$HOST_HOME_REAL" ] && [[ "$real" == "$HOST_HOME_REAL/"* ]]; then
+            skipped+=("$real (host home, hidden)")
+        else
+            case "$real" in
+            /tmp | /tmp/* | /run | /run/* | /var/mnt/* | /var/log/journal/* | /var/lib/systemd/coredump/*)
+                skipped+=("$real (hidden in the sandbox)")
+                ;;
+            *) path_out+=("$real") ;;
+            esac
+        fi
+    done
+    [[ " ${path_out[*]} " == *" /usr/bin "* ]] || path_out+=(/usr/bin)
+    [[ " ${path_out[*]} " == *" /bin "* ]] || path_out+=(/bin)
+
+    # Variables: what ~/.claude.json interpolates (${VAR}, ${VAR:-default} in
+    # MCP server definitions) and the exported API keys and Claude Code
+    # settings.
+    if [ -f "$HOME_REAL/.claude.json" ]; then
+        while IFS= read -r name; do
+            names+=("$name")
+        done < <(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*(:-[^}]*)?\}' "$HOME_REAL/.claude.json" |
+            sed -E 's/^\$\{([A-Za-z_][A-Za-z0-9_]*).*/\1/' | LC_ALL=C sort -u)
+    fi
+    while IFS= read -r name; do
+        names+=("$name")
+    done < <(compgen -e | grep -E '_API_(KEY|TOKEN)$|^ANTHROPIC_|^CLAUDE_CODE_' | LC_ALL=C sort)
+
+    mapfile -t ro_entries < <(readonly_claude_entries)
+
+    printf '# Generated by install.sh user on %s; rewritten by every `install.sh user`.\n' "$(date -u +%Y-%m-%dT%H:%MZ)"
+    printf '# Do not edit: override or extend it in config (setting.autodetect=false\n'
+    printf '# there ignores this file).\n\n'
+    printf '# PATH inside the sandbox (from the installing shell).\n'
+    joined="$(printf '%s:' "${path_out[@]}")"
+    printf 'setting.path=%s\n' "${joined%:}"
+    printf '\n# Home directories on that PATH and the tool roots their links need.\n'
+    # Sorted, a directory comes before what it contains: nested ones are
+    # covered already.
+    if [ "${#ro[@]}" -gt 0 ]; then
+        while IFS= read -r -d '' d; do
+            [ -n "$kept" ] && [[ "$d" == "$kept/"* ]] && continue
+            kept="$d"
+            printf 'mount.ro=%s\n' "$(tilde "$d")"
+        done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
+    fi
+    printf '\n# Variables passed by name from the shell that starts claude-guarded\n'
+    printf '# (~/.claude.json references, exported *_API_KEY/_TOKEN, ANTHROPIC_*,\n'
+    printf '# CLAUDE_CODE_*). Values are read at each launch, never stored here.\n'
+    for name in "${names[@]}"; do
+        [ -n "${seen_name[$name]:-}" ] && continue
+        seen_name[$name]=1
+        if ! env_name_ok "$name"; then
+            printf '# %s refused: it controls the sandbox or the runtime\n' "$name"
+        elif [ -n "${!name+x}" ]; then
+            printf 'env.pass=%s\n' "$name"
+        else
+            printf '# %s is not exported in the installing shell (set it, or add it to env)\n' "$name"
+            printf 'env.pass=%s\n' "$name"
+        fi
+    done
+    if [ "${#ro_entries[@]}" -gt 0 ]; then
+        printf '\n# ~/.claude entries read-only in the session (agent.rw=NAME in config\n'
+        printf '# makes one writable):\n'
+        for entry in "${ro_entries[@]}"; do printf '#   %s\n' "$entry"; done
+    fi
+    if [ "${#skipped[@]}" -gt 0 ]; then
+        printf '\n# Not mounted:\n'
+        for d in "${skipped[@]}"; do printf '#   %s\n' "$d"; done
+    fi
+    return 0
+}
+
+# Run the user's launcher (the staged tree through the test seam).
+run_launcher() {
+    if [ "$STAGING" = true ]; then
+        CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$ROOT" "$USER_BIN_DIR/claude-guarded" "$@"
+    else
+        "$USER_BIN_DIR/claude-guarded" "$@"
+    fi
+}
+
+do_user() {
+    if [ "$(id -u)" -eq 0 ]; then
+        print_error "user writes ~/.config/claude-guard and ~/.local/bin/claude-guarded: run it as yourself, without root"
+        exit 1
+    fi
+    local launcher="$HOOK_DIR/bin/claude-guarded" link="$USER_BIN_DIR/claude-guarded" tool tmp
+    HOME_REAL="$(realpath -m "$HOME")"
+    HOST_HOME_REAL="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)"
+    [ -n "$HOST_HOME_REAL" ] && HOST_HOME_REAL="$(realpath -m "$HOST_HOME_REAL")"
+
+    if [ "$REMOVE" = true ]; then
+        if [ -L "$link" ] && [[ "$(readlink "$link")" == */bin/claude-guarded ]]; then
+            rm -f "$link"
+            print_info "Removed $link"
+        fi
+        rm -f "$USER_CONFIG_DIR/auto.conf"
+        print_success "claude-guarded user side removed; kept $USER_CONFIG_DIR/config and env"
+        return 0
+    fi
+
+    if [ ! -x "$launcher" ]; then
+        print_error "No claude-guarded in $HOOK_DIR: install the guard first (as root: $0 install)"
+        exit 1
+    fi
+    LAUNCHER_SRC="$launcher"
+    for tool in bwrap node sha256sum find getent; do
+        command -v "$tool" >/dev/null 2>&1 || { print_error "claude-guarded needs $tool"; exit 1; }
+    done
+
+    if [ "$DRY_RUN" = true ]; then
+        print_info "auto.conf ($USER_CONFIG_DIR/auto.conf) would be:"
+        detect_auto_conf | sed 's/^/    /'
+        [ -f "$USER_CONFIG_DIR/config" ] || print_info "config would be created from $HOOK_DIR/config.example"
+        print_info "link: $link -> $launcher"
+        print_info "dry run: nothing written"
+        return 0
+    fi
+
+    mkdir -p "$USER_CONFIG_DIR" "$USER_BIN_DIR"
+    chmod 700 "$USER_CONFIG_DIR"
+    tmp="$(mktemp "$USER_CONFIG_DIR/.auto.conf.XXXXXX")"
+    detect_auto_conf >"$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$USER_CONFIG_DIR/auto.conf"
+    print_info "Detected: $(grep -c '^mount.ro=' "$USER_CONFIG_DIR/auto.conf") read-only mounts, $(grep -c '^env.pass=' "$USER_CONFIG_DIR/auto.conf") variables ($USER_CONFIG_DIR/auto.conf)"
+    if [ ! -f "$USER_CONFIG_DIR/config" ]; then
+        install -m 0600 "$HOOK_DIR/config.example" "$USER_CONFIG_DIR/config"
+        print_info "Config written: $USER_CONFIG_DIR/config"
+    fi
+    if [ ! -f "$USER_CONFIG_DIR/env" ]; then
+        (
+            umask 077
+            printf '# KEY=VALUE secrets for claude-guarded sessions (one per line; quotes optional, nothing expanded).\n' >"$USER_CONFIG_DIR/env"
+        )
+        print_info "Secrets file written: $USER_CONFIG_DIR/env (chmod 600)"
+    fi
+
+    if [ -L "$link" ] || [ ! -e "$link" ]; then
+        ln -sfn "$launcher" "$link"
+    elif [ "$FORCE" = true ]; then
+        mv -f "$link" "$link.bak"
+        ln -s "$launcher" "$link"
+        print_warning "Moved the previous $link to $link.bak"
+    else
+        print_error "$link exists and is not a link; rerun with --force to replace it (kept as .bak)"
+        exit 1
+    fi
+    print_info "Linked: $link -> $launcher"
+    case ":$PATH:" in
+    *":$USER_BIN_DIR:"* | *":$HOME_REAL/.local/bin:"*) ;;
+    *) print_warning "$USER_BIN_DIR is not on PATH" ;;
+    esac
+
+    # Verify the chain from an empty project: the preflight, then (unless the
+    # suite forbids sandboxes) Claude Code itself in the sandbox.
+    # (Not in ~/.cache: the file hook refuses a project dir there.)
+    local verify log version
+    verify="$(mktemp -d "${TMPDIR:-/tmp}/claude-guarded-verify.XXXXXX")"
+    log="$verify.log"
+    if (cd "$verify" && run_launcher --check >"$log" 2>&1 </dev/null); then
+        print_success "claude-guarded preflight passed"
+        if [ "${CLAUDE_GUARD_TEST_NO_SANDBOX:-}" != 1 ]; then
+            if version="$(cd "$verify" && run_launcher --version 2>"$log" </dev/null)"; then
+                print_success "Verified: Claude Code ${version%% *} starts in the sandbox with the guard"
+            else
+                print_warning "claude-guarded could not start Claude Code:"
+                grep -E 'ERROR|WARNING' "$log" | sed 's/^/    /' >&2 || tail -n 5 "$log" >&2
+            fi
+        fi
+    else
+        print_error "claude-guarded --check failed:"
+        grep -E 'ERROR|WARNING' "$log" | sed 's/^/    /' >&2 || tail -n 5 "$log" >&2
+        rm -f "$log"
+        rmdir "$verify" 2>/dev/null || true
+        exit 1
+    fi
+    rm -f "$log"
+    rmdir "$verify" 2>/dev/null || true
+    print_info "Done. Put secrets in $USER_CONFIG_DIR/env; in a project: 'claude-guarded --check', then 'claude-guarded'"
 }
 
 ORIG_ARGS=("$@")
@@ -434,4 +799,5 @@ case "$ACTION" in
 install) do_install ;;
 check) do_check ;;
 uninstall) do_uninstall ;;
+user) do_user ;;
 esac
