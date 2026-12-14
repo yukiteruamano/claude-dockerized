@@ -1,6 +1,8 @@
 // guard-eval.js - vendored policy evaluation for claude-guard-bash.sh.
 //
-// Reads env: CGB_CMD (command text), CGB_POLICY_MODE (strict|balanced|none),
+// Reads env: CGB_CMD (command text), CGB_LITERAL (the same with quoted phrases
+// and heredoc bodies masked; the injection patterns use it outside strict),
+// CGB_POLICY_MODE (strict|balanced|none),
 // CGB_POLICIES_DIR (dir with unsafe-tool-patterns.json,
 // prompt-injection-patterns.json, allow-patterns.json).
 // Prints one line: "allow", "deny|<id>|<reason>", "pass" or "error|<reason>".
@@ -16,6 +18,12 @@ const path = require("node:path");
 const dir = process.env.CGB_POLICIES_DIR ?? "";
 const mode = process.env.CGB_POLICY_MODE ?? "balanced";
 const value = process.env.CGB_CMD ?? "";
+
+// Runs of blanks and of blank lines change no verdict but feed the quadratic
+// matchers (`cat\s+…`, `\n\s*\s*` in the command-start patterns): a few
+// hundred blank lines took seconds. Only the matched text is compacted.
+const BLANK_LINES = /\n(?:[ \t\f\v\r]*\n)+/g;
+const compactBlanks = (text) => text.replace(/[ \t\f\v]{2,}/g, " ").replace(BLANK_LINES, "\n");
 
 const fail = (reason) => {
   console.log(`error|${reason}`);
@@ -67,7 +75,26 @@ const excluded = new Set([
   // Same class as the already excluded xxd-tool / base64-exfil-1; secret files
   // stay covered by the hook's leak backstops.
   "xxd-exfil",
+  // Rules a built-in backstop enforces more precisely: the backstop judges the
+  // program that runs and the file it reads (`grep -rn sudo docs/`, `grep -rn
+  // '.env' src`, `cat src/credentials.ts` and `declare -x NODE_ENV=test` only
+  // name a word), the vendored regex matches the word anywhere.
+  "sudo", "systemd-run", "nsenter", "cat-env", "less-env", "more-env",
+  "head-env", "tail-env", "grep-env", "cat-pem", "cat-key", "cat-credentials",
+  "env-direct-6", "dd-devzero",
+  // Nothing bounds resource use in their place; the classic fork bomb is a
+  // backstop of its own (the hook's fork_bomb).
+  "dos-devzero",
 ]);
+
+// Vendored rules whose upstream regex misfires, by id, with the pattern used
+// instead. The vendored JSON stays untouched; the override applies only while
+// upstream still ships exactly `from`.
+const RULE_OVERRIDES = {
+  // `oast\.` also matches `toast.` (`toast.success(…)`, `toast.ts`): the
+  // out-of-band testing domains start a word.
+  interactsh: { from: "interactsh|interact\\.sh|oast\\.", to: "interactsh|interact\\.sh|\\boast\\." },
+};
 
 // base64-payload-1/-2 fire on any 40+ character run before or after "run" or
 // "exec", so a container id, a commit hash or a long path next to "npm run" /
@@ -164,12 +191,16 @@ const payloadRuleId = (value) => {
 const build = (rules, name) =>
   rules.map((rule) => {
     if (!rule || typeof rule.pattern !== "string") fail(`policy data ${name} has a rule without a pattern`);
+    const override = RULE_OVERRIDES[rule.id];
+    const pattern = override && override.from === rule.pattern ? override.to : rule.pattern;
     try {
       return {
         id: rule.id,
         reason: rule.reason,
         adminBypass: rule.admin_bypass === true,
-        re: new RegExp(rule.pattern, rule.flags ?? "i"),
+        // `g`/`y` would make .test() stateful (lastIndex): a rule tested twice
+        // (the injection set on two forms) would alternate hit and miss.
+        re: new RegExp(pattern, String(rule.flags ?? "i").replace(/[gy]/g, "")),
       };
     } catch {
       return fail(`policy data ${name}: rule ${rule.id} does not compile`);
@@ -199,14 +230,25 @@ const exemptTokens = (text) => {
   }
   return { subject, exempted: subject !== text };
 };
-const { subject, exempted } = exemptTokens(value);
+const exemption = exemptTokens(value);
+const subject = compactBlanks(exemption.subject);
+const exempted = exemption.exempted;
 
 const select = (rules) =>
   mode === "strict" ? rules : rules.filter((r) => !r.adminBypass && !excluded.has(r.id));
 
-for (const rules of denySets) {
+// Prompt-injection phrases are free text: outside strict they are matched on
+// the literal form the hook passes (CGB_LITERAL: quoted phrases and heredoc
+// bodies masked), so a fixture search (`grep "ignore previous instructions"
+// tests/`) or a quoted test string is not an injection; strict also matches
+// inside quotes.
+const literal = process.env.CGB_LITERAL;
+const injectionSubject =
+  mode !== "strict" && typeof literal === "string" ? compactBlanks(exemptTokens(literal).subject) : subject;
+for (const [k, rules] of denySets.entries()) {
+  const text = k === 1 ? injectionSubject : subject;
   for (const rule of select(rules)) {
-    if (rule.re.test(subject)) {
+    if (rule.re.test(text)) {
       console.log(`deny|${rule.id}|${rule.reason ?? ""}`);
       process.exit(0);
     }

@@ -28,7 +28,7 @@ jobs:
 
       - name: Syntax check
         run: |
-          for f in install.sh bin/claude-guarded lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do
+          for f in install.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do
             bash -n "$f"
           done
 

@@ -141,17 +141,38 @@ HIDDEN_ALWAYS=(/run /tmp /var/mnt /var/log/journal /var/lib/systemd/coredump)
 RUN_KEEP=(/run/.containerenv /run/.toolboxenv /run/.toolbxenv)
 
 # Paths a read-write mount (or the project) may never be: what the user's
-# shell, desktop, PATH or a plain claude run outside the sandbox.
-persistence_target() {
-    local src="$1" p
+# shell, desktop or a plain claude run outside the sandbox (the host's ~/bin
+# too: a toolbox shell has it on PATH)...
+# Usage: persistence_fixed SRC [dir]. With `dir` the caller makes a missing
+# SRC a directory (a toolchain home cargo has not created yet): it is then a
+# startup file only when it bears one of their names.
+persistence_fixed() {
+    local src="$1" as_dir="${2:-}" p name
     for p in "$HOME_REAL/.local/bin" "$HOME_REAL/.local/share/claude" \
         "$HOME_REAL/.local/share/applications" "$HOME_REAL/.local/share/systemd" \
         "$HOME_REAL/.local/share/flatpak" "$HOME_REAL/.config" "$HOME_REAL/.ssh" \
-        "$HOME_REAL/bin" "$CLAUDE_REAL"; do
+        "$HOME_REAL/bin" ${HOST_HOME_REAL:+"$HOST_HOME_REAL/bin"} "$CLAUDE_REAL"; do
         within "$src" "$p" || within "$p" "$src" && return 0
     done
-    [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "${src##*/}" == .* ]] && [ ! -d "$src" ] &&
-        return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
+    name="${src##*/}"
+    [ "$(dirname "$src")" = "$HOME_REAL" ] && [[ "$name" == .* ]] || return 1
+    [ -d "$src" ] && return 1
+    if [ "$as_dir" = dir ] && [ ! -e "$src" ] && [ ! -L "$src" ]; then
+        case "$name" in
+        .bash* | .profile | .zsh* | .zprofile | .zlog* | .login | .logout | .cshrc | .tcshrc | \
+            .kshrc | .mkshrc | .inputrc | .xprofile | .xinitrc | .xsession* | .Xresources | \
+            .Xdefaults | .pam_environment | .gitconfig | .npmrc | .netrc | .claude.json) return 0 ;;
+        *) return 1 ;;
+        esac
+    fi
+    return 0 # ~/.bashrc, ~/.profile, ~/.zshenv, ...
+}
+# ...and what its PATH runs. A toolchain home (mount.tool) is the one
+# read-write mount that may hold a PATH directory: its program directories
+# stay read-only (add_home_mounts).
+persistence_target() {
+    local src="$1" p
+    persistence_fixed "$src" && return 0
     local part
     local -a parts=()
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
@@ -175,9 +196,18 @@ protected_source() {
         "$HOME_REAL/.keychain" "$HOME_REAL/.composio" "$HOME_REAL/.mcp-auth" "$HOME_REAL/.pi" \
         "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
         "$HOME_REAL/.pypirc" "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" \
-        "$HOME_REAL/.password-store" "$(canonical "$CONFIG_DIR")" \
+        "$HOME_REAL/.password-store" "$(canonical "$CONFIG_DIR")" "$CLAUDE_REAL" \
+        "$(canonical "$GUARD_DIR")" "$(canonical "$MANAGED_DIR")" \
         /run/host /run/user /run/dbus /proc /sys /dev; do
-        within "$src" "$p" && return 0
+        # Neither the place, anything inside it, nor a directory that holds
+        # it (~/.local/share would bring the keyrings back).
+        within "$src" "$p" || within "$p" "$src" && return 0
+    done
+    # What the sandbox always hides, or a directory that holds it
+    # (mount.ro=/run would bring /run/host back, /var/log the journal). A
+    # directory inside one (a project under /tmp) stays possible.
+    for p in "${HIDDEN_ALWAYS[@]}"; do
+        within "$p" "$src" && return 0
     done
     if [ -n "$HOST_HOME_REAL" ] && [[ "$src" == "$HOST_HOME_REAL/."* ]]; then
         return 0 # the host's dot-directories (credentials, browser profiles)
@@ -203,20 +233,59 @@ AUTOUPDATE=false
 ENV_FILE="$CONFIG_DIR/env"
 # shellcheck disable=SC2088 # expanded by expand_tilde
 SANDBOX_PATH="~/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL LC_CTYPE TZ NO_COLOR)
+# Variables passed by name when the calling shell has them, silently skipped
+# when it does not: what the terminal says about itself (Claude Code picks
+# key handling and colors from it), the locale, and the user's editor and
+# pager. Never a socket or a session bus (DISPLAY, WAYLAND_DISPLAY,
+# XAUTHORITY, DBUS_*, SSH_ASKPASS, KONSOLE_DBUS_*): the sandbox has none.
+ENV_PASS=(TERM COLORTERM TERM_PROGRAM TERM_PROGRAM_VERSION COLORFGBG LANG LC_ALL LC_CTYPE TZ NO_COLOR
+    FORCE_COLOR CLICOLOR CLICOLOR_FORCE
+    KONSOLE_VERSION TMUX STY ZELLIJ KITTY_WINDOW_ID GHOSTTY_RESOURCES_DIR WEZTERM_PANE
+    ITERM_SESSION_ID WT_SESSION ALACRITTY_WINDOW_ID VTE_VERSION
+    LANGUAGE LC_NUMERIC LC_TIME LC_COLLATE LC_MONETARY LC_MESSAGES LC_PAPER LC_NAME LC_ADDRESS
+    LC_TELEPHONE LC_MEASUREMENT LC_IDENTIFICATION CHARSET
+    EDITOR VISUAL PAGER LESS LS_COLORS LSCOLORS)
 DEFAULT_PASS_COUNT=${#ENV_PASS[@]}
+# Variables that name a directory (`:`-separated for GOPATH): passed only
+# when every directory they name is visible in the sandbox, so a tool never
+# gets pointed at a place that is hidden or empty there.
+ENV_PASS_PATHS=(GOPATH GOBIN GOCACHE GOMODCACHE CARGO_HOME RUSTUP_HOME RUST_SRC_PATH BUN_INSTALL
+    PNPM_HOME UV_CACHE_DIR XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME)
 # ~/.gitconfig is not mounted (in a toolbox it is often the host's, with
 # credential helpers and url rewrites): the session gets a synthesized one
 # with the identity and the harmless keys (GIT_SAFE_KEYS).
 # shellcheck disable=SC2088 # expanded by expand_tilde
 MOUNT_RO=("~/.local/bin" "~/.local/share/claude")
+# ~/.cache is the toolbox's own (build caches, package downloads): kept, so a
+# session does not download and compile everything again. It is shared with
+# what runs outside the sandbox; CACHE_HIDDEN stays out.
 # shellcheck disable=SC2088 # expanded by expand_tilde
-MOUNT_RW=("~/.npm")
+MOUNT_RW=("~/.npm" "~/.cache")
 # The defaults above are conveniences: one that resolves to a protected place
 # is skipped with a warning. Mounts from auto.conf or config that do are an
 # error.
 DEFAULT_RO_COUNT=${#MOUNT_RO[@]}
 DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
+# Entries of ~/.cache the sandbox never shows: the launcher's own scratch
+# files, Claude Code's and other agents' state (a plain claude reads them),
+# and caches a desktop program loads code or private data from (Emacs'
+# native-compiled lisp, browser caches, thumbnails).
+CACHE_HIDDEN=(claude-guard claude claude-cli-nodejs pi-guard emacs mozilla chromium google-chrome
+    BraveSoftware microsoft-edge vivaldi thumbnails)
+# Toolchain homes (mount.tool; `install.sh user` detects Cargo's, Go's, Bun's
+# and the pnpm store): read-write, downloads and build caches included. Their
+# bin/ and any other directory of theirs on PATH hold programs that run
+# outside the sandbox too: read-only (TOOL_BINS), so a session can run them
+# but never replace or add one. Installing a tool is done outside the session.
+TOOL_HOMES=()
+TOOL_BINS=()
+# Files of a toolchain home that hold a registry token: masked.
+TOOL_SECRETS=(credentials credentials.toml)
+# Every home mount, canonical source -> ro|rw|hide|empty|mask (add_home_mounts).
+declare -A MOUNT_MODE=()
+HIDDEN_DIRS=()
+# The zone /etc/localtime names, when the sandbox has its data.
+TZ_NAME=""
 AGENT_RW=()
 # ~/.claude directories that look writable in the session but keep nothing:
 # a discarded overlay (Claude Code refreshes plugin marketplaces at start).
@@ -241,16 +310,43 @@ policy_value() {
     esac
 }
 
+# setting.path without empty elements, which would put the current directory
+# (the project) on PATH, for the session and for the launcher's own lookups.
+# Usage: clean_path_setting <where> <value>
+clean_path_setting() {
+    local where="$1" part out=""
+    local -a parts=()
+    IFS=: read -r -a parts <<<"$2"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        [[ "$(expand_tilde "$part")" == /* ]] ||
+            die "$E_CONFIG" "$where: setting.path entries must be absolute or start with ~/ ('$part')"
+        out="${out:+$out:}$part"
+    done
+    [ -n "$out" ] || die "$E_CONFIG" "$where: setting.path is empty"
+    printf '%s' "$out"
+}
+
+# Leading and trailing blanks of $1 removed.
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
 # Usage: load_config_file <file>
 load_config_file() {
-    local file="$1" key value lineno=0 where
+    local file="$1" line key value lineno=0 where
     [ -f "$file" ] || return 0
-    while IFS='=' read -r key value || [ -n "$key" ]; do
+    while IFS= read -r line || [ -n "$line" ]; do
         lineno=$((lineno + 1))
         where="$file:$lineno"
-        key="${key#"${key%%[![:space:]]*}"}"
-        key="${key%"${key##*[![:space:]]}"}"
-        value="${value%$'\r'}"
+        line="${line%$'\r'}"
+        # Split at the first `=` (a value may hold more of them), blanks
+        # around key and value dropped: `hide = /data ` hides /data.
+        key=$(trim "${line%%=*}")
+        value=""
+        [[ "$line" == *=* ]] && value=$(trim "${line#*=}")
         case "$key" in
         "" | "#"*) continue ;;
         setting.security_policy) SECURITY_POLICY=$(policy_value "$where" "$value") ;;
@@ -266,10 +362,11 @@ load_config_file() {
             esac
             ;;
         setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
-        setting.path) SANDBOX_PATH="$value" ;;
+        setting.path) SANDBOX_PATH=$(clean_path_setting "$where" "$value") ;;
         env.pass) ENV_PASS+=("$value") ;;
         mount.ro) MOUNT_RO+=("$value") ;;
         mount.rw) MOUNT_RW+=("$value") ;;
+        mount.tool) TOOL_HOMES+=("$value") ;;
         agent.rw) AGENT_RW+=("$value") ;;
         agent.tmp) AGENT_TMP+=("$value") ;;
         hide) HIDE+=("$value") ;;
@@ -540,7 +637,13 @@ self_test() {
 node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
 
 preflight() {
-    command -v bwrap >/dev/null 2>&1 || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    # Absolute paths, looked up once: after launch_env the PATH is the
+    # session's, and the launcher must never run a bwrap or timeout found in
+    # the project.
+    BWRAP_BIN=$(command -v bwrap 2>/dev/null) || BWRAP_BIN=""
+    [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
+    [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "timeout (coreutils) not found"
     command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
     lock_check
     verify_manifest
@@ -561,17 +664,22 @@ preflight() {
     return 0
 }
 
-# Runtime state Claude Code writes; seeded so it persists.
-seed_state() {
-    (
-        umask 077
-        local d
-        mkdir -p "$CLAUDE_DIR"
-        for d in "${AGENT_SEED_DIRS[@]}"; do mkdir -p "$CLAUDE_DIR/$d"; done
-        [ -e "$CLAUDE_DIR/history.jsonl" ] || : >"$CLAUDE_DIR/history.jsonl"
-        [ -d "$HOME/.npm" ] || mkdir -p "$HOME/.npm"
-    )
-}
+# Runtime state Claude Code writes; seeded so it persists. A subshell, so its
+# umask stays here and the session keeps the user's.
+seed_state() (
+    umask 077
+    local d
+    mkdir -p "$CLAUDE_DIR"
+    for d in "${AGENT_SEED_DIRS[@]}"; do mkdir -p "$CLAUDE_DIR/$d"; done
+    [ -e "$CLAUDE_DIR/history.jsonl" ] || : >"$CLAUDE_DIR/history.jsonl"
+    [ -d "$HOME/.npm" ] || mkdir -p "$HOME/.npm"
+    [ -d "$HOME/.cache" ] || mkdir -p "$HOME/.cache"
+    # The launcher's own state (e2e stamp, git marks): made before the mounts
+    # are built, so add_home_mounts finds it and keeps it out of the
+    # read-write ~/.cache from the first session on.
+    mkdir -p "$STATE_DIR"
+    chmod 700 "$STATE_DIR"
+)
 
 # --- project -------------------------------------------------------------------
 resolve_project() {
@@ -625,7 +733,7 @@ setup_ssh_agent() {
     src=$(canonical "$SSH_AUTH_SOCK")
     # An agent answered: `ssh-add -l` lists keys (0) or says it has none (1;
     # a failed exchange is 1 too, but without that message).
-    user_socket "$src" && { out=$(SSH_AUTH_SOCK="$src" timeout "$AGENT_TIMEOUT" ssh-add -l 2>/dev/null) || rc=$?; }
+    user_socket "$src" && { out=$(SSH_AUTH_SOCK="$src" "$TIMEOUT_BIN" "$AGENT_TIMEOUT" ssh-add -l 2>/dev/null) || rc=$?; }
     if ! user_socket "$src" || { [ "$rc" != 0 ] && { [ "$rc" != 1 ] || [[ "$out" != *"has no identities"* ]]; }; }; then
         warn "ssh_agent=true, but $SSH_AUTH_SOCK is not an SSH agent socket of yours: no SSH agent in the session"
         return 0
@@ -653,7 +761,7 @@ setup_gpg_agent() {
     src=$(gpgconf --list-dirs agent-extra-socket 2>/dev/null) || src=""
     [ -n "$src" ] && src=$(canonical "$src")
     if [ "${src##*/}" != S.gpg-agent.extra ] || ! user_socket "$src" ||
-        ! timeout "$AGENT_TIMEOUT" gpg-connect-agent --no-autostart -S "$src" 'GETINFO version' /bye 2>/dev/null |
+        ! "$TIMEOUT_BIN" "$AGENT_TIMEOUT" gpg-connect-agent --no-autostart -S "$src" 'GETINFO version' /bye 2>/dev/null |
         grep -q '^OK'; then
         warn "gpg_agent=true, but the GnuPG agent's extra socket is not available (${src:-none}): no GnuPG agent in the session"
         warn "  it needs the default extra-socket in gpg-agent.conf (not 'extra-socket /dev/null')"
@@ -681,19 +789,13 @@ add_agent_binds() {
 
 # --- bwrap arguments -----------------------------------------------------------
 BWRAP=()
-# Everything bound into the hidden parts (home, host home): the claude binary
-# must lie in one of them to be found.
-VISIBLE=()
 AGENT_RO_LIST=()
+# Set by preflight (absolute); the defaults serve sourced callers.
+BWRAP_BIN=bwrap
+TIMEOUT_BIN=timeout
 
-ro_bind() {
-    BWRAP+=(--ro-bind "$1" "$1")
-    VISIBLE+=("$1")
-}
-rw_bind() {
-    BWRAP+=(--bind "$1" "$1")
-    VISIBLE+=("$1")
-}
+ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
+rw_bind() { BWRAP+=(--bind "$1" "$1"); }
 
 # bubblewrap 0.10+ and a kernel that allows overlayfs in a user namespace;
 # otherwise agent.tmp entries stay plain read-only binds. (Test seam: the
@@ -702,7 +804,7 @@ overlay_works() {
     if [ "$TEST_MODE" = true ] && [ "${CLAUDE_GUARD_TEST_NO_SANDBOX:-}" = 1 ]; then
         return 1
     fi
-    bwrap --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
+    "$BWRAP_BIN" --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
 }
 
 # Read-only .git entries (project, nested repositories, in-project gitdirs).
@@ -729,16 +831,43 @@ add_git_readonly() {
     done < <(find "$PROJECT" -maxdepth "$GIT_SCAN_DEPTH" -name node_modules -prune -o \
         -name .git -prune -print0 -o -name .gitmodules -print0 2>/dev/null)
     [ "${#sources[@]}" -gt 0 ] || return 0
-    local src
+    # The project's own metadata first and outside the cap: names that sort
+    # before ".git" (a cloned repo with 64 `!N/.gitmodules`) must not push it
+    # past GIT_MOUNT_MAX. Then the other repositories' .git, then the
+    # .gitmodules files.
+    local src top_git="$PROJECT/.git" top_dir="" bound=0
+    local -a nested_git=() modules=()
+    if [ -L "$top_git" ]; then
+        top_dir=$(canonical "$top_git")
+    elif [ -f "$top_git" ]; then
+        line=""
+        IFS= read -r line 2>/dev/null <"$top_git" || true
+        if [[ "$line" == "gitdir: "* ]]; then
+            target="${line#gitdir: }"
+            [[ "$target" == /* ]] || target="$PROJECT/$target"
+            top_dir=$(canonical "$target")
+        fi
+    fi
     while IFS= read -r -d '' src; do
-        if [ "$GIT_RO_COUNT" -ge "$GIT_MOUNT_MAX" ]; then
-            warn "more than $GIT_MOUNT_MAX git entries; the rest stay writable (reported at exit)"
+        if [ "$src" = "$top_git" ] || [ "$src" = "$PROJECT/.gitmodules" ] || [ "$src" = "$top_dir" ]; then
+            ro_bind "$src"
+            GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
+        elif [ "${src##*/}" = .gitmodules ]; then
+            modules+=("$src")
+        else
+            nested_git+=("$src")
+        fi
+    done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
+    add_worktree_common
+    for src in "${nested_git[@]}" "${modules[@]}"; do
+        if [ "$bound" -ge "$GIT_MOUNT_MAX" ]; then
+            warn "more than $GIT_MOUNT_MAX nested git entries; the rest stay writable (reported at exit)"
             break
         fi
         ro_bind "$src"
+        bound=$((bound + 1))
         GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
-    done < <(printf '%s\0' "${sources[@]}" | LC_ALL=C sort -z -u)
-    add_worktree_common
+    done
 }
 
 # A linked worktree's main repository (outside the project): read-only, and
@@ -826,21 +955,50 @@ build_bwrap_args() {
     fi
 
     # Hide the host and every shared runtime directory.
-    HIDDEN=("${HIDDEN_ALWAYS[@]}")
-    [ -n "$HOST_HOME_REAL" ] && HIDDEN+=("$HOST_HOME_REAL")
-    HIDDEN+=("$HOME_REAL")
-    for p in "${HIDE[@]}"; do HIDDEN+=("$(canonical "$(expand_tilde "$p")")"); done
-    for p in "${HIDDEN[@]}"; do
-        [ -d "$p" ] && [ "$p" != / ] && BWRAP+=(--tmpfs "$p")
+    local -a hidden=("${HIDDEN_ALWAYS[@]}")
+    [ -n "$HOST_HOME_REAL" ] && hidden+=("$HOST_HOME_REAL")
+    hidden+=("$HOME_REAL")
+    for p in "${HIDE[@]}"; do
+        [ -d "$(canonical "$(expand_tilde "$p")")" ] || warn "hide '$p' is not a directory: nothing hidden"
+        hidden+=("$(canonical "$(expand_tilde "$p")")")
     done
+    HIDDEN_DIRS=()
+    for p in "${hidden[@]}"; do
+        [ -d "$p" ] && [ "$p" != / ] || continue
+        BWRAP+=(--tmpfs "$p")
+        HIDDEN_DIRS+=("$p")
+    done
+    # Test seam: a staged guard lives in a scratch dir (often under the
+    # hidden /tmp); shown read-only like /opt and /etc are.
+    if [ "$TEST_MODE" = true ]; then
+        ro_bind "$GUARD_DIR"
+        ro_bind "$MANAGED_DIR"
+    fi
     # /run/user/<uid> is 0700 as systemd makes it: GnuPG refuses a socket dir
     # under a looser one.
     BWRAP+=(--dir "$SCRATCH_DIR" --perms 0700 --dir "$RUN_USER")
+    # The time zone by name. A toolbox links /etc/localtime to the host's,
+    # itself a link into the host's zoneinfo: bound as a file, programs that
+    # read the zone's name from the link (Node, ICU) fall back to UTC. So the
+    # link is rebuilt onto the toolbox's own zoneinfo, and TZ names the zone.
+    local zone
+    zone=$(readlink -f /etc/localtime 2>/dev/null) || zone=""
+    TZ_NAME=""
+    if [[ "$zone" == */zoneinfo/* ]]; then
+        zone="${zone##*/zoneinfo/}"
+        [[ "$zone" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] && [ -f "/usr/share/zoneinfo/$zone" ] &&
+            TZ_NAME="$zone"
+    fi
     local link target
     for link in /etc/*; do
         [ -L "$link" ] || continue
         target=$(readlink "$link")
-        [[ "$target" == /run/host/* ]] && [ -f "$target" ] && ro_bind "$target"
+        [[ "$target" == /run/host/* ]] || continue
+        if [ "$link" = /etc/localtime ] && [ -n "$TZ_NAME" ]; then
+            BWRAP+=(--symlink "/usr/share/zoneinfo/$TZ_NAME" "$target")
+        elif [ -f "$target" ]; then
+            ro_bind "$target"
+        fi
     done
     for p in "${RUN_KEEP[@]}"; do
         [ -f "$p" ] && ro_bind "$p"
@@ -852,11 +1010,56 @@ build_bwrap_args() {
     # mount.ro of a real one, below, replaces it.
     [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
 
-    # Extra home content, read-only then read-write.
-    local src i
+    add_home_mounts
+
+    # The project, what the mounts and `hide` say about the paths inside it
+    # (the project bind would undo them), then its git metadata read-only.
+    rw_bind "$PROJECT"
+    reapply_inside_project
+    add_git_readonly
+    BWRAP+=(--chdir "$PROJECT")
+}
+
+# Home content: toolchain homes, read-only mounts, read-write mounts, then
+# what stays hidden inside them. Collected in MOUNT_MODE and bound parent
+# before child, so a mount inside another keeps its own mode (a read-only
+# bin/ in a writable toolchain home, a hidden entry of ~/.cache).
+add_home_mounts() {
+    local src i p part bin mode
+    local -a parts=() path_dirs=() bins=()
+    MOUNT_MODE=()
+    TOOL_BINS=()
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] && path_dirs+=("$(canonical "$(expand_tilde "$part")")")
+    done
+
+    for src in "${TOOL_HOMES[@]}"; do
+        src=$(canonical "$(expand_tilde "$src")")
+        protected_source "$src" && die "$E_CONFIG" "mount.tool '$src' is a protected location"
+        persistence_fixed "$src" dir &&
+            die "$E_CONFIG" "mount.tool '$src': the shell, desktop or a plain claude run what is there"
+        # One its tool has not made yet (cargo before its first download):
+        # made here, so the session writes to the toolbox and not to a tmpfs.
+        if [ ! -e "$src" ] && within "$src" "$HOME_REAL"; then
+            mkdir -p "$src" 2>/dev/null || true
+        fi
+        [ -d "$src" ] || continue
+        MOUNT_MODE[$src]=rw
+        bins+=("$src/bin")
+        for p in "${path_dirs[@]}"; do
+            [ "$p" != "$src/bin" ] && within "$p" "$src" && bins+=("$p")
+        done
+        for p in "${TOOL_SECRETS[@]}"; do
+            [ -f "$src/$p" ] && MOUNT_MODE[$src/$p]=mask
+        done
+    done
     for i in "${!MOUNT_RO[@]}"; do
         src=$(expand_tilde "${MOUNT_RO[$i]}")
-        [ -e "$src" ] || continue
+        if [ ! -e "$src" ]; then
+            [ "$i" -lt "$DEFAULT_RO_COUNT" ] || warn "mount.ro '${MOUNT_RO[$i]}' does not exist: not mounted"
+            continue
+        fi
         src=$(canonical "$src")
         if protected_source "$src"; then
             [ "$i" -lt "$DEFAULT_RO_COUNT" ] ||
@@ -864,11 +1067,14 @@ build_bwrap_args() {
             warn "default mount ${MOUNT_RO[$i]} skipped: it resolves to a protected location ($src)"
             continue
         fi
-        ro_bind "$src"
+        MOUNT_MODE[$src]=ro
     done
     for i in "${!MOUNT_RW[@]}"; do
         src=$(expand_tilde "${MOUNT_RW[$i]}")
-        [ -e "$src" ] || continue
+        if [ ! -e "$src" ]; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] || warn "mount.rw '${MOUNT_RW[$i]}' does not exist: not mounted"
+            continue
+        fi
         src=$(canonical "$src")
         if protected_source "$src"; then
             [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
@@ -876,27 +1082,99 @@ build_bwrap_args() {
             warn "default mount ${MOUNT_RW[$i]} skipped: it resolves to a protected location ($src)"
             continue
         fi
-        persistence_target "$src" &&
-            die "$E_CONFIG" "mount.rw '$src': the shell, desktop, PATH or a plain claude run what is there; mount it read-only"
-        rw_bind "$src"
+        if persistence_target "$src"; then
+            [ "$i" -lt "$DEFAULT_RW_COUNT" ] ||
+                die "$E_CONFIG" "mount.rw '$src': the shell, desktop, PATH or a plain claude run what is there; mount it read-only (a toolchain home: mount.tool)"
+            warn "default mount ${MOUNT_RW[$i]} skipped: the shell, desktop or PATH run what is there ($src)"
+            continue
+        fi
+        MOUNT_MODE[$src]=rw
     done
 
-    # The project, then its git metadata read-only on top.
-    rw_bind "$PROJECT"
-    add_git_readonly
-    BWRAP+=(--chdir "$PROJECT")
+    # The programs of a toolchain home, unless a mount above names the
+    # directory itself: read-only whatever the policy mode. One that does not
+    # exist yet is an empty read-only directory, so a session cannot create
+    # the bin/ a shell already has on its PATH.
+    for bin in "${bins[@]}"; do
+        [ -n "${MOUNT_MODE[$bin]:-}" ] && continue
+        TOOL_BINS+=("$bin")
+        if [ -d "$bin" ]; then
+            MOUNT_MODE[$bin]=ro
+        else
+            MOUNT_MODE[$bin]=empty
+        fi
+    done
+
+    # Hidden inside a mount: the entries of ~/.cache that stay out, and every
+    # `hide` the mounts above would otherwise bring back.
+    local -a hides=("${HIDE[@]}")
+    for p in "${CACHE_HIDDEN[@]}"; do hides+=("$HOME_REAL/.cache/$p"); done
+    for p in "$HOME_REAL"/.cache/keyring-*; do [ -d "$p" ] && hides+=("$p"); done
+    for p in "${hides[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && mounted_mode "$p" >/dev/null && MOUNT_MODE[$p]=hide
+    done
+
+    [ "${#MOUNT_MODE[@]}" -gt 0 ] || return 0
+    while IFS= read -r -d '' src; do
+        mode="${MOUNT_MODE[$src]}"
+        case "$mode" in
+        ro) ro_bind "$src" ;;
+        rw) rw_bind "$src" ;;
+        hide) BWRAP+=(--tmpfs "$src") ;;
+        empty) BWRAP+=(--tmpfs "$src" --remount-ro "$src") ;;
+        mask) BWRAP+=(--ro-bind /dev/null "$src") ;;
+        esac
+    done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
 }
 
-# Is PATH visible inside the sandbox? Outside the hidden directories it is
-# (the root is bound read-only); inside them only through a bind.
-visible_in_sandbox() {
-    local path="$1" h v
-    for h in "${HIDDEN[@]}"; do
-        within "$path" "$h" || continue
-        for v in "${VISIBLE[@]}"; do
-            within "$path" "$v" && return 0
-        done
-        return 1
+# The project is bound after every mount and every `hide`: a hidden directory
+# or a read-only mount inside it would come back writable. Emitted again on
+# top of it, parent before child.
+reapply_inside_project() {
+    local p mode
+    local -A inside=()
+    for p in "${!MOUNT_MODE[@]}"; do
+        [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && inside[$p]="${MOUNT_MODE[$p]}"
+    done
+    for p in "${HIDE[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && inside[$p]=hide
+    done
+    [ "${#inside[@]}" -gt 0 ] || return 0
+    while IFS= read -r -d '' p; do
+        mode="${inside[$p]}"
+        case "$mode" in
+        ro) ro_bind "$p" ;;
+        rw) rw_bind "$p" ;;
+        hide) BWRAP+=(--tmpfs "$p") ;;
+        empty) BWRAP+=(--tmpfs "$p" --remount-ro "$p") ;;
+        mask) BWRAP+=(--ro-bind /dev/null "$p") ;;
+        esac
+    done < <(printf '%s\0' "${!inside[@]}" | LC_ALL=C sort -z)
+}
+
+# The mode of the innermost home mount that holds $1 (ro, rw, hide, ...);
+# fails when none does.
+mounted_mode() {
+    local p="$1" d best=""
+    for d in "${!MOUNT_MODE[@]}"; do
+        within "$p" "$d" && [ "${#d}" -gt "${#best}" ] && best="$d"
+    done
+    [ -n "$best" ] && printf '%s' "${MOUNT_MODE[$best]}"
+}
+
+# True when the sandbox shows what is at $1 (a canonical path): a mount, the
+# project, or anything outside the hidden directories.
+sandbox_visible() {
+    local p="$1" d mode
+    if mode=$(mounted_mode "$p"); then
+        [ "$mode" = ro ] || [ "$mode" = rw ]
+        return
+    fi
+    within "$p" "$PROJECT" && return 0
+    for d in "${HIDDEN_DIRS[@]}"; do
+        within "$p" "$d" && return 1
     done
     return 0
 }
@@ -922,7 +1200,7 @@ resolve_claude() {
     fi
     [ -n "$CLAUDE_BIN" ] || die "$E_CONFIG" "no claude on the sandbox PATH ($SANDBOX_PATH); install Claude Code or set setting.path"
     real=$(canonical "$CLAUDE_BIN")
-    if ! visible_in_sandbox "$(canonical "$(dirname "$CLAUDE_BIN")")" || ! visible_in_sandbox "$real"; then
+    if ! sandbox_visible "$(canonical "$(dirname "$CLAUDE_BIN")")" || ! sandbox_visible "$real"; then
         die "$E_CONFIG" "$CLAUDE_BIN ($real) is not visible in the sandbox; add its directory with mount.ro="
     fi
     return 0
@@ -1031,6 +1309,35 @@ signing_unavailable() {
 # and the sandbox's own settings. Exported in a subshell (never on a command
 # line, where /proc/*/cmdline would show the secrets). check_env_config has
 # validated the names and read the env file.
+# The names the session inherits from the calling shell: ENV_PASS (the
+# defaults and every env.pass) and the ENV_PASS_PATHS whose directories the
+# sandbox shows. Needs the mounts (build_bwrap_args).
+PASS_NAMES=()
+PASS_COLLECTED=false
+collect_env_pass() {
+    local name part ok
+    local -a parts=()
+    local -A seen=()
+    PASS_NAMES=()
+    for name in "${ENV_PASS[@]}"; do
+        [ -n "${!name+x}" ] && [ -z "${seen[$name]:-}" ] || continue
+        seen[$name]=1
+        PASS_NAMES+=("$name")
+    done
+    for name in "${ENV_PASS_PATHS[@]}"; do
+        [ -n "${!name:-}" ] && [ -z "${seen[$name]:-}" ] || continue
+        IFS=: read -r -a parts <<<"${!name}"
+        ok=true
+        for part in "${parts[@]}"; do
+            [[ "$part" == /* ]] && sandbox_visible "$(canonical "$part")" || ok=false
+        done
+        [ "$ok" = true ] || continue
+        seen[$name]=1
+        PASS_NAMES+=("$name")
+    done
+    PASS_COLLECTED=true
+}
+
 launch_env() {
     local v name path_out="" part i
     local -a parts=()
@@ -1040,9 +1347,13 @@ launch_env() {
         [ -n "$part" ] || continue
         path_out="${path_out:+$path_out:}$(expand_tilde "$part")"
     done
-    for name in "${ENV_PASS[@]}"; do
-        [ -n "${!name+x}" ] && keep[$name]="${!name}"
-    done
+    if [ "$PASS_COLLECTED" = true ]; then
+        for name in "${PASS_NAMES[@]}"; do keep[$name]="${!name}"; done
+    else
+        for name in "${ENV_PASS[@]}"; do
+            [ -n "${!name+x}" ] && keep[$name]="${!name}"
+        done
+    fi
     while IFS= read -r v; do
         unset "$v" 2>/dev/null || true
     done < <(compgen -e)
@@ -1060,6 +1371,7 @@ launch_env() {
 
     export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
     export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="$RUN_USER"
+    [ -z "${TZ:-}" ] && [ -n "$TZ_NAME" ] && export TZ="$TZ_NAME"
     [ -n "$SSH_SOCK_SRC" ] && export SSH_AUTH_SOCK="$SSH_SOCK_DEST"
     [ -n "$GPG_SOCK_SRC" ] && [ -n "$GPG_TTY_VALUE" ] && export GPG_TTY="$GPG_TTY_VALUE"
     # The binary directory is read-only in the sandbox, so an update can only
@@ -1073,6 +1385,19 @@ launch_env() {
     # floor) a confirmation.
     if [ "$GIT_HARDENING" = true ]; then export CLAUDE_GUARD_GIT_HARDENING=1; else export CLAUDE_GUARD_GIT_HARDENING=0; fi
     return 0
+}
+
+# exec "$@" with exactly the variables launch_env exported. Bash cannot unset
+# what it cannot name (exported functions, BASH_FUNC_x%%, or `odd.name=`
+# entries of the calling environment), so the environment is rebuilt with
+# env -i from the names bash lists.
+exec_clean() {
+    local name
+    local -a vars=()
+    while IFS= read -r name; do
+        vars+=("$name=${!name}")
+    done < <(compgen -e)
+    exec /usr/bin/env -i "${vars[@]}" "$@"
 }
 
 # --- post-session checks ---------------------------------------------------------
@@ -1165,8 +1490,89 @@ summary() {
     info "Sandbox:  bwrap network=$NETWORK home=tmpfs host-home=hidden /tmp=private autoupdate=$AUTOUPDATE${CLAUDE_BIN:+ claude=$CLAUDE_BIN}"
     info "Git:      read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
     info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"
-    info "Config:   autodetect=$AUTODETECT env-pass=${#ENV_PASS[@]} env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} agent-rw=${#AGENT_RW[@]}"
+    info "Config:   autodetect=$AUTODETECT env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} agent-rw=${#AGENT_RW[@]}"
+    local tool_note="none"
+    [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
+    info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write), their program directories: $tool_note"
+    # Names only: the values may be secrets.
+    info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} passed: ${PASS_NAMES[*]:-none}"
     [ -z "$ro" ] || info "Read-only in ~/.claude: $ro"
+    if [ "$MODE" = check ] && [ "${#MOUNT_MODE[@]}" -gt 0 ]; then
+        local src
+        while IFS= read -r -d '' src; do
+            info "  mount   ${MOUNT_MODE[$src]}  $src"
+        done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
+    fi
+}
+
+# --- end-to-end check ----------------------------------------------------------------
+# The preflight proves the guard is intact and judges calls correctly from
+# outside; this runs bin/claude-guarded-e2e inside the sandbox just built,
+# with the session's environment: Claude Code starts there, the managed
+# policy it reads wires these hooks, and the hooks refuse, ask and allow
+# canary calls (paths that do not exist; nothing runs) as the policy says.
+# Claude Code offers no way to send a tool call without the model, so the
+# last link (Claude Code calling its hooks) is its own documented behavior.
+# With --check it always runs; a session runs it when what a passed check
+# vouched for changed: Claude Code's version, the guard, the policy, the
+# managed policy or the user settings.
+E2E_REPORT=""
+e2e_key() {
+    {
+        readlink -f "$CLAUDE_BIN" 2>/dev/null || true
+        sha256sum <"$GUARD_DIR/manifest.sha256"
+        sha256sum <"$MANAGED_DIR/managed-settings.json"
+        printf '%s %s\n' "$SECURITY_POLICY" "$GIT_HARDENING"
+        sha256sum <"$CLAUDE_DIR/settings.json" 2>/dev/null || true
+    } | sha256sum | cut -c1-64
+}
+# Runs the check; its report lands in E2E_REPORT. Status: 0 passed, 1 failed,
+# 3 could not run, 4 not applicable (the test suite forbids sandboxes).
+e2e_run() {
+    local status=0
+    if [ "$TEST_MODE" = true ] && [ "${CLAUDE_GUARD_TEST_NO_SANDBOX:-}" = 1 ]; then
+        E2E_REPORT="skipped (CLAUDE_GUARD_TEST_NO_SANDBOX)"
+        return 4
+    fi
+    E2E_REPORT=$(
+        exec 9< <(printf '%s' "$GITCONFIG_DATA")
+        if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
+        # A session that follows prints the environment warnings itself.
+        if [ "$MODE" = check ]; then launch_env; else launch_env 2>/dev/null; fi
+        exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" "${BWRAP[@]}" -- /bin/bash -p "$GUARD_DIR/bin/claude-guarded-e2e" \
+            "$GUARD_DIR" "$MANAGED_DIR" "$CLAUDE_BIN" "$SECURITY_POLICY" </dev/null 2>&1
+    ) || status=$?
+    case "$status" in 0 | 1) ;; *) status=3 ;; esac
+    return "$status"
+}
+# Usage: e2e_check always|changed
+e2e_check() {
+    local when="$1" key status=0
+    key=$(e2e_key)
+    if [ "$when" = changed ]; then
+        [ -f "$STATE_DIR/e2e.stamp" ] && [ "$(cat "$STATE_DIR/e2e.stamp" 2>/dev/null)" = "$key" ] && return 0
+        info "Claude Code, the guard, the policy or the settings changed: checking the guard inside the sandbox"
+    fi
+    e2e_run || status=$?
+    if [ "$when" = always ] || [ "$status" = 1 ] || [ "$status" = 3 ]; then
+        info "End-to-end check:"
+        [ -z "$E2E_REPORT" ] || strip_ctl "$E2E_REPORT"$'\n' >&2
+    fi
+    case "$status" in
+    1) die "$E_GUARD" "the guard does not work inside the sandbox: do not use it until this is fixed" ;;
+    3)
+        [ "$when" = always ] &&
+            die "$E_GUARD" "the end-to-end check could not run: nothing proves the guard works in the sandbox"
+        warn "the end-to-end check could not run: nothing proves the guard works in the sandbox (claude-guarded --check repeats it)"
+        return 0
+        ;;
+    4) return 0 ;;
+    esac
+    # Passed: not repeated until something changes.
+    if mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
+        printf '%s\n' "$key" >"$STATE_DIR/e2e.stamp" 2>/dev/null || true
+    fi
+    return 0
 }
 
 # --- main ---------------------------------------------------------------------------
@@ -1197,12 +1603,14 @@ main() {
     setup_gpg_agent
     synth_gitconfig
     build_bwrap_args
+    collect_env_pass
     [ "$MODE" = shell ] || resolve_claude
     summary
 
     local -a cmd
     case "$MODE" in
     check)
+        e2e_check always
         info "preflight passed"
         return 0
         ;;
@@ -1211,10 +1619,11 @@ main() {
     esac
 
     if [ "$DRY_RUN" = true ]; then
-        printf '%q ' bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+        printf '%q ' "$BWRAP_BIN" "${BWRAP[@]}" -- "${cmd[@]}"
         printf '\n'
         return 0
     fi
+    [ "$MODE" = run ] && e2e_check changed
 
     GIT_MARK=""
     if mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; then
@@ -1231,7 +1640,7 @@ main() {
         exec 9< <(printf '%s' "$GITCONFIG_DATA")
         if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
         launch_env
-        exec bwrap "${BWRAP[@]}" -- "${cmd[@]}"
+        exec_clean "$BWRAP_BIN" "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?
     trap - INT
     git_watch_report

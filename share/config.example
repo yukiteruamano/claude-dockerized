@@ -1,27 +1,34 @@
 # claude-guarded configuration (~/.config/claude-guard/config) — yours; the
 # installer never rewrites it.
 #
-# INI-style `key=value`, one per line; `#` starts a comment. Keys marked
-# (repeatable) add to a list. A leading `~` means $HOME (the toolbox home, not
+# INI-style `key=value`, one per line (blanks around `=` are ignored); `#`
+# starts a comment. Keys marked (repeatable) add to a list. A leading `~` means $HOME (the toolbox home, not
 # the host's). The sandbox never sees this directory.
 #
 # Read in three layers: the launcher's defaults, then auto.conf (what
-# `install.sh user` detected: PATH tools, variables; rewritten by every
-# `install.sh user`), then this file. Single settings here win; repeatable
-# keys add to the earlier layers. The install's floors apply last: the policy
-# mode it was installed with, Git read-only (unless installed with
-# --git-writable) and network=none (when installed with --network-none).
+# `install.sh user` detected: PATH tools, toolchain homes, variables;
+# rewritten by every `install.sh user`), then this file. Single settings here
+# win; repeatable keys add to the earlier layers. The install's floors apply
+# last: the policy mode it was installed with, Git read-only (unless installed
+# with --git-writable), Git hardening (unless installed with
+# --git-hardening-optional) and network=none (when installed with
+# --network-none).
 
 # Guard policy for the hooks: strict | balanced | none. Never below the mode
 # the guard was installed with (`install.sh --policy`); the built-in
 # backstops stay on in every mode. Empty: the installed mode.
+# Destructive actions (a recursive delete of the project, the home or what
+# lies outside them, `git checkout -- .`, `git stash clear`, `git branch -D`,
+# shred, overwriting an existing .env, ...): balanced and none ask you before
+# each one; strict refuses them.
 # Per run: `claude-guarded --policy strict`.
 # setting.security_policy=strict
 
 # Mount the project's .git/.gitmodules (and nested ones) read-only. With false
 # (needs an install with --git-writable), git add/commit/stash work inside the
-# session; the hooks still refuse writes to .git/hooks and .git/config and
-# unsafe `git config` keys, and git_hardening below still applies.
+# session; the hooks still refuse writes to .git (in every mode, also by the
+# file tools), unsafe `git config` keys, and git_hardening below still
+# applies.
 setting.git_readonly=true
 
 # Destructive git, which read-only .git does not stop: `git clean -f` deletes
@@ -29,12 +36,12 @@ setting.git_readonly=true
 # `git reset --hard` discards uncommitted work, and a forced, mirroring,
 # pruning or deleting push (--force, --force-with-lease, --mirror, --delete,
 # --prune, +branch, :branch) rewrites the remote. true (default): the hooks
-# refuse them in any spelling (wrappers, `git -C`, `sh -c`, `find -exec`);
-# --dry-run/-n and commands that only mention them (commit messages, echo,
-# grep) stay allowed, and a plain push asks first. false: they ask for your
-# confirmation instead; only on an install made with
-# `install.sh --git-hardening-optional` (otherwise it stays true, with a
-# warning).
+# refuse them in any spelling (wrappers, `git -C`, `sh -c`, `find -exec`) and
+# in every policy mode; --dry-run/-n and commands that only mention them
+# (commit messages, echo, grep) stay allowed, and a plain push asks first.
+# false: they become destructive actions (asked about, refused in strict);
+# only on an install made with `install.sh --git-hardening-optional`
+# (otherwise it stays true, with a warning).
 setting.git_hardening=true
 
 # Network: host (shared, Claude Code needs it for the API) | none.
@@ -62,30 +69,54 @@ setting.autoupdate=false
 
 # Secrets for the session: KEY=VALUE lines (`export KEY=VALUE` and one pair of
 # surrounding quotes are accepted; nothing is expanded), passed as
-# environment. Only these, the env.pass names and the terminal/locale
-# variables reach the session. Keep it chmod 600. Default:
+# environment. Only these, the env.pass names, the terminal/locale/editor
+# variables and the variables that locate a mounted toolchain or cache
+# directory reach the session (`claude-guarded --check` lists the names).
+# Keep it chmod 600. Default:
 # setting.env_file=~/.config/claude-guard/env
 
-# PATH inside the sandbox (replaces the detected one).
+# PATH inside the sandbox (replaces the detected one). Entries are absolute
+# or start with ~/; empty ones (the current directory) are dropped.
 # setting.path=~/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 # More variables of the shell that starts claude-guarded, passed by name
-# (repeatable; values are never stored). Defaults: TERM, COLORTERM,
-# TERM_PROGRAM, TERM_PROGRAM_VERSION, COLORFGBG, LANG, LC_ALL, LC_CTYPE, TZ,
-# NO_COLOR. Names that steer the runtime, the shell, git or the sandbox
-# (LD_*, NODE_OPTIONS, PATH, HOME, GIT_CONFIG*, CLAUDE_CONFIG_DIR,
-# CLAUDE_CODE_SHELL_PREFIX, ...) are refused, here and in the env file.
+# (repeatable; values are never stored). Passed already: the terminal's
+# (TERM, COLORTERM, TERM_PROGRAM, COLORFGBG, KONSOLE_VERSION, TMUX, ...), the
+# locale (LANG, LANGUAGE, LC_*), TZ (the toolbox's zone when unset), NO_COLOR
+# and FORCE_COLOR, EDITOR/VISUAL/PAGER/LESS, LS_COLORS, and, when they name a
+# directory the sandbox shows, GOPATH, GOBIN, GOCACHE, GOMODCACHE,
+# CARGO_HOME, RUSTUP_HOME, RUST_SRC_PATH, BUN_INSTALL, PNPM_HOME,
+# UV_CACHE_DIR and XDG_{CACHE,CONFIG,DATA,STATE}_HOME. Names that steer the
+# runtime, the shell, git or the sandbox (LD_*, NODE_OPTIONS, PATH, HOME,
+# GIT_CONFIG*, CLAUDE_CONFIG_DIR, CLAUDE_CODE_SHELL_PREFIX, ...) are refused,
+# here and in the env file.
 # env.pass=ANTHROPIC_API_KEY
 # env.pass=GITHUB_TOKEN
 
 # The home is an empty tmpfs inside the sandbox. Always there: ~/.local/bin
-# and ~/.local/share/claude (read-only), ~/.npm (read-write), ~/.claude.json
-# and the runtime state in ~/.claude (read-write), a synthesized ~/.gitconfig.
-# Read-only (repeatable):
-# mount.ro=~/.cargo/bin
+# and ~/.local/share/claude (read-only), ~/.npm and ~/.cache (read-write;
+# claude-guard's, Claude Code's, other agents', Emacs's and the browsers'
+# cache dirs stay hidden), ~/.claude.json and the runtime state in ~/.claude
+# (read-write), a synthesized ~/.gitconfig.
+# Read-only (repeatable; a missing path is reported and skipped; never a
+# protected place nor a directory that holds one: ~/.local holds the
+# keyrings, /var/log the journal):
+# mount.ro=~/.local/share/uv
 # Read-write, kept after the session (repeatable; never what runs outside the
 # sandbox: shell start-up files, ~/.local/bin, ~/.config, the PATH):
-# mount.rw=~/.cache/uv
+# mount.rw=~/.m2
+
+# Toolchain homes (repeatable; `install.sh user` detects Cargo's, Go's, Bun's
+# and the pnpm store): read-write, so downloads and builds persist in the
+# toolbox home. Their program directories (DIR/bin and PATH dirs inside) run
+# outside the sandbox too, so they are read-only: `go install`, `cargo
+# install` and `bun add -g` are done outside the session (inside, use the
+# project: GOBIN=$PWD/bin, cargo install --root .tools, pnpm add -D). Token
+# files (credentials, credentials.toml) are masked. One that does not exist
+# yet is created at the first session. Not accepted: ~/.local,
+# ~/.config/..., ~/.ssh and other protected places.
+# mount.tool=~/.cargo
+# mount.tool=~/go
 
 # ~/.claude entries the session may write besides projects/, plans/, todos/,
 # sessions/, shell-snapshots/, file-history/, history.jsonl, the login and
@@ -100,8 +131,9 @@ setting.autoupdate=false
 # only plugins is accepted.
 # agent.tmp=plugins
 
-# Extra paths hidden behind an empty tmpfs (repeatable). Always hidden: the
-# host home, the toolbox home, all of /run, /tmp (the session gets a private
-# one, with /tmp/claude as its scratch dir), /var/mnt, the host's journal and
-# core dumps.
+# Extra directories hidden behind an empty tmpfs (repeatable), also inside a
+# mount (hide=~/.cache/private) or inside the project; a path that is not a
+# directory is reported. Mounts inside the project keep their mode too. Always hidden: the host home, the toolbox home,
+# all of /run, /tmp (the session gets a private one, with /tmp/claude as its
+# scratch dir), /var/mnt, the host's journal and core dumps.
 # hide=/var/log

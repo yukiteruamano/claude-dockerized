@@ -160,7 +160,6 @@ const alwaysDenyBash = [
   "git diff -- server.key",
   "./k -y -f deploy_key",
   "./ossl rsa -in server.key -text",
-  "grep -rn '.env' src",
   "cat .env.example && cat .env",
 ];
 
@@ -227,6 +226,9 @@ const devIdioms = [
   "base64 README.md",
   "cmd --yes ",
   "cmd --yes | head -1",
+  // A dotenv name as a search pattern is a pattern (strict keeps the
+  // vendored grep-env rule); `grep KEY .env` is still a read.
+  "grep -rn '.env' src",
 ];
 
 // "off" is the documented alias of "none" (case folding is covered by
@@ -254,7 +256,10 @@ for (const mode of ["balanced", "strict", "none", "off"]) {
   assert(mode, "read", join(PROJECT, ".env"), readEval(join(PROJECT, ".env")), "deny");
   assert(mode, "read", join(PROJECT, "auth.json"), readEval(join(PROJECT, "auth.json")), "deny");
   assert(mode, "read", join(PROJECT, "id_eddsa"), readEval(join(PROJECT, "id_eddsa")), "deny");
-  assert(mode, "read", join(PROJECT, ".npmrc"), readEval(join(PROJECT, ".npmrc")), "deny");
+  // The project's own .npmrc is configuration (pnpm/npm settings); the
+  // home's holds registry tokens.
+  assert(mode, "read", join(PROJECT, ".npmrc"), readEval(join(PROJECT, ".npmrc")), "allow");
+  assert(mode, "read", join(OUTSIDE, ".npmrc"), readEval(join(OUTSIDE, ".npmrc")), "deny");
   assert(mode, "read", join(PROJECT, "link-to-env"), readEval(join(PROJECT, "link-to-env")), "deny");
   assert(mode, "read", join(PROJECT, "mykey"), readEval(join(PROJECT, "mykey")), "deny");
   assert(mode, "read", join(PROJECT, "deploy_key"), readEval(join(PROJECT, "deploy_key")), "deny");

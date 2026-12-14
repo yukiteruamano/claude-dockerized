@@ -169,13 +169,16 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
     bash(optional, { payload: bashPayload("git clean -fdx; cat ~/.ssh/id_ed25519"), env: relax }),
     "deny",
   );
-  const gitHook = { tool_name: "Write", tool_input: { file_path: join(PROJECT, ".git/hooks/post-checkout"), content: "x" } };
-  report.check("file hook: balanced allows a write into .git", file(base, { payload: gitHook, env: env() }), "allow");
+  // Project MCP servers: writable in balanced, protected in strict.
+  const mcp = { tool_name: "Write", tool_input: { file_path: join(PROJECT, ".mcp.json"), content: "{}" } };
+  report.check("file hook: balanced allows writing .mcp.json", file(base, { payload: mcp, env: env() }), "allow");
   report.check(
     "T-40 file hook: session strict refuses it",
-    file(base, { payload: gitHook, env: session("strict") }),
+    file(base, { payload: mcp, env: session("strict") }),
     "deny",
   );
+  const gitHook = { tool_name: "Write", tool_input: { file_path: join(PROJECT, ".git/hooks/post-checkout"), content: "x" } };
+  report.check("T-01 file hook: a write into .git is refused in balanced too", file(base, { payload: gitHook, env: env() }), "deny");
 }
 
 // --- Hijacked helper binaries earlier on PATH (writable ~/.local/bin) ---

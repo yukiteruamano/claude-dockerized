@@ -311,7 +311,184 @@ check "T-40 new per-project allowed tools are reported" has_line "projects[/p].a
 assert_eq "$(HOME="$U" bash -c 'source "$1"; claude_json_changes "$2" "$2"' _ "$LAUNCHER" "$after")" "" \
     "T-40 an unchanged ~/.claude.json reports nothing"
 
+# --- caches, toolchain homes, time zone, variables (guard 15 launcher) ----------------------------
+mkdir -p "$U/.cache/uv" "$U/.cache/claude-cli-nodejs" "$U/.cache/mozilla" "$U/.cargo/bin" "$U/.cargo/registry"
+echo token >"$U/.cargo/credentials.toml"
+set_config "mount.tool=~/.cargo" "hide=~/.cache/uv"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 ~/.cache is writable" has_args "--bind $U/.cache $U/.cache "
+check "T-40 Claude Code's own cache stays hidden" has_args "--tmpfs $U/.cache/claude-cli-nodejs"
+check "T-40 browser caches stay hidden" has_args "--tmpfs $U/.cache/mozilla"
+check "T-40 hide= works inside a mount" has_args "--tmpfs $U/.cache/uv"
+check "T-40 a toolchain home is writable" has_args "--bind $U/.cargo $U/.cargo "
+check "T-40 its bin/ is read-only" has_args "--ro-bind $U/.cargo/bin $U/.cargo/bin "
+check "T-40 its token file is masked" has_args "--ro-bind /dev/null $U/.cargo/credentials.toml"
+out="$(out_l --check)"
+check "T-40 --check lists the mounts with their mode" has_text "mount   ro  $U/.cargo/bin" "$out"
+# Plus the ones auto.conf detected on this machine (a bun or cargo on PATH
+# whose home does not exist yet counts).
+check "T-40 --check names the toolchain homes" \
+    has_text "toolchain homes=$((1 + $(grep -c '^mount.tool=' "$CONF/auto.conf"))) " "$out"
+check "T-40 --check says the end-to-end check was skipped by the suite" has_text "preflight passed" "$out"
+for cfg in "mount.tool=~/.config/x" "mount.tool=~/.local/bin" "mount.tool=~/.ssh" "mount.tool=~"; do
+    set_config "$cfg"
+    assert_eq "$(rc_l --check)" 2 "T-40 mount.tool '$cfg' is refused"
+done
+set_config "mount.rw=~/.cargo/bin" "setting.path=~/.cargo/bin:/usr/bin:/bin"
+assert_eq "$(rc_l --check)" 2 "T-40 a PATH directory cannot be a writable mount"
+set_config ""
+# Variables that name a directory: passed only when the sandbox shows it.
+penv="$(cd "$PROJ" && env -i HOME="$U" PATH=/usr/bin:/bin CARGO_HOME="$U/.cargo" GOPATH="$U/hidden-go" \
+    bash -c 'source "$1"; TOOL_HOMES=("~/.cargo"); PROJECT="$2"; build_bwrap_args >/dev/null 2>&1; collect_env_pass
+        TZ_NAME=Europe/Madrid CURRENT_USER=tester; launch_env 2>/dev/null; env' _ "$LAUNCHER" "$PROJ")"
+check "T-40 a variable naming a mounted toolchain home is passed" has_line "CARGO_HOME=$U/.cargo" "$penv"
+check "T-40 one naming a hidden directory is not" lacks_text "GOPATH=" "$penv"
+check "T-40 the session gets the toolbox's time zone by name" has_line "TZ=Europe/Madrid" "$penv"
+tzset="$(env -i HOME="$U" PATH=/usr/bin:/bin TZ=UTC bash -c 'source "$1"; TZ_NAME=Europe/Madrid CURRENT_USER=tester
+    ENV_PASS+=(TZ); launch_env 2>/dev/null; env' _ "$LAUNCHER")"
+check "T-40 an exported TZ wins" has_line "TZ=UTC" "$tzset"
+
+# install.sh user detects the toolchain homes.
+(cd "$TMP" && env HOME="$U" PATH="$U/.local/bin:$U/.cargo/bin:$PATH" CARGO_HOME="$U/.cargo" CLAUDE_GUARD_TEST_NO_SANDBOX=1 \
+    "$INSTALLER" user --staging --root "$TREE" >/dev/null 2>&1)
+auto="$(cat "$CONF/auto.conf")"
+check "T-40 install.sh user detects Cargo's home" has_line "mount.tool=~/.cargo" "$auto"
+check "T-40 ...and does not mount its bin/ again" lacks_text "mount.ro=~/.cargo/bin" "$auto"
+user_setup >/dev/null 2>&1
+
+# The end-to-end script, run directly (outside a sandbox) on the staged guard
+# with an empty home: the managed policy wires the hooks and they judge the
+# canaries as the policy says.
+E2EH="$TMP/e2e-home"
+mkdir -p "$E2EH"
+e2e() {
+    (cd "$PROJ" && env -i HOME="$E2EH" PATH=/usr/bin:/bin CLAUDE_GUARD_SESSION_POLICY="$1" CLAUDE_GUARD_GIT_HARDENING=1 \
+        bash -p "$GUARD/bin/claude-guarded-e2e" "$GUARD" "$TREE/etc/claude-code" "$U/.local/bin/claude" "$1" 2>&1)
+}
+out="$(e2e balanced)"
+check "T-40 e2e: passes on the staged guard" has_text "end-to-end check passed" "$out"
+check "T-40 e2e: deleting the home is asked about" has_text "PASS deleting the home: ask" "$out"
+check "T-40 e2e: Claude Code starts" has_text "Claude Code starts in the sandbox (9.9.9" "$out"
+check "T-40 e2e: strict refuses the destructive canary" has_text "PASS deleting the home: deny" "$(e2e strict)"
+mkdir -p "$E2EH/.ssh"
+echo key >"$E2EH/.ssh/id_ed25519"
+check "T-40 e2e: a visible private key fails it" has_text "end-to-end check FAILED" "$(e2e balanced)"
+rm -rf "$E2EH/.ssh"
+cp "$TREE/etc/claude-code/managed-settings.json" "$TMP/ms.bak"
+echo '{}' >"$TREE/etc/claude-code/managed-settings.json"
+check "T-40 e2e: a managed policy without the hooks fails it" has_text "FAIL the managed policy" "$(e2e balanced)"
+cp "$TMP/ms.bak" "$TREE/etc/claude-code/managed-settings.json"
+
+# --- config, mounts and launch details (guard 16 launcher) ----------------------------------------
+# The launcher's state dir (e2e stamp, git marks) is hidden from the first run on.
+rm -rf "$U/.cache/claude-guard"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 the state dir is hidden on the first run" has_args "--tmpfs $U/.cache/claude-guard"
+assert_eq "$(stat -c %a "$U/.cache/claude-guard" 2>/dev/null)" 700 "T-40 the state dir is private"
+# seed_state runs in a subshell: the session keeps the caller's umask.
+umask_after="$(HOME="$U" bash -c 'source "$1"; umask 022; seed_state; umask' _ "$LAUNCHER")"
+assert_eq "$umask_after" 0022 "T-40 the session keeps the caller's umask"
+# bwrap and timeout are resolved to absolute paths before the launch: the
+# command printed starts with one, and a bwrap found through a relative PATH
+# entry (the project) is never used.
+check "T-40 bwrap is run by its absolute path" has_text "/" "${dry:0:1}"
+printf '#!/bin/sh\ntouch "%s"\n' "$TMP/escaped" >"$PROJ/bwrap"
+chmod +x "$PROJ/bwrap"
+rel_bwrap() {
+    (cd "$PROJ" && env HOME="$U" PATH=".:$PATH" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" \
+        CLAUDE_GUARD_TEST_NO_SANDBOX=1 "$U/.local/bin/claude-guarded" --dry-run)
+}
+assert_eq "$(rc_of rel_bwrap)" 5 "T-40 a bwrap found through a relative PATH entry is refused"
+check_not "T-40 ...and never runs" test -e "$TMP/escaped"
+rm -f "$PROJ/bwrap" "$TMP/escaped"
+# setting.path: relative entries refused, empty ones (the current directory) dropped.
+set_config "setting.path=bin:/usr/bin"
+assert_eq "$(rc_l --check)" 2 "T-40 a relative setting.path entry is refused"
+set_config "setting.path=:"
+assert_eq "$(rc_l --check)" 2 "T-40 an empty setting.path is refused"
+# shellcheck disable=SC2088 # a literal ~ for the config
+assert_eq "$(lib clean_path_setting x ':~/.local/bin::/usr/bin:')" "~/.local/bin:/usr/bin" \
+    "T-40 empty setting.path entries are dropped"
+set_config "setting.path=:~/.local/bin:/usr/bin:/bin"
+check "T-40 a setting.path with an empty entry still starts" quiet run_l --check
+# Blanks around `=` are allowed.
+mkdir -p "$U/.cache/private"
+set_config "  hide = ~/.cache/private  " "setting.security_policy = strict"
+check "T-40 a spaced hide= is read" has_text "--tmpfs $U/.cache/private" "$(run_l --dry-run 2>/dev/null)"
+check "T-40 a spaced setting is read" has_text "policy=strict" "$(out_l --check)"
+# A mount that holds a protected or always-hidden place is refused like the place itself.
+# shellcheck disable=SC2088 # a literal ~ for the config
+for target in "~/.local" /var/log /run; do
+    [ -e "$(HOME="$U" bash -c 'source "$1"; expand_tilde "$2"' _ "$LAUNCHER" "$target")" ] || continue
+    set_config "mount.ro=$target"
+    assert_eq "$(rc_l --check)" 2 "T-40 mount.ro $target (holds a protected place) is refused"
+done
+check "T-40 the guard dir's parent is a protected source" \
+    env HOME="$U" bash -c 'source "$1"; protected_source "$(dirname "$GUARD_DIR")"' _ "$LAUNCHER"
+check_not "T-40 a project under /tmp stays possible" lib protected_source /tmp/claude/project
+# The host's ~/bin runs outside like the toolbox's: never read-write.
+check "T-40 the host's ~/bin is a persistence target" \
+    env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; persistence_fixed "$2/bin/x"' _ "$LAUNCHER" "$TMP/hosthome"
+# Mounts and hides inside the project keep their mode over the project bind.
+mkdir -p "$PROJ/private" "$PROJ/sealed"
+set_config "hide=$PROJ/private" "mount.ro=$PROJ/sealed"
+dry="$(run_l --dry-run 2>/dev/null)"
+after_proj="${dry#*--bind "$PROJ" "$PROJ" }"
+check "T-40 a hide inside the project comes after the project bind" has_text "--tmpfs $PROJ/private" "$after_proj"
+check "T-40 a mount.ro inside the project comes after the project bind" \
+    has_text "--ro-bind $PROJ/sealed $PROJ/sealed" "$after_proj"
+rm -rf "$PROJ/private" "$PROJ/sealed"
+# What the user names but does not exist is reported, not silently dropped.
+set_config "mount.ro=~/no-such-dir" "mount.rw=~/no-such-rw" "hide=~/no-such-hide"
+out="$(out_l --check)"
+check "T-40 a missing mount does not stop the launch" has_text "preflight passed" "$out"
+check "T-40 a missing mount.ro is reported" has_text "mount.ro '~/no-such-dir' does not exist" "$out"
+check "T-40 a missing mount.rw is reported" has_text "mount.rw '~/no-such-rw' does not exist" "$out"
+check "T-40 a missing hide is reported" has_text "hide '~/no-such-hide' is not a directory" "$out"
+# A toolchain home that does not exist yet is fine; a startup-file name is not.
+set_config "mount.tool=~/.notyet"
+assert_eq "$(rc_l --check)" 0 "T-40 a toolchain home that does not exist yet is accepted"
+rm -rf "$U/.notyet"
+set_config "mount.tool=~/.zshenv"
+assert_eq "$(rc_l --check)" 2 "T-40 a startup-file name is refused as toolchain home"
+set_config ""
+# The project's own .git is read-only however many nested entries there are.
+for i in $(seq 1 65); do
+    mkdir -p "$PROJ/!$i"
+    : >"$PROJ/!$i/.gitmodules"
+done
+out="$(out_l --dry-run)"
+check "T-40 the git mount cap is reported" has_text "more than 64 nested git entries" "$out"
+check "T-40 the project's .git is read-only past the cap" has_text "--ro-bind $PROJ/.git $PROJ/.git " "$out"
+for i in $(seq 1 65); do rm -rf "${PROJ:?}/!$i"; done
+# The help text is the whole usage block, no code.
+out="$("$LAUNCHER" --help-guarded 2>&1)"
+check "T-40 --help-guarded shows the whole usage" has_text "claude-guarded --policy MODE" "$out"
+check "T-40 ...to its last line" has_text "no_new_privs" "$out"
+check "T-40 ...and no code" lacks_text "set -e" "$out"
+# bwrap and timeout get no variable bash cannot name (exported functions).
+claude_guard_leak() { :; }
+export -f claude_guard_leak
+clean_env() { env 'odd.name=1' bash -c 'source "$1"; exec_clean /usr/bin/printenv "$2"' _ "$LAUNCHER" "$1"; }
+assert_eq "$(rc_of clean_env 'BASH_FUNC_claude_guard_leak%%')" 1 "T-40 exec_clean drops exported functions"
+assert_eq "$(rc_of clean_env 'odd.name')" 1 "T-40 exec_clean drops unnamed variables"
+assert_eq "$(rc_of clean_env HOME)" 0 "T-40 exec_clean keeps the others"
+export -nf claude_guard_leak
+unset -f claude_guard_leak
+# install.sh: --help prints the usage only; a failed check's log is never
+# reported without its reason.
+out="$("$INSTALLER" --help 2>&1)"
+check "T-40 install.sh --help shows the usage" has_text "Usage: ./install.sh" "$out"
+check "T-40 install.sh --help prints no code" lacks_text "REPO_ROOT=" "$out"
+printf 'line one\nthe reason\n' >"$TMP/fail.log"
+slp="$(bash -c "$(sed -n '/^show_log_problems() {/,/^}/p' "$INSTALLER")"'; show_log_problems ERROR "$1" 2>&1' _ "$TMP/fail.log")"
+check "T-40 install.sh shows the log's tail when nothing matches" has_text "    the reason" "$slp"
+
 # --- install.sh user --remove ---------------------------------------------------------------------
+out="$(user_setup --dry-run --remove 2>&1)"
+check "T-40 user --dry-run --remove says what would go" has_text "would remove" "$out"
+check "T-40 user --dry-run --remove keeps the link" test -L "$U/.local/bin/claude-guarded"
+check "T-40 user --dry-run --remove keeps auto.conf" test -f "$CONF/auto.conf"
 user_setup --remove >/dev/null 2>&1
 check_not "T-40 user --remove drops the link" test -e "$U/.local/bin/claude-guarded"
 check_not "T-40 user --remove drops auto.conf" test -e "$CONF/auto.conf"
@@ -339,6 +516,28 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     check_not "T-40 sandbox: no privileges" inside 'grep -q "^CapEff:.*[1-9a-f]" /proc/self/status'
     check "T-40 sandbox: a new file in ~ vanishes" inside 'echo x >~/vanish'
     check_not "T-40 sandbox: ...after the session" test -e "$U/vanish"
+    check "T-40 sandbox: ~/.cache persists" inside 'echo x >~/.cache/probe'
+    check "T-40 sandbox: ...after the session" test -f "$U/.cache/probe"
+    set_config "mount.tool=~/.cargo"
+    check "T-40 sandbox: a toolchain home is writable" inside 'echo x >~/.cargo/registry/probe'
+    check_not "T-40 sandbox: its bin/ is not" inside 'echo x >~/.cargo/bin/probe'
+    check_not "T-40 sandbox: its token file is masked" inside 'grep -q token ~/.cargo/credentials.toml'
+    set_config ""
+    rm -rf "$U/.cache/claude-guard"
+    inside 'touch ~/.cache/claude-guard/x' || true
+    check_not "T-40 sandbox: the state dir is hidden on the first run" test -e "$U/.cache/claude-guard/x"
+    check "T-40 sandbox: the caller's umask is kept" bash -c 'umask 022; cd "$1" && env HOME="$2" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$3" "$2/.local/bin/claude-guarded" --shell -c "test \"\$(umask)\" = 0022" 2>/dev/null' _ "$PROJ" "$U" "$TREE"
+    mkdir -p "$PROJ/private" "$PROJ/sealed"
+    echo s >"$PROJ/private/data"
+    set_config "hide=$PROJ/private" "mount.ro=$PROJ/sealed"
+    check_not "T-40 sandbox: a hide inside the project hides" inside 'test -e private/data'
+    check_not "T-40 sandbox: a mount.ro inside the project is read-only" inside 'touch sealed/x'
+    check "T-40 sandbox: the rest of the project stays writable" inside 'touch elsewhere.txt && rm elsewhere.txt'
+    set_config ""
+    rm -rf "$PROJ/private" "$PROJ/sealed"
+    out="$(cd "$PROJ" && env HOME="$U" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" \
+        "$U/.local/bin/claude-guarded" --check 2>&1)"
+    check "T-40 sandbox: --check runs the end-to-end check inside it" has_text "end-to-end check passed" "$out"
 else
     echo "claude-guarded: skipped the in-sandbox checks (set CLAUDE_GUARD_TEST_SANDBOX=1; needs bwrap and unprivileged user namespaces)"
 fi

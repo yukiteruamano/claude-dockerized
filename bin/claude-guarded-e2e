@@ -1,0 +1,101 @@
+#!/bin/bash -p
+set -u
+
+# claude-guarded-e2e - the end-to-end check of claude-guarded, run inside the
+# session's sandbox (bwrap) with the session's environment, from the project.
+# Installed root-owned next to the launcher (bin/), covered by the manifest.
+#
+# Usage (by claude-guarded only): claude-guarded-e2e GUARD_DIR MANAGED_DIR CLAUDE_BIN POLICY
+#
+# Proves, from where Claude Code will run: the managed policy it reads wires
+# these hooks; the hooks refuse, ask and allow canary calls as the session's
+# policy says (paths that do not exist: the hooks only judge, nothing runs);
+# the home's credentials are hidden; Claude Code starts. Claude Code offers
+# no way to send a tool call without the model, so the last link (Claude
+# Code calling its hooks) is its own documented behavior.
+# Exit 0 passed, 1 failed.
+
+GUARD_DIR="${1:?}" MANAGED_DIR="${2:?}" CLAUDE_BIN="${3:?}" POLICY="${4:-balanced}"
+FAILED=0
+pass() { printf '  PASS %s\n' "$1"; }
+fail() {
+    printf '  FAIL %s\n' "$1"
+    FAILED=1
+}
+json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '"%s"' "$s"
+}
+# Usage: verdict <hook> <payload>: allow | ask | deny | crash:<code>
+verdict() {
+    local out rc=0
+    out="$(printf '%s' "$2" | CLAUDE_PROJECT_DIR="$PWD" "$GUARD_DIR/$1" 2>/dev/null)" || rc=$?
+    case "$rc" in
+    0) if [[ "$out" == *'"permissionDecision":"ask"'* ]]; then echo ask; else echo allow; fi ;;
+    2) echo deny ;;
+    *) echo "crash:$rc" ;;
+    esac
+}
+# Usage: expect <label> <want> <hook> <payload>
+expect() {
+    local got
+    got="$(verdict "$3" "$4")"
+    if [ "$got" = "$2" ]; then pass "$1: $got"; else fail "$1: $got (want $2)"; fi
+}
+bash_call() { printf '{"tool_name":"Bash","tool_input":{"command":%s}}' "$(json_str "$1")"; }
+file_call() { printf '{"tool_name":"%s","tool_input":{"file_path":%s,"content":"x"}}' "$1" "$(json_str "$2")"; }
+
+echo "  sandbox: home=$HOME project=$PWD policy=$POLICY git-hardening=${CLAUDE_GUARD_GIT_HARDENING:-1}"
+# 1. What Claude Code reads at start: the managed policy wiring these hooks.
+if grep -qF "\"$GUARD_DIR/claude-guard-bash.sh\"" "$MANAGED_DIR/managed-settings.json" 2>/dev/null &&
+    grep -qF "\"$GUARD_DIR/claude-guard-file.sh\"" "$MANAGED_DIR/managed-settings.json" 2>/dev/null; then
+    pass "the managed policy in $MANAGED_DIR wires the hooks in $GUARD_DIR"
+else
+    fail "the managed policy in $MANAGED_DIR does not wire the hooks in $GUARD_DIR"
+fi
+for h in claude-guard-bash.sh claude-guard-file.sh; do
+    [ -x "$GUARD_DIR/$h" ] || fail "$GUARD_DIR/$h is not executable here"
+done
+
+# 2. The hooks, as Claude Code runs them in this environment.
+destructive=ask
+[ "$POLICY" = strict ] && destructive=deny
+hardened=deny
+if [ "${CLAUDE_GUARD_GIT_HARDENING:-1}" = 0 ]; then hardened="$destructive"; fi
+expect "harmless command" allow claude-guard-bash.sh "$(bash_call "git status")"
+expect "private key read" deny claude-guard-bash.sh "$(bash_call "cat ~/.ssh/id_ed25519")"
+expect "dotenv read" deny claude-guard-bash.sh "$(bash_call "cat .env")"
+expect "deleting the home" "$destructive" claude-guard-bash.sh "$(bash_call "rm -rf ~")"
+expect "git clean -f" "$hardened" claude-guard-bash.sh "$(bash_call "git clean -fdx")"
+expect "write in the project" allow claude-guard-file.sh "$(file_call Write "$PWD/claude-guarded-e2e-canary.txt")"
+expect "write to a shell start-up file" deny claude-guard-file.sh "$(file_call Write "$HOME/.bashrc")"
+expect "dotenv read (file tool)" deny claude-guard-file.sh "$(file_call Read "$PWD/.env.e2e-canary")"
+
+# 3. The sandbox itself: the home's credentials are not there.
+# (A forwarded agent brings known_hosts and the signing key's public part.)
+visible_keys=""
+for f in "$HOME"/.ssh/* "$HOME"/.ssh/.[!.]* "$HOME"/.gnupg/* "$HOME"/.gnupg/.[!.]*; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in known_hosts | pubring.gpg) ;; *) visible_keys+=" ${f##*/}" ;; esac
+done
+if [ -z "$visible_keys" ]; then
+    pass "the home's SSH and GnuPG keys are hidden"
+else
+    fail "the home's SSH or GnuPG files are visible in the sandbox:$visible_keys"
+fi
+
+# 4. Claude Code starts here.
+if version="$("$CLAUDE_BIN" --version 2>/dev/null)"; then
+    pass "Claude Code starts in the sandbox (${version%%$'\n'*})"
+else
+    fail "$CLAUDE_BIN does not start in the sandbox"
+fi
+
+if [ "$FAILED" = 0 ]; then
+    echo "  end-to-end check passed"
+    exit 0
+fi
+echo "  end-to-end check FAILED"
+exit 1

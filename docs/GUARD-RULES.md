@@ -42,6 +42,48 @@
   spelling with the JSON `permissionDecision: "ask"` and exit 0, after every
   deny check passed. An alias configured earlier (`git config alias.p push`)
   still evades it.
+- **Judge the program that runs, not the word** [T-26]. `sh_scan` reads the
+  command as the shell splits it once (segments, words, redirections, the
+  command lines `sh -c`, eval, watch, ssh, `find -exec`, `$(…)` and heredocs
+  fed to a shell run) and `judge_segments` makes one pass over the segments.
+  A rule about running a program matches the command word (past wrappers);
+  a rule about a secret file matches the word a reader or copier names,
+  never a grep pattern, a git message or `echo` text. Where text is parsed
+  again as code (`SH_CODE`: interpreters, a variable as the command), the
+  plain text is judged too. Rules where naming the target is the danger
+  (`auth.json`, `/proc/*/environ`, metadata IPs, `.credentials.json`) stay
+  text rules. `strict` keeps the vendored word rules.
+- **Stay linear.** No per-character bash loops over the command, no
+  `[[ =~ $VAR ]]` per word (bash recompiles the regex each time: use
+  `case`), no string appends or array slicing by offset in a loop (both are
+  O(n) in bash): one `grep -oz` tokenization, `read -a` to split, `IFS` to
+  join. The suite times 64 KiB inputs; keep them well under the hook
+  timeout.
+- **Destructive actions ask, strict refuses** [T-41]. `destructive_segment`
+  catalogs them (deletes of the home, the project or what lies outside it,
+  following `cd`; git commands that discard work; shred; dotenv overwrite);
+  the verdict is `ask` in balanced/none and a deny in strict. What can never
+  be wanted (`rm -rf /`, `find / -delete`) stays a deny.
+- **Read the command as bash does** [T-26, T-38] (bash v18, Pi's guard 16).
+  An unquoted `#` at the start of a word is a comment up to its newline;
+  when a quote in it paired past the newline, `sh_scan` reads the rest again
+  with its state kept (heredocs pending, words). A heredoc delimiter is the
+  whole word, quotes removed (`'EOF'X` is `EOFX`); quoted in any part, the
+  body is data, else its `$(…)` and backticks run. `$'…'` is one token,
+  decoded by bash itself (`eval` of exactly that token: `SH_ANSI_C_RE`
+  admits nothing else). `NORM` drops the expansions that are empty in the
+  session (`$()`, empty backticks, `$@`, `$1`…`${N}`), never after a
+  backslash. Re-reads (comments, heredocs) are capped at `SH_RESTART_MAX`:
+  past it the command is refused, never waved through (T-11).
+- **Normalize path words before the path rules** [T-05, T-10].
+  `normalize_path_words` turns `//`, `/./`, a trailing `/.`, `x/..`,
+  `~user` and `${HOME…}` into the plain forms and its output is one more
+  form in `T`, so every text rule sees it.
+- **Globs that can only name a secret are reads** [T-26]. `glob_secret_kind`
+  probes a glob with key and `credentials` names (`*_key`, `deploy_ke?`,
+  `credential?.json`); `glob_aimed` keeps `cat *` and `cat *.txt` ordinary.
+  The file hook does the same for Grep's `glob` (`rg --glob` picks the files
+  it reads), braces expanded, `!` exclusions skipped.
 - **Destructive git is judged in command position** [T-41]. `git_scan`
   tokenizes like the shell (quotes, escapes, heredocs, `$(…)`), follows
   wrappers, `sh -c`, `eval` and `find -exec`, and judges each simple

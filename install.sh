@@ -355,6 +355,7 @@ do_install() {
     done
     make_dir "$HOOK_DIR/bin"
     put_file "$REPO_ROOT/bin/claude-guarded" "$HOOK_DIR/bin/claude-guarded" 755
+    put_file "$REPO_ROOT/bin/claude-guarded-e2e" "$HOOK_DIR/bin/claude-guarded-e2e" 755
     put_file "$REPO_ROOT/share/config.example" "$HOOK_DIR/config.example" 644
     put_text "$(system_conf)" "$HOOK_DIR/system.conf"
     put_text "$TRUSTED_PATH" "$HOOK_DIR/hook-path"
@@ -445,8 +446,10 @@ do_check() {
         managed-settings.json CLAUDE.md "$STATE_NAME"; do
         case "$f" in managed-settings.json | CLAUDE.md | "$STATE_NAME") check_owner "$DEST/$f" ;; *) check_owner "$HOOK_DIR/$f" ;; esac
     done
-    cmp -s "$REPO_ROOT/bin/claude-guarded" "$HOOK_DIR/bin/claude-guarded" ||
-        problem "$HOOK_DIR/bin/claude-guarded differs from the repo copy (reinstall)"
+    for f in claude-guarded claude-guarded-e2e; do
+        check_owner "$HOOK_DIR/bin/$f"
+        cmp -s "$REPO_ROOT/bin/$f" "$HOOK_DIR/bin/$f" || problem "$HOOK_DIR/bin/$f differs from the repo copy (reinstall)"
+    done
     cmp -s "$REPO_ROOT/share/config.example" "$HOOK_DIR/config.example" ||
         problem "$HOOK_DIR/config.example differs from share/config.example (reinstall)"
     grep -Evq '^[[:space:]]*(#.*)?$|^setting\.(git_readonly=true|git_hardening=true|network=none)$' "$HOOK_DIR/system.conf" 2>/dev/null &&
@@ -552,6 +555,13 @@ readonly_claude_entries() (
     done
     return 0
 )
+# A directory the launcher accepts as mount.tool.
+tool_home_ok() (
+    # shellcheck source=bin/claude-guarded
+    source "$LAUNCHER_SRC"
+    dir="$(canonical "$1")"
+    ! protected_source "$dir" && ! persistence_fixed "$dir" dir
+)
 under_home() { [[ "$1" == "$HOME_REAL/"* ]]; }
 # shellcheck disable=SC2088 # a literal ~ for the config file
 tilde() { if under_home "$1"; then printf '~/%s' "${1#"$HOME_REAL"/}"; else printf '%s' "$1"; fi; }
@@ -574,11 +584,48 @@ install_root() {
 # auto.conf on stdout: settings derived from this shell and ~/.claude.json.
 detect_auto_conf() {
     local d real link target root name joined entry kept=""
-    local -a entries=() path_out=() ro=() names=() skipped=() ro_entries=()
+    local -a entries=() path_out=() ro=() names=() skipped=() ro_entries=() tools=()
     local -A seen_ro=() seen_path=() seen_name=()
     # The launcher's default mounts are not repeated.
     seen_ro["$HOME_REAL/.local/bin"]=1
     seen_ro["$HOME_REAL/.local/share/claude"]=1
+
+    # Toolchain homes, as this shell names them: Cargo's, Go's and Bun's (one
+    # that exists, or whose tool is installed and will make it), and pnpm's
+    # store. Read-write in the sandbox, so downloads and build caches stay in
+    # the toolbox. A directory that looks like nothing a toolchain made (a
+    # GOPATH pointed at ~/Documents) is left out.
+    local spec tool gopath="${GOPATH:-}"
+    gopath="${gopath%%:*}"
+    for spec in "cargo:${CARGO_HOME:-$HOME_REAL/.cargo}" "go:${gopath:-$HOME_REAL/go}" \
+        "bun:${BUN_INSTALL:-$HOME_REAL/.bun}" "pnpm:${PNPM_HOME:-$HOME_REAL/.local/share/pnpm}/store"; do
+        tool="${spec%%:*}"
+        d="${spec#*:}"
+        [[ "$d" == /* ]] || continue
+        d="$(realpath -m "$d")"
+        under_home "$d" || continue
+        if [ -d "$d" ]; then
+            [ -z "$(ls -A "$d")" ] || [ -d "$d/bin" ] || [ -d "$d/pkg" ] || [ -d "$d/registry" ] ||
+                [ -d "$d/install" ] || [ "$tool" = pnpm ] || {
+                skipped+=("$(tilde "$d") for $tool (does not look like its home)")
+                continue
+            }
+        else
+            [ "$tool" != pnpm ] && command -v "$tool" >/dev/null 2>&1 || continue
+        fi
+        if ! tool_home_ok "$d"; then
+            skipped+=("$(tilde "$d") for $tool (protected location)")
+            continue
+        fi
+        tools+=("$d")
+    done
+    in_tool_home() {
+        local t
+        for t in "${tools[@]}"; do
+            [ "$1" = "$t" ] || [[ "$1" == "$t/"* ]] && return 0
+        done
+        return 1
+    }
 
     # PATH: system directories stay (the root is there read-only), home
     # directories are mounted read-only, anything hidden in the sandbox is
@@ -595,6 +642,8 @@ detect_auto_conf() {
                 continue
             fi
             path_out+=("$(tilde "$real")")
+            # A toolchain home brings its own bin/ (mount.tool below).
+            in_tool_home "$real" && continue
             [ -z "${seen_ro[$real]:-}" ] && ro+=("$real") && seen_ro[$real]=1
             # Links out of the directory: mount the tool roots they need.
             for link in "$real"/*; do
@@ -602,6 +651,7 @@ detect_auto_conf() {
                 target="$(realpath -m "$link")"
                 [ -e "$target" ] && under_home "$target" || continue
                 [[ "$target" == "$real"/* ]] && continue
+                in_tool_home "$target" && continue
                 root="$(install_root "$target")"
                 [ -n "${seen_ro[$root]:-}" ] && continue
                 seen_ro[$root]=1
@@ -656,6 +706,10 @@ detect_auto_conf() {
             printf 'mount.ro=%s\n' "$(tilde "$d")"
         done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
     fi
+    printf '\n# Toolchain homes: read-write, so downloads and build caches stay in the\n'
+    printf '# toolbox. Their program directories (bin) are read-only: install tools\n'
+    printf '# there yourself, outside the session.\n'
+    for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
     printf '\n# Variables passed by name from the shell that starts claude-guarded\n'
     printf '# (~/.claude.json references, exported *_API_KEY/_TOKEN, ANTHROPIC_*,\n'
     printf '# CLAUDE_CODE_*). Values are read at each launch, never stored here.\n'
@@ -683,6 +737,17 @@ detect_auto_conf() {
     return 0
 }
 
+# The lines of log $2 matching $1, indented, on stderr; its last five lines
+# when none does, so a failure is never reported without its reason. (A
+# `grep | sed || tail` never reaches tail: the pipeline's status is sed's.)
+show_log_problems() {
+    if grep -qE "$1" "$2"; then
+        grep -E "$1" "$2" | sed 's/^/    /' >&2
+    else
+        tail -n 5 "$2" | sed 's/^/    /' >&2
+    fi
+}
+
 # Run the user's launcher (the staged tree through the test seam).
 run_launcher() {
     if [ "$STAGING" = true ]; then
@@ -702,6 +767,15 @@ do_user() {
     HOST_HOME_REAL="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)"
     [ -n "$HOST_HOME_REAL" ] && HOST_HOME_REAL="$(realpath -m "$HOST_HOME_REAL")"
 
+    if [ "$REMOVE" = true ] && [ "$DRY_RUN" = true ]; then
+        # --dry-run writes nothing, --remove included: say what would go.
+        if [ -L "$link" ] && [[ "$(readlink "$link")" == */bin/claude-guarded ]]; then
+            print_info "dry run: would remove $link"
+        fi
+        [ -e "$USER_CONFIG_DIR/auto.conf" ] && print_info "dry run: would remove $USER_CONFIG_DIR/auto.conf"
+        print_info "dry run: nothing removed; $USER_CONFIG_DIR/config and env would stay"
+        return 0
+    fi
     if [ "$REMOVE" = true ]; then
         if [ -L "$link" ] && [[ "$(readlink "$link")" == */bin/claude-guarded ]]; then
             rm -f "$link"
@@ -736,7 +810,7 @@ do_user() {
     detect_auto_conf >"$tmp"
     chmod 600 "$tmp"
     mv -f "$tmp" "$USER_CONFIG_DIR/auto.conf"
-    print_info "Detected: $(grep -c '^mount.ro=' "$USER_CONFIG_DIR/auto.conf") read-only mounts, $(grep -c '^env.pass=' "$USER_CONFIG_DIR/auto.conf") variables ($USER_CONFIG_DIR/auto.conf)"
+    print_info "Detected: $(grep -c '^mount.ro=' "$USER_CONFIG_DIR/auto.conf") read-only mounts, $(grep -c '^mount.tool=' "$USER_CONFIG_DIR/auto.conf") toolchain homes, $(grep -c '^env.pass=' "$USER_CONFIG_DIR/auto.conf") variables ($USER_CONFIG_DIR/auto.conf)"
     if [ ! -f "$USER_CONFIG_DIR/config" ]; then
         install -m 0600 "$HOOK_DIR/config.example" "$USER_CONFIG_DIR/config"
         print_info "Config written: $USER_CONFIG_DIR/config"
@@ -778,12 +852,12 @@ do_user() {
                 print_success "Verified: Claude Code ${version%% *} starts in the sandbox with the guard"
             else
                 print_warning "claude-guarded could not start Claude Code:"
-                grep -E 'ERROR|WARNING' "$log" | sed 's/^/    /' >&2 || tail -n 5 "$log" >&2
+                show_log_problems 'ERROR|WARNING' "$log"
             fi
         fi
     else
         print_error "claude-guarded --check failed:"
-        grep -E 'ERROR|WARNING' "$log" | sed 's/^/    /' >&2 || tail -n 5 "$log" >&2
+        show_log_problems 'ERROR|WARNING|FAIL' "$log"
         rm -f "$log"
         rmdir "$verify" 2>/dev/null || true
         exit 1

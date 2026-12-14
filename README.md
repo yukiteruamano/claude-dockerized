@@ -23,8 +23,8 @@ in Claude Code's managed scope:
   pypi, docker, gh, kube, gcloud, aws, netrc), shell history, Claude's own
   credentials, GnuPG private keys, the desktop keyring, `pass`, browser
   profiles, environment dumps, `/proc/*/environ`, cloud metadata endpoints.
-- Destruction: `rm -rf` of `/`, the home or the project, `mkfs`, `dd` to
-  devices, `shutdown`, recursive `chmod`/`chown` of system paths.
+- Destruction: `rm -rf /` (and `find / -delete`), `mkfs`, `dd` onto a
+  device, `shutdown`, recursive `chmod`/`chown` of system paths, fork bombs.
 - Destructive git (git hardening): `git clean -f` (deletes untracked and
   ignored files, `.env` included), `git reset --hard` and forced, mirroring,
   pruning or deleting pushes, in any spelling (`git -C`, wrappers, `sh -c`,
@@ -38,7 +38,42 @@ in Claude Code's managed scope:
 - Exfiltration patterns from the vendored rules (uploads, reverse shells,
   DNS exfiltration, encoded payloads) and Docker escapes.
 - File tools writing outside the project, `/tmp/claude`, the session
-  scratchpad, plan files and auto memory.
+  scratchpad, plan files and auto memory, or into `.git` (any mode).
+
+**Asked about** (destructive actions; refused in `strict`): a recursive
+delete of the project, the home, a parent of either or anything outside the
+project and the scratch dirs (`rm -rf ~`, `rm -rf .`, `find ~ -delete`,
+`cd ~ && rm -rf *`), `git checkout -f`/`-- .`, `git restore .`, `git stash
+clear`, `git branch -D`, `git reflog expire`, `git gc --prune=now`,
+`git update-ref -d`, `git filter-branch`, `git rm -r .`, `shred`, `mv … /dev/null`,
+a `chmod -R 000`, overwriting an existing `.env` (shell or Write tool), and
+interpreter code that deletes the home or the working directory. Deleting
+named paths inside the project (`rm -rf node_modules dist`) is ordinary work.
+
+**Judged by what runs, not by words** (since bash hook v17, ported from
+pi-dockerized's guard 15): the backstops read the command as the shell
+splits it (quotes, heredocs, `$(…)`, `sh -c`, wrappers) and judge the program
+a command runs and the files it names. `grep -rn primary_key db/`,
+`cat src/credentials.ts`, `cat src/shutdown.ts`, `which sudo`, `grep -rn
+'.env' src`, `cp .env.example .env`, `echo PORT=3000 >> .env`, `ls -la .env*`,
+`declare -x NODE_ENV=test`, `dd if=a of=b.img`, the project's own `.npmrc`
+and dotenv templates (`.sample`, `.template`, `.dist`, `.defaults`, `.envrc`)
+pass; `cat .env`, `source .env`, `cat deploy_key`, `ls *.pem | xargs cat`,
+`cat ~/.npmrc` stay refused. `strict` keeps the vendored word rules (naming
+the privilege tool anywhere is refused there). The corpus of everyday and
+hostile calls is `tests/fixtures/everyday-corpus.json`.
+
+Since bash hook v18 and file hook v12 (pi-dockerized's guard 16): a `#`
+comment hides nothing on the lines after it, a here-document's delimiter is
+read whole (`'EOF'X`) and an unquoted one's body still runs its `$(…)`;
+`$'\U…'`/`$'\c…'` strings are decoded, `$1`, `$@` and `$()` inside a word
+split no name; `trap`, `coproc`, `. /dev/stdin <<<`, `ash`, `irb` and `R`
+count as running code; a file read through `<`, a glob that can only name a
+key (`*_key`, `deploy_ke?`, `credential?.json`) and `bat`/`zcat`/`jq`/`yq`
+count as reads; path spellings (`//`, `/./`, `x/..`, `~user`, `${HOME:-…}`)
+are normalized before the path rules. Grep's `glob` is checked for secrets
+(`.env*`, `*_key`, `id_*`), and the file tools also judge a path with a
+leading `@` or as a `file://` URL.
 
 Remote flows (git over SSH, registries, remote MCP, APIs) stay allowed;
 a plain `git push` asks for confirmation. Git hardening is pinned by
@@ -92,7 +127,7 @@ hooks.
 | `/opt/claude-guard/hook-path` | `/usr/bin:/bin`: the only PATH the hooks use |
 | `/opt/claude-guard/policy-mode` | the policy mode |
 | `/opt/claude-guard/homes` | the homes the file hook protects |
-| `/opt/claude-guard/bin/claude-guarded` | the sandbox launcher (see [Sandboxed sessions](#sandboxed-sessions-claude-guarded)) |
+| `/opt/claude-guard/bin/claude-guarded`, `claude-guarded-e2e` | the sandbox launcher (see [Sandboxed sessions](#sandboxed-sessions-claude-guarded)) and its end-to-end check |
 | `/opt/claude-guard/system.conf`, `config.example` | the launcher's install-wide floors and the user config template |
 | `/opt/claude-guard/manifest.sha256`, `managed.sha256` | hashes of the install, checked by the launcher before every start |
 | `/etc/claude-code/managed-settings.json` | Managed policy rendered from `config/managed-settings.json` by `lib/render-managed-settings.js`; wires the hooks in `/opt/claude-guard` |
@@ -134,8 +169,9 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 | Protection | How |
 |---|---|
 | Guard integrity | before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by `install.sh`, hook self-test (exit 5 on any failure) |
-| Clean environment | rebuilt from nothing: terminal/locale variables, the `env.pass` names and the env file only |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm` and Claude Code's runtime state |
+| End-to-end check | inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy Claude Code reads wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it (exit 5 on failure); a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
+| Clean environment | rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and the toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows; the toolbox's time zone by name |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm`, `~/.cache` (Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden), the toolchain homes (`mount.tool`: their `bin/` read-only, token files masked) and Claude Code's runtime state |
 | Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session) |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; post-session check of hooks and risky config |
 | No privileges | `no_new_privs`, all capabilities dropped, own PID/IPC/UTS namespaces |
@@ -150,13 +186,16 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
   `setting.git_readonly`, `setting.git_hardening`, `setting.network` (`host|none`), `setting.ssh_agent`,
   `setting.gpg_agent`, `setting.autoupdate`, `setting.env_file`, `setting.path`,
   `setting.autodetect`; repeatable: `env.pass`, `mount.ro`, `mount.rw`,
-  `agent.rw`, `agent.tmp`, `hide`.
+  `mount.tool`, `agent.rw`, `agent.tmp`, `hide` (also inside a mount).
 - `env` (0600): the session's secrets, one `KEY=VALUE` per line (`export
   KEY=VALUE` and one pair of surrounding quotes accepted, nothing expanded).
   They are exported only into the sandbox, never on a command line.
 - `auto.conf` (rewritten by every `install.sh user`): the PATH directories
   under the home (mounted read-only) and the tool roots their links point
-  into, the variables `~/.claude.json` references (`${VAR}`,
+  into, the toolchain homes (`mount.tool`: Cargo's, Go's, Bun's, the pnpm
+  store; read-write so downloads persist, their `bin/` read-only: `cargo
+  install`, `go install`, `bun add -g` are done outside the session), the
+  variables `~/.claude.json` references (`${VAR}`,
   `${VAR:-default}`) and the exported `*_API_KEY`/`*_API_TOKEN`,
   `ANTHROPIC_*`, `CLAUDE_CODE_*` ones, passed **by name**: values are read
   from the shell that starts `claude-guarded`, never stored.
@@ -165,8 +204,9 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 # ~/.config/claude-guard/config
 env.pass=GITHUB_TOKEN          # from the starting shell, by name
 setting.security_policy=strict # stricter than the installed mode
-mount.ro=~/.cargo/bin
-mount.rw=~/.cache/uv
+mount.ro=~/.local/share/uv
+mount.tool=~/go                # toolchain home: writable, its bin/ read-only
+hide=~/.cache/private
 
 # ~/.config/claude-guard/env (chmod 600)
 ANTHROPIC_API_KEY=sk-ant-...
@@ -231,7 +271,8 @@ Checked against Claude Code 2.1.346 in a toolbox:
 | `git clean -f`, `git reset --hard`, `git push --force` (and `--force-with-lease`, `--mirror`, `--delete`, `--prune`, `+ref`, `:ref`) | refused (git hardening): run them yourself; `--dry-run`/`-n` works |
 | Writing user-scope settings, skills, agents, commands or `~/.claude/CLAUDE.md` from a session | refused on purpose (they change later sessions): edit them yourself, or use the project scope (`<project>/.claude/…`) with the file tools |
 | Plugin, user and project hooks (output styles, `hookify`, …) | off by default (`allowManagedHooksOnly`); `--allow-user-hooks` turns them on, and then a hook written into a project's `.claude/settings.json` runs unchecked in the next session |
-| A Bash command whose text mentions a secret name, `.env` or the root privilege tool (also in a heredoc or commit message) | refused: write such files with the Write tool, whose content is not inspected |
+| A Bash command that names a secret, `.env` or the root privilege tool only as text (a commit message, a heredoc body written to a file, a grep pattern, `echo`) | allowed in balanced/none (the program that runs is judged); refused in strict, whose vendored rules match words anywhere |
+| `rm -rf ~`, `rm -rf .`, `git checkout -- .`, `git stash clear`, `git branch -D`, overwriting an existing `.env` | asked about (destructive actions); refused in strict |
 | D-Bus from Bash (`notify-send`, `gdbus`, `xdg-open` through the portal, keyring-backed `gh`/git credential helpers) | off by default: in a toolbox the session bus is the host's, and Flatpak's `HostCommand` on it runs any command on the host. `--allow-dbus` turns it back on (the hook still refuses the Flatpak, systemd and secret-service interfaces by name) |
 | Grep/Glob over a home | the project and deeper directories (another checkout, `~/GIT/<repo>`) work; the home itself, its direct children (`~/GIT`, `~/Documents`), its dot dirs, `/run/host` and `/run/user` are refused (a recursive search reads every `.env` below them) |
 | Plan files and auto memory | only in the session's own `$HOME` (the toolbox home) and only for the current project: the real home's `~/.claude` is loaded by unguarded host sessions |
@@ -244,8 +285,8 @@ The bash hook adds about 0.2 s per Bash call; the file hook about 15 ms.
   file or reading a secret through a computed path can get past text
   patterns.
 - Toolbox images grant passwordless privilege escalation. The guard denies
-  the word in any command, but a script that builds it at runtime is not text
-  the guard sees. Require a password for it (from the host:
+  running the privilege tool (in strict, naming it anywhere), but a script
+  that builds the name at runtime is not text the guard sees. Require a password for it (from the host:
   `podman exec -u root <toolbox> …` to edit `/etc/sudoers.d/`).
 - Start sessions with `claude-guarded` for an OS-level limit on what the
   whole session sees and writes, or enable Claude Code's native sandbox
@@ -268,7 +309,7 @@ The bash hook adds about 0.2 s per Bash call; the file hook about 15 ms.
 ```bash
 bash tests/run-all.sh                 # every suite (Node.js 22+)
 CLAUDE_GUARD_TEST_SANDBOX=1 bash tests/claude-guarded.test.sh   # + checks inside a real sandbox
-uvx --from shellcheck-py shellcheck -x -S warning install.sh bin/claude-guarded lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
+uvx --from shellcheck-py shellcheck -x -S warning install.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/GUARD-RULES.md](docs/GUARD-RULES.md)

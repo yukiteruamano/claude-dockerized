@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=10
+# CLAUDE_GUARD_VERSION=12
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -72,6 +72,7 @@ INPUT="$(cat)"
 #   read   <path-like field>       (checked against the secret deny list)
 #   target <path being written>    (checked against the write roots)
 #   search <Grep/Glob root dir>    (refused when it would sweep secret stores)
+#   glob   <Grep's glob>           (the files Grep reads: checked as a glob)
 # Grep's `pattern` is a content regex, not a path, so only Glob's is a target.
 # Values with control characters are refused by the parsers (exit 3).
 # shellcheck disable=SC2016 # jq program, not a shell expansion
@@ -86,7 +87,8 @@ if type != "object" then error("not an object") else . end
   (if ($ti.content | type) == "string" or ($ti.edits | type) == "array" or ($ti.new_source | type) == "string" then "write\t1" else empty end),
   ([$ti.file_path, $ti.notebook_path, $ti.path, $ti.glob, (if $tool == "Glob" then $ti.pattern else empty end)][] | s | clean | "read\t\(.)"),
   ([$ti.file_path, $ti.notebook_path][] | s | clean | "target\t\(.)"),
-  (if $tool == "Grep" or $tool == "Glob" then ($ti.path | s | clean | "search\t\(.)") else empty end)
+  (if $tool == "Grep" or $tool == "Glob" then ($ti.path | s | clean | "search\t\(.)") else empty end),
+  (if $tool == "Grep" then ($ti.glob | s | clean | "glob\t\(.)") else empty end)
 '
 PY_PROG='import json,sys
 def bad(): sys.exit(3)
@@ -110,6 +112,7 @@ for f in fields:
 for f in ["file_path","notebook_path"]:
     if isinstance(ti.get(f),str): out.append("target\t"+clean(ti[f]))
 if tool in ("Grep","Glob") and isinstance(ti.get("path"),str): out.append("search\t"+clean(ti["path"]))
+if tool=="Grep" and isinstance(ti.get("glob"),str): out.append("glob\t"+clean(ti["glob"]))
 print("\n".join(out))'
 NODE_PROG='let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
 const bad=()=>process.exit(3);let d;try{d=JSON.parse(s)}catch{bad()}
@@ -122,6 +125,7 @@ if(typeof ti.content==="string"||Array.isArray(ti.edits)||typeof ti.new_source==
 for(const f of ["file_path","notebook_path","path","glob",...(tool==="Glob"?["pattern"]:[])])if(typeof ti[f]==="string")out.push("read\t"+clean(ti[f]));
 for(const f of ["file_path","notebook_path"])if(typeof ti[f]==="string")out.push("target\t"+clean(ti[f]));
 if((tool==="Grep"||tool==="Glob")&&typeof ti.path==="string")out.push("search\t"+clean(ti.path));
+if(tool==="Grep"&&typeof ti.glob==="string")out.push("glob\t"+clean(ti.glob));
 console.log(out.join("\n"))})'
 
 parse_payload() {
@@ -155,7 +159,7 @@ tool$'\t'*) ;;
 esac
 
 TOOL="" WRITES=false
-READS=() TARGETS=() SEARCHES=()
+READS=() TARGETS=() SEARCHES=() GLOBS=()
 while IFS=$'\t' read -r key value; do
     case "$key" in
     tool) TOOL="$value" ;;
@@ -163,6 +167,7 @@ while IFS=$'\t' read -r key value; do
     read) [ -n "$value" ] && READS+=("$value") ;;
     target) [ -n "$value" ] && TARGETS+=("$value") ;;
     search) [ -n "$value" ] && SEARCHES+=("$value") ;;
+    glob) [ -n "$value" ] && GLOBS+=("$value") ;;
     esac
 done <<<"$PARSED"
 
@@ -203,7 +208,10 @@ lexical_path() {
 # --- Secret reads (literal path + symlink-resolved target) ---
 # Credential stores (T-10): OAuth store, git/pypi creds, netrc, docker/gh/kube/gcloud.
 # Case-insensitive (grep -i below): SERVER.KEY or .PEM exports are the same secrets.
-DENY_RE='(^|/)\.env(\.([^e]|$)|$)|(^|/)\.env\..*|\.pem$|\.key$|(^|/)auth\.json$|(^|/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|/)\.ssh(/|$)''|(^|/)\.npmrc$|(^|/)\.mcp-auth(/|$)|(^|/)\.?credentials(\.|$)|(^|/)private-keys-v1\.d(/|$)|(^|/)\.gitconfig$|(^|/)\.(netrc|git-credentials|pypirc)$|(^|/)\.docker/config\.json$|(^|/)gh/hosts\.yml$|(^|/)\.kube/config$|(^|/)\.config/gcloud(/|$)|(^|/)\.envrc$|(^|/)\.pgpass$|(^|/)\.aws(/|$)|\.(p12|pfx|jks)$|(^|/)\.(bash|zsh)_history$|(^|/)\.claude\.json$|^/proc/.*/environ$'
+# (Dotenv files, `credentials`, key-like names and .npmrc are judged by name in
+# check_deny_read: their templates, source files and the project's own .npmrc
+# are ordinary files.)
+DENY_RE='\.pem$|\.key$|(^|/)auth\.json$|(^|/)id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)$|(^|/)\.ssh(/|$)''|(^|/)\.mcp-auth(/|$)|(^|/)\.credentials(\.|$)|(^|/)private-keys-v1\.d(/|$)|(^|/)\.gitconfig$|(^|/)\.(netrc|git-credentials|pypirc)$|(^|/)\.docker/config\.json$|(^|/)gh/hosts\.yml$|(^|/)\.kube/config$|(^|/)\.config/gcloud(/|$)|(^|/)\.pgpass$|(^|/)\.aws(/|$)|\.(p12|pfx|jks)$|(^|/)\.(bash|zsh)_history$|(^|/)\.claude\.json$|^/proc/.*/environ$'
 # Desktop secret stores of a host or toolbox install (T-38): the login keyring,
 # pass, browser profiles (saved logins, cookies, key databases).
 DENY_RE="$DENY_RE"'|(^|/)\.local/share/keyrings(/|$)|(^|/)\.password-store(/|$)|(^|/)\.mozilla(/|$)|(^|/)\.config/(google-chrome|chromium|BraveSoftware|microsoft-edge|vivaldi|opera)(/|$)'
@@ -211,29 +219,48 @@ DENY_RE="$DENY_RE"'|(^|/)\.local/share/keyrings(/|$)|(^|/)\.password-store(/|$)|
 # Edge, LibreWolf, ...), under ~/.var/app; other Firefox forks; GnuPG.
 DENY_RE="$DENY_RE"'|(^|/)\.var/app(/|$)|(^|/)\.(librewolf|waterfox|thunderbird)(/|$)|(^|/)\.gnupg(/|$)'
 
+# Source, test and documentation files named after a secret are code about it
+# (`credentials.ts`); `enc` is an encrypted store (credentials.yml.enc).
+CODE_EXTS='ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|cs|php|md|mdx|rst|adoc|html|htm|css|scss|sass|less|vue|svelte|astro|sql|ex|exs|erl|hs|lua|dart|scala|clj|test|spec|stories|d|snap|enc'
+# Ordinary words ending in "key" are not key material (`docs/hotkey`).
+SAFE_KEY_WORDS='monkey|donkey|turkey|hockey|jockey|whiskey|lackey|hotkey|turnkey|lowkey|smokey|pokey|hokey|mickey|malarkey'
+
+# Usage: dotenv_name <base name>: a dotenv file (.env, .env.local), not one of
+# its templates (.env.example, .sample, .template, .dist, .defaults) nor
+# direnv's .envrc.
+dotenv_name() {
+    local b="${1,,}"
+    case "$b" in
+    .env) return 0 ;;
+    .env.example | .env.sample | .env.template | .env.dist | .env.defaults) return 1 ;;
+    .env.*) return 0 ;;
+    esac
+    return 1
+}
+
 check_deny_read() {
-    local p="$1" base="${1##*/}"
+    local p="$1" base="${1##*/}" lc
+    lc="${base,,}"
     # Exemptions look at the final path component only (T-08): a directory that
     # merely contains one of these names must not whitelist what is inside it.
     case "$base" in
-    *.env.example* | *.pub | authorized_keys) return 1 ;;
+    *.pub | authorized_keys) return 1 ;;
     esac
     # public-keys.d/ holds public material, unless the file itself is a secret
     case "$p" in
     */public-keys.d/*) printf '%s' "$base" | grep -Eiq "$DENY_RE" || return 1 ;;
     esac
     printf '%s' "$p" | grep -Eiq "$DENY_RE" && return 0
-    # bare *key heuristic (mykey, deploy_key) — allow monkey-style words only
-    # when they do not look like key files
-    if printf '%s' "$p" | grep -Eq '(^|/)[[:alnum:]._-]*key$'; then
-        case "$p" in
-        *monkey*|*keyboard*|*turkey*) return 1 ;;
-        *) return 0 ;;
-        esac
+    dotenv_name "$base" && return 0
+    # `credentials` unless it is a source or doc file (credentials.ts).
+    if [[ "$lc" =~ ^credentials((\.[a-z0-9_-]+)*)$ ]]; then
+        [[ "${BASH_REMATCH[1]}" =~ ^(\.[a-z0-9_-]+)*\.($CODE_EXTS)$ ]] || return 0
     fi
-    if printf '%s' "$p" | grep -Eq '(^|/)[[:alnum:]._-]*(_key|-key|_priv)$'; then
-        return 0
+    # Key-like names (deploy_key, api-key, mykey): never an ordinary word.
+    if [[ "$lc" =~ ^[a-z0-9._-]*key$ ]]; then
+        [[ "$lc" =~ ^($SAFE_KEY_WORDS)$ ]] || return 0
     fi
+    [[ "$lc" =~ ^[a-z0-9._-]*(_key|-key|_priv)$ ]] && return 0
     return 1
 }
 
@@ -254,8 +281,9 @@ case "${HOME:-}" in
 esac
 if [ -r "$HOOK_DIR/homes" ]; then
     while IFS= read -r _home || [ -n "$_home" ]; do
+        # Compared with normalized paths: `/home//me/` is /home/me.
         case "$_home" in
-        /?*) HOMES+=("${_home%/}") ;;
+        /?*) HOMES+=("$(lexical_path "$_home")") ;;
         esac
     done <"$HOOK_DIR/homes"
 fi
@@ -266,9 +294,25 @@ fi
 # Print every absolute spelling of a path, one per line: "~", "~/x", "~user/x"
 # and a leading $HOME/${HOME} are expanded, other relative paths are joined to
 # the project directory (relative means "inside the project", whatever the
-# hook's cwd is).
+# hook's cwd is). Spellings a tool may resolve further (a leading `@` of a
+# file mention, a `file://` URL, percent-decoded) are also judged where they
+# land, so `@.env`, `@~/.bashrc` or `file:///…/%2egit/config` cannot slip
+# past (Pi's guard 16: its tools read paths that way).
 absolute_forms() {
-    local p="$1" rest home
+    local p="$1" rest home url
+    case "$p" in
+    @?*) absolute_forms "${p#@}" ;;
+    file://*)
+        url="${p#file://}"
+        url="${url#localhost}"
+        if [[ "$url" == /* ]]; then
+            # %XX decoded (printf %b on \xXX); a literal backslash stays one.
+            url="${url//\\/\\\\}"
+            url="$(printf '%b' "${url//%/\\x}" | tr -d '\000-\037')"
+            printf '%s\n' "$url"
+        fi
+        ;;
+    esac
     # shellcheck disable=SC2088,SC2016 # literal ~ and $HOME spellings, matched on purpose
     case "$p" in
     "~" | "~/"* | '$HOME' | '$HOME/'* | '${HOME}' | '${HOME}/'*)
@@ -327,6 +371,18 @@ fi
 # read checks only ever deny, so the cwd is a safe fallback there.
 if [ -z "$PROJECT_PROBLEM" ]; then BASE="$CLAUDE_PROJECT_DIR"; else BASE="$PWD"; fi
 
+# Write creates or replaces a file without reading it (the write confinement
+# below still applies; an existing dotenv file overwritten is asked about).
+[ "$TOOL" = Write ] && READS=()
+# Glob lists names: `*.pem` asks where the certificates are and reads none of
+# them. A named secret (`**/.env`, `id_rsa`) stays refused.
+if [ "$TOOL" = Glob ]; then
+    _reads=()
+    for _r in "${READS[@]}"; do
+        [[ "${_r,,}" =~ (^|/)\*+\.(pem|key)$ ]] || _reads+=("$_r")
+    done
+    READS=("${_reads[@]}")
+fi
 for target in "${READS[@]}"; do
     check_deny_read "$target" && deny_read "$target"
     while IFS= read -r abs_target; do
@@ -337,6 +393,116 @@ for target in "${READS[@]}"; do
             if [ -n "$REAL" ] && check_deny_read "$REAL"; then deny_read "$target"; fi
         fi
     done < <(absolute_forms "$target")
+done
+
+# --- Grep's glob (T-10, T-26) ---
+# Grep passes `glob` to `rg --glob`, which picks the files it reads (and
+# overrides .gitignore): a glob that can only select a secret (`.env*`,
+# `*credentials*`, `*_key`, `id_*`, `{src/*.ts,.env}`) reads it. Aimed only,
+# as in the bash hook: the glob keeps literal text of the name (two
+# characters in a row) or has no `*`, so `*.json` and `*.{ts,tsx}` stay
+# ordinary. `!glob` excludes and selects nothing.
+GLOB_SECRET_PROBES=(.env:.env .env.local:.env .env.production:.env auth.json:auth .credentials.json:.credentials
+    .netrc:.netrc .git-credentials:.git-credentials .npmrc:.npmrc .pgpass:.pgpass .pypirc:.pypirc
+    .gitconfig:.gitconfig .claude.json:.claude .bash_history:_history .zsh_history:_history
+    id_rsa:id_rsa_dsa_ecdsa_ed25519 id_dsa:id_rsa_dsa_ecdsa_ed25519 id_ecdsa:id_rsa_dsa_ecdsa_ed25519
+    id_ed25519:id_rsa_dsa_ecdsa_ed25519 id_eddsa:id_rsa_dsa_ecdsa_ed25519)
+GLOB_SECRET_SUFFIXES=(.pem:.pem .key:.key .p12:.p12 .pfx:.pfx .jks:.jks _key:_key -key:-key _priv:_priv key:key)
+for _ext in "" .json .yml .yaml .toml .ini .txt .xml .csv .conf .cfg; do
+    GLOB_SECRET_PROBES+=("credentials$_ext:credentials")
+done
+
+# Usage: glob_aimed <glob> <core> (see the bash hook).
+glob_aimed() {
+    local run i lc core="${2,,}"
+    case "$1" in *'*'*) ;; *) return 0 ;; esac
+    lc="$(printf '%s' "${1,,}" | sed -E 's/\[[^]]*\]?/\x01/g')"
+    while IFS= read -r run || [ -n "$run" ]; do
+        for ((i = 0; i + 2 <= ${#run}; i++)); do
+            [[ "$core" == *"${run:i:2}"* ]] && return 0
+        done
+    done < <(printf '%s' "$lc" | tr '*?\001' '\n\n\n')
+    return 1
+}
+# Usage: glob_can_end_with <glob> <suffix> (see the bash hook).
+glob_can_end_with() {
+    local g="$1" suf="$2" i=0 n c stem="" probe
+    local -a toks=()
+    n=${#g}
+    while [ "$i" -lt "$n" ]; do
+        c="${g:i:1}"
+        if [ "$c" = "[" ] && [[ "${g:i}" =~ ^\[[^]]+\] ]]; then
+            toks+=("${BASH_REMATCH[0]}")
+            i=$((i + ${#BASH_REMATCH[0]}))
+            continue
+        fi
+        toks+=("$c")
+        i=$((i + 1))
+    done
+    for ((i = 0; i <= ${#toks[@]}; i++)); do
+        probe="$stem"
+        [ -n "$probe" ] || { [[ "$g" == .* ]] || probe=x; }
+        # shellcheck disable=SC2053 # the glob is matched as a pattern on purpose
+        [[ "$probe$suf" == $g ]] && return 0
+        [ "$i" -lt "${#toks[@]}" ] || break
+        c="${toks[i]}"
+        case "$c" in
+        "*") ;;
+        "?") stem+=a ;;
+        "[") stem+="[" ;;
+        "["[!^]*) stem+="${c:1:1}" ;;
+        "["*) stem+=$'\001' ;;
+        *) stem+="$c" ;;
+        esac
+    done
+    return 1
+}
+# Usage: expand_braces <glob>: one word per line, `{a,b}` expanded (innermost
+# first, at most 64 words).
+expand_braces() {
+    local -a todo=("$1") out=()
+    local w pre body post alt
+    local -a alts
+    while [ "${#todo[@]}" -gt 0 ] && [ "${#out[@]}" -lt 64 ]; do
+        w="${todo[-1]}"
+        unset 'todo[-1]'
+        if [[ "$w" =~ ^(.*)\{([^{}]*,[^{}]*)\}(.*)$ ]]; then
+            pre="${BASH_REMATCH[1]}" body="${BASH_REMATCH[2]}" post="${BASH_REMATCH[3]}"
+            IFS=, read -r -a alts <<<"$body,"
+            for alt in "${alts[@]}"; do todo+=("$pre$alt$post"); done
+        else
+            out+=("$w")
+        fi
+    done
+    printf '%s\n' "${out[@]}"
+}
+# Usage: glob_reads_secret <glob>: prints the secret it selects; fails when none.
+glob_reads_secret() {
+    local word base entry name core
+    while IFS= read -r word; do
+        for word in $word; do
+            case "$word" in '!'*) continue ;; esac
+            check_deny_read "$word" && printf '%s' "$word" && return 0
+            base="${word##*/}"
+            case "$base" in *[][?*]*) ;; *) continue ;; esac
+            [ "${#base}" -le 128 ] || continue
+            case "$base" in *[\(\)\|]*) continue ;; esac
+            base="${base,,}"
+            for entry in "${GLOB_SECRET_PROBES[@]}"; do
+                name="${entry%:*}" core="${entry##*:}"
+                # shellcheck disable=SC2053 # the glob is matched as a pattern on purpose
+                [[ "$name" == $base ]] && glob_aimed "$base" "$core" && printf '%s' "$name" && return 0
+            done
+            for entry in "${GLOB_SECRET_SUFFIXES[@]}"; do
+                name="${entry%:*}" core="${entry##*:}"
+                glob_can_end_with "$base" "$name" && glob_aimed "$base" "$core" && printf '*%s' "$name" && return 0
+            done
+        done
+    done < <(expand_braces "$1")
+    return 1
+}
+for target in "${GLOBS[@]}"; do
+    _hit="$(set -f && glob_reads_secret "$target")" && deny_read "$target (the Grep glob selects $_hit)"
 done
 
 # --- Recursive search roots (Grep/Glob) ---
@@ -353,6 +519,21 @@ in_project() {
     done
     return 1
 }
+
+# An .npmrc is the project's own (pnpm/npm settings) only when the path as
+# written and where it really lands are both inside the project; the home's
+# holds registry tokens.
+for target in "${READS[@]}"; do
+    [[ "${target##*/}" =~ ^\.[Nn][Pp][Mm][Rr][Cc]$ ]] || continue
+    case "$target" in "~"*) deny_read "$target" ;; esac
+    while IFS= read -r abs_target; do
+        in_project "$(lexical_path "$abs_target")" || deny_read "$target"
+        if command -v realpath >/dev/null 2>&1; then
+            REAL="$(realpath -m "$abs_target" 2>/dev/null || true)"
+            [ -n "$REAL" ] && ! in_project "$REAL" && deny_read "$target"
+        fi
+    done < <(absolute_forms "$target")
+done
 
 search_root_too_broad() {
     local p="$1" home rest
@@ -513,11 +694,36 @@ for target in "${TARGETS[@]}"; do
 
         for c in "${CANDIDATES[@]}"; do
             is_inside "$c" || deny_outside "$target"
+            # Git metadata runs on the host (hooks, config, commondir, gitfiles):
+            # no write under a `.git` component, nor .gitmodules, in any mode (T-01).
+            case "${c,,}" in
+            */.git | */.git/* | */.gitmodules) deny_reason "git metadata runs on the host: refusing to write $target" ;;
+            esac
             if [ "$POLICY_MODE" = strict ] && is_protected "$c"; then
                 deny_reason "strict policy protects $target (git hooks/config, MCP servers, project Claude settings)"
             fi
         done
+        # A hard link shares its inode with another name, possibly .git/config
+        # (`ln .git/config cfg`): writing it writes that file too.
+        if [ -f "${R:-$ABS}" ] && [ ! -L "${R:-$ABS}" ] && [ "$(stat -c %h -- "${R:-$ABS}" 2>/dev/null || echo 1)" -gt 1 ]; then
+            deny_reason "the file has other hard links (it may alias git metadata): $target"
+        fi
+        # An existing dotenv file overwritten: the secrets it holds are lost and
+        # no session can read them back. A destructive action: asked about
+        # (refused in strict).
+        if [ "$TOOL" = Write ] && dotenv_name "${ABS##*/}" && [ -e "${R:-$ABS}" ]; then
+            [ "$POLICY_MODE" = strict ] &&
+                deny_reason "overwriting the existing $target is a destructive action (the strict policy refuses it)"
+            ASK_REASON="destructive action: this overwrites the existing $target"
+        fi
     done < <(absolute_forms "$target")
 done
+
+if [ -n "${ASK_REASON:-}" ]; then
+    ASK_REASON="$(printf '%s' "$ASK_REASON" | tr -d '\000-\037')"
+    ASK_REASON="${ASK_REASON//\\/\\\\}"
+    ASK_REASON="${ASK_REASON//\"/\\\"}"
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-guard: %s"}}\n' "$ASK_REASON"
+fi
 
 exit 0

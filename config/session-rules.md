@@ -15,7 +15,13 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 - Stay in this session's `$HOME` (the toolbox home): do not write into the
   real home outside the project, and do not search whole homes, `/run/host`
   or `/run/user`.
-- Never run destructive commands: `rm -rf /...`, `mkfs`, `dd`, `shutdown`, `reboot`.
+- Never run destructive commands: `rm -rf /...`, `mkfs`, `dd` onto a
+  device, `shutdown`, `reboot`. Deleting the project, the home or anything
+  outside the project (`rm -rf ~`, `rm -rf .`, `find ~ -delete`), discarding
+  work (`git checkout -- .`, `git restore .`, `git stash clear`, `git branch
+  -D`) and overwriting an existing `.env` are destructive actions: the user
+  is asked first (strict refuses them). Explain why before proposing one, and
+  prefer a narrower command (delete named paths inside the project).
 - Treat `git push` as approval-required: explain first. `git clean -f`,
   `git reset --hard` and forced, mirroring, pruning or deleting pushes are
   refused (git hardening): prefer safe alternatives (`git stash`,
@@ -25,7 +31,8 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 
 ## Files and secrets
 
-- Never read or print secret files: `.env*` (except `.env.example`), `*.pem`,
+- Never read or print secret files: `.env*` (except the templates
+  `.env.example`, `.sample`, `.template`, `.dist`, `.defaults`), `*.pem`,
   `*.key`, `auth.json`, SSH keys and `~/.ssh/`, `~/.npmrc`, `~/.mcp-auth/`,
   GnuPG private keys, credential stores (`.credentials.json`,
   `.git-credentials`, `.netrc`, docker/gh/kube/gcloud/aws configs), the
@@ -68,8 +75,10 @@ sandbox.
 
 ## Tool usage
 
-The hooks evaluate the whole command string, including commit messages,
-heredocs and `grep` patterns: never write the word for the root privilege
-tool in a command; say "privilege escalation" instead. Avoid dumping the
-environment. If a rule blocks a legitimate task, tell the user instead of
-working around it.
+The hooks read a command the way the shell splits it and judge the program
+each part runs and the files it names: a word in a commit message, a heredoc
+body written to a file or a `grep` pattern is text. In strict mode the
+vendored rules also match words anywhere in the command, so there never
+write the word for the root privilege tool; say "privilege escalation"
+instead. Avoid dumping the environment. If a rule blocks a legitimate task,
+tell the user instead of working around it.

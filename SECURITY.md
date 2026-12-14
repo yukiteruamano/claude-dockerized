@@ -38,6 +38,14 @@ session changes).
   session scratchpad (`/tmp/claude-<uid>`), plan files and auto memory.
 - **Remote flows stay allowed** in every mode (git over SSH, registries,
   remote MCP); a plain `git push` asks for confirmation.
+- **Destructive actions are asked about.** A recursive delete of the
+  project, the home or what lies outside it, discarding git work or history,
+  shredding and overwriting an existing `.env` need the user's confirmation
+  in balanced/none and are refused in strict.
+- **Programs and files, not words.** The bash hook judges the program a
+  command runs and the files it names (quote-aware); naming a secret or a
+  dangerous program in a commit message, a heredoc or a grep pattern is text
+  (strict keeps the vendored word rules).
 - **Git hardening.** `git clean -f`, `git reset --hard` and forced,
   mirroring, pruning or deleting pushes are refused in every session and
   spelling (pinned in `/opt/claude-guard/system.conf`; relaxable to a
@@ -49,6 +57,10 @@ session changes).
   capabilities. Before every start it checks the install's ownership and
   manifests and runs a hook self-test; it never starts on a failure. The
   session policy may be stricter than the installed mode, never weaker.
+  `bwrap` and `timeout` run from the absolute paths found before the
+  session's `PATH` applies, with exactly the rebuilt environment (no
+  exported functions); `setting.path` takes absolute entries only, so the
+  project never lands on `PATH`.
 
 ## Reporting a vulnerability
 
