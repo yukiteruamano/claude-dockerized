@@ -51,9 +51,9 @@ setting.network=host
 # gpg_agent: the GnuPG agent's restricted extra socket plus the public part
 #   of user.signingkey, so commits and tags are OpenPGP-signed.
 # ssh_agent: the agent SSH_AUTH_SOCK names plus ~/.ssh/known_hosts
-#   (read-only; in a toolbox, merged with the passwd home's and shown in
-#   both homes, since ssh reads the passwd one), for pushes over SSH and
-#   gpg.format=ssh signing.
+#   (read-only, $HOME's: in a toolbox the toolbox home, never the host's;
+#   the session's passwd entry names $HOME, so ssh reads it there), for
+#   pushes over SSH and gpg.format=ssh signing.
 # The session can then sign and authenticate with your loaded keys.
 setting.gpg_agent=false
 setting.ssh_agent=false

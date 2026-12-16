@@ -461,33 +461,65 @@ check_not "T-40 a project under /tmp stays possible" lib protected_source /tmp/c
 # The host's ~/bin runs outside like the toolbox's: never read-write.
 check "T-40 the host's ~/bin is a persistence target" \
     env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; persistence_fixed "$2/bin/x"' _ "$LAUNCHER" "$TMP/hosthome"
-# A forwarded SSH agent brings known_hosts where ssh reads it: the passwd
-# home (a toolbox's $HOME is another), merged with $HOME's.
+# In a toolbox the passwd entry names the host home; ssh takes ~ from it. The
+# session's passwd database names $HOME instead (the toolbox home).
+me="$(id -un)"
 mkdir -p "$TMP/hosthome/.ssh" "$TMP/kh-state"
+printf 'root:x:0:0:root:/root:/bin/bash\n%s:x:4242:4242:Me:%s:/bin/bash\n' "$me" "$TMP/hosthome" >"$TMP/passwd.in"
+pw_bind() { # PASSWD_FILE STATE_DIR [HOME]
+    env HOME="${3:-$U}" bash -c 'source "$1"; HOST_HOME_REAL="$2"; PASSWD_FILE="$3"; STATE_DIR="$4"
+        add_passwd_bind; printf "%s\n" "${BWRAP[*]}" "ssh_home=$SSH_HOME_REAL"' \
+        _ "$LAUNCHER" "$TMP/hosthome" "$1" "$2"
+}
+out="$(pw_bind "$TMP/passwd.in" "$TMP/kh-state" 2>&1)"
+check "T-40 the session's passwd database is bound over the original" \
+    has_text "--ro-bind $TMP/kh-state/passwd $TMP/passwd.in" "$out"
+check "T-40 the session's passwd entry names \$HOME" \
+    grep -qx "$me:x:4242:4242:Me:$U:/bin/bash" "$TMP/kh-state/passwd"
+check "T-40 the other passwd entries are kept" grep -qx 'root:x:0:0:root:/root:/bin/bash' "$TMP/kh-state/passwd"
+check "T-40 ssh uses \$HOME in the sandbox" has_text "ssh_home=$U" "$out"
+# An entry the file lacks (systemd-userdb) is added from getent.
+if getent passwd "$me" >/dev/null 2>&1; then
+    printf 'root:x:0:0:root:/root:/bin/bash\n' >"$TMP/passwd.nouser"
+    pw_bind "$TMP/passwd.nouser" "$TMP/kh-state" >/dev/null 2>&1
+    check "T-40 a passwd entry from getent is added with \$HOME" \
+        grep -q "^$me:.*:$U:[^:]*\$" "$TMP/kh-state/passwd"
+fi
+rm -f "$TMP/kh-state/passwd"
+out="$(pw_bind "$TMP/passwd.in" "$TMP/kh-state" "$TMP/hosthome" 2>&1)"
+check "T-40 no passwd copy when \$HOME is the passwd home" lacks_text "--ro-bind" "$out"
+check_not "T-40 no passwd copy is written when \$HOME is the passwd home" test -e "$TMP/kh-state/passwd"
+if [ "$(id -u)" != 0 ]; then # root writes into a 0500 dir anyway
+    chmod 500 "$TMP/kh-state"
+    out="$(pw_bind "$TMP/passwd.in" "$TMP/kh-state" 2>&1)"
+    chmod 700 "$TMP/kh-state"
+    check "T-40 an unwritable state dir leaves ssh in the passwd home" has_text "ssh_home=$TMP/hosthome" "$out"
+    check "T-40 an unwritable state dir is reported" has_text "cannot write $TMP/kh-state/passwd" "$out"
+fi
+
+# A forwarded SSH agent brings $HOME's known_hosts (never the host home's)
+# where ssh reads it.
 printf 'toolbox.example ssh-ed25519 AAAAtoolbox\n' >"$U/.ssh/known_hosts"
 printf 'host.example ssh-ed25519 AAAAhost\n' >"$TMP/hosthome/.ssh/known_hosts"
-kh_binds() {
-    env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; STATE_DIR="$3"; HIDDEN_DIRS=("$2" "$HOME_REAL")
+kh_binds() { # SSH_HOME_REAL
+    env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; SSH_HOME_REAL="$3"; HIDDEN_DIRS=("$2" "$HOME_REAL")
         SSH_SOCK_SRC=/nonexistent.sock; find_known_hosts; add_agent_binds; printf "%s\n" "${BWRAP[*]}"' \
-        _ "$LAUNCHER" "$TMP/hosthome" "$TMP/kh-state"
+        _ "$LAUNCHER" "$TMP/hosthome" "$1"
 }
-out="$(kh_binds 2>&1)"
-check "T-40 known_hosts is bound into the passwd home" \
-    has_text "--ro-bind $TMP/kh-state/known_hosts $TMP/hosthome/.ssh/known_hosts" "$out"
-check "T-40 known_hosts is bound into \$HOME" \
-    has_text "--ro-bind $TMP/kh-state/known_hosts $U/.ssh/known_hosts" "$out"
-check "T-40 the bound known_hosts holds \$HOME's host keys" grep -q AAAAtoolbox "$TMP/kh-state/known_hosts"
-check "T-40 the bound known_hosts holds the passwd home's host keys" grep -q AAAAhost "$TMP/kh-state/known_hosts"
-rm -f "$TMP/hosthome/.ssh/known_hosts" "$TMP/kh-state/known_hosts"
-out="$(kh_binds 2>&1)"
-check "T-40 a single known_hosts is bound as is into the passwd home" \
+out="$(kh_binds "$U" 2>&1)"
+check "T-40 \$HOME's known_hosts is bound into \$HOME" \
+    has_text "--ro-bind $U/.ssh/known_hosts $U/.ssh/known_hosts" "$out"
+check "T-40 the host home's known_hosts is not read" lacks_text "$TMP/hosthome/.ssh" "$out"
+out="$(kh_binds "$TMP/hosthome" 2>&1)"
+check "T-40 without the passwd copy, \$HOME's known_hosts also goes into the passwd home" \
     has_text "--ro-bind $U/.ssh/known_hosts $TMP/hosthome/.ssh/known_hosts" "$out"
-check_not "T-40 a single known_hosts needs no merged copy" test -e "$TMP/kh-state/known_hosts"
-out="$(env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; HIDDEN_DIRS=("$HOME_REAL")
+out="$(env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; SSH_HOME_REAL="$2"; HIDDEN_DIRS=("$HOME_REAL")
     SSH_SOCK_SRC=/nonexistent.sock; find_known_hosts; add_agent_binds; printf "%s\n" "${BWRAP[*]}"' \
     _ "$LAUNCHER" "$TMP/hosthome" 2>&1)"
 check "T-40 known_hosts goes only into a hidden home" lacks_text "$TMP/hosthome/.ssh" "$out"
-rm -f "$U/.ssh/known_hosts"
+rm -f "$U/.ssh/known_hosts" "$TMP/hosthome/.ssh/known_hosts"
+out="$(kh_binds "$U" 2>&1)"
+check "T-40 no known_hosts in \$HOME, none bound" lacks_text "known_hosts" "$out"
 
 # Mounts and hides inside the project keep their mode over the project bind.
 mkdir -p "$PROJ/private" "$PROJ/sealed"

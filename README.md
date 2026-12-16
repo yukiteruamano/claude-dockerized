@@ -226,7 +226,8 @@ for `git commit`), and `--network-none`.
 `~/.gitconfig` is not mounted: the session gets a synthesized one with
 `user.name`, `user.email` and a few harmless keys, never credential helpers,
 url rewrites or includes. `setting.ssh_agent=true` forwards the socket
-`SSH_AUTH_SOCK` names (plus `~/.ssh/known_hosts`, read-only);
+`SSH_AUTH_SOCK` names (plus `$HOME/.ssh/known_hosts`, read-only: in a toolbox
+the toolbox home's, since the session's passwd entry names `$HOME`);
 `setting.gpg_agent=true` forwards the GnuPG agent's restricted *extra* socket
 and the public part of the signing key. Only sockets, never key files; while
 your keys are loaded, the session can sign and authenticate with them.

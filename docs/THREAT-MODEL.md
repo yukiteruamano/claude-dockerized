@@ -96,8 +96,10 @@ guard was extracted from, so the numbering has holes.
   them like any other session output.
 - **The toolbox shares `/tmp` and the real home with the host.** The guard
   confines what the session writes there, but it is not a mount boundary;
-  `ssh` still records host keys in the real home's `~/.ssh/known_hosts` (it
-  uses the passwd home, not `$HOME`).
+  outside `claude-guarded`, `ssh` still records host keys in the real home's
+  `~/.ssh/known_hosts` (it uses the passwd home, not `$HOME`). Inside it, the
+  session's passwd entry names `$HOME` (the toolbox home) and `ssh` reads
+  `$HOME/.ssh/known_hosts`, read-only.
 - **The toolbox shares the gpg-agent socket with the host.** A toolbox whose
   GnuPG home is `$HOME/.gnupg` uses the standard socket in
   `/run/user/<uid>/gnupg`, the same one as the host: whichever agent starts

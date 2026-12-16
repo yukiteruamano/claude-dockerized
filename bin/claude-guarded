@@ -747,19 +747,14 @@ setup_ssh_agent() {
 }
 
 # Host keys (public) so ssh can verify the servers it reaches; read-only.
-# ~/.ssh/config is not: it names key files and may run commands. ssh takes ~
-# from the passwd entry, not $HOME: in a toolbox the two differ, and either
-# known_hosts may hold the keys (add_known_hosts_binds).
+# ~/.ssh/config is not: it names key files and may run commands. Only
+# $HOME's: in a toolbox the toolbox home, where claude-guarded runs, never the
+# host home the passwd entry names (add_passwd_bind points ssh at $HOME).
 find_known_hosts() {
-    local h src
+    local src
     KNOWN_HOSTS_SRCS=()
-    for h in "$HOME_REAL" "$HOST_HOME_REAL"; do
-        [ -n "$h" ] || continue
-        src=$(canonical "$h/.ssh/known_hosts")
-        [ -f "$src" ] || continue
-        [ "${#KNOWN_HOSTS_SRCS[@]}" -gt 0 ] && [ "${KNOWN_HOSTS_SRCS[0]}" = "$src" ] && continue
-        KNOWN_HOSTS_SRCS+=("$src")
-    done
+    src=$(canonical "$HOME_REAL/.ssh/known_hosts")
+    [ -f "$src" ] && KNOWN_HOSTS_SRCS+=("$src")
     return 0
 }
 
@@ -790,18 +785,16 @@ setup_gpg_agent() {
     return 0
 }
 
-# ~/.ssh/known_hosts, read-only, in $HOME and in the passwd home: ssh (and
-# git over ssh) reads the passwd one, tools that follow $HOME the other. In a
-# toolbox both exist and are hidden by a tmpfs (build_bwrap_args, before
-# this), so each gets the host keys of both: one file, or a merged copy in the
-# state dir (hidden in the sandbox, rewritten at every start).
+# $HOME's ~/.ssh/known_hosts, read-only, where ssh (and git over ssh) reads
+# it: the home of the session's passwd entry, $HOME once add_passwd_bind has
+# rewritten it (SSH_HOME_REAL), else the host home as well.
 add_known_hosts_binds() {
-    local src="" tmp="" h dest
+    local h dest
     local -a dests=()
     [ "${#KNOWN_HOSTS_SRCS[@]}" -gt 0 ] || return 0
-    # Only into a home the sandbox hides: bwrap makes the .ssh mount point
-    # there, never on the read-only root.
-    for dest in "$HOME_REAL" "$HOST_HOME_REAL"; do
+    # Only into a home the sandbox hides (build_bwrap_args, before this):
+    # bwrap makes the .ssh mount point there, never on the read-only root.
+    for dest in "$HOME_REAL" "$SSH_HOME_REAL"; do
         [ -n "$dest" ] || continue
         for h in "${HIDDEN_DIRS[@]}"; do
             if [ "$h" = "$dest" ]; then
@@ -810,22 +803,8 @@ add_known_hosts_binds() {
             fi
         done
     done
-    if [ "${#KNOWN_HOSTS_SRCS[@]}" = 1 ]; then
-        src="${KNOWN_HOSTS_SRCS[0]}"
-    elif { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; }; } &&
-        tmp=$(mktemp "$STATE_DIR/.tmp.XXXXXX" 2>/dev/null) &&
-        cat -- "${KNOWN_HOSTS_SRCS[@]}" >"$tmp" 2>/dev/null && chmod 644 "$tmp" &&
-        mv -f -- "$tmp" "$STATE_DIR/known_hosts"; then
-        # A fresh file renamed into place: a running session keeps the one it
-        # bound.
-        src="$STATE_DIR/known_hosts"
-    else
-        [ -n "$tmp" ] && rm -f -- "$tmp"
-        src="${KNOWN_HOSTS_SRCS[${#KNOWN_HOSTS_SRCS[@]}-1]}"
-        warn "cannot write $STATE_DIR/known_hosts: the sandbox gets only $src"
-    fi
     for dest in "${dests[@]}"; do
-        BWRAP+=(--ro-bind "$src" "$dest/.ssh/known_hosts")
+        BWRAP+=(--ro-bind "${KNOWN_HOSTS_SRCS[0]}" "$dest/.ssh/known_hosts")
     done
     return 0
 }
@@ -1000,6 +979,52 @@ add_claude_dir() {
     fi
 }
 
+# --- passwd home -------------------------------------------------------------------
+# ssh takes ~ from the passwd entry, not $HOME (~/.ssh/known_hosts, config,
+# keys), and so does anything else that asks getpwuid. In a toolbox that entry
+# names the host home, which the sandbox hides, while $HOME is the toolbox
+# home claude-guarded runs from. So the session's passwd database is a copy
+# (state dir: hidden in the sandbox, rewritten at every start) whose entry for
+# this user names $HOME, bound read-only over the original. An entry the file
+# lacks (systemd-userdb, sss) is added from getent: nsswitch asks `files`
+# first. SSH_HOME_REAL: the home ssh uses in the sandbox.
+PASSWD_FILE=/etc/passwd
+SSH_HOME_REAL=""
+add_passwd_bind() {
+    local dir="$STATE_DIR" user entry dest tmp=""
+    SSH_HOME_REAL="$HOME_REAL"
+    [ -n "$HOST_HOME_REAL" ] && [ "$HOST_HOME_REAL" != "$HOME_REAL" ] || return 0
+    SSH_HOME_REAL="$HOST_HOME_REAL"
+    if [[ "$HOME_REAL" == *[:$'\n']* ]]; then
+        warn "\$HOME ($HOME_REAL) cannot be a passwd home: ssh in the sandbox uses $HOST_HOME_REAL"
+        return 0
+    fi
+    dest=$(readlink -f -- "$PASSWD_FILE" 2>/dev/null) || dest=""
+    [ -n "$dest" ] && [ -f "$dest" ] && [ -r "$dest" ] || return 0
+    user=$(id -un)
+    entry=$(getent passwd "$user" 2>/dev/null | head -n 1) || entry=""
+    if { [ -d "$dir" ] || { mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir"; }; } &&
+        tmp=$(mktemp "$dir/.tmp.XXXXXX" 2>/dev/null) &&
+        awk -F: -v OFS=: -v u="$user" -v h="$HOME_REAL" -v e="$entry" '
+            $1 == u && NF == 7 { $6 = h; found = 1 }
+            { print }
+            END {
+                if (found) exit 0
+                if (split(e, f, ":") != 7 || f[1] != u) exit 1
+                print f[1], f[2], f[3], f[4], f[5], h, f[7]
+            }' "$dest" >"$tmp" 2>/dev/null &&
+        chmod 644 "$tmp" && mv -f -- "$tmp" "$dir/passwd"; then
+        # A fresh file renamed into place: a running session keeps the one it
+        # bound.
+        BWRAP+=(--ro-bind "$dir/passwd" "$dest")
+        SSH_HOME_REAL="$HOME_REAL"
+    else
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+        warn "cannot write $dir/passwd: ssh in the sandbox uses $HOST_HOME_REAL, not \$HOME"
+    fi
+    return 0
+}
+
 # --- OpenSSH system config -------------------------------------------------------
 # The sandbox maps only the session's uid: what the host owns as root shows as
 # 65534 inside. OpenSSH refuses an Included file owned by anyone but root or
@@ -1149,6 +1174,7 @@ build_bwrap_args() {
         [ -f "$p" ] && ro_bind "$p"
     done
     add_ssh_config_binds
+    add_passwd_bind
     add_agent_binds
     add_claude_dir
 
