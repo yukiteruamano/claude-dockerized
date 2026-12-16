@@ -24,7 +24,7 @@ and JSON; no package manager files and no build step.
 - `policies/` — Vendored pattern sets + local `allow-patterns.json` + `VERSION` (see `policies/README.md`)
 - `config/managed-settings.json` — Managed policy template (hooks wired to `/opt/claude-guard/`, deny/ask rules, pinned startup variables, `allowManagedHooksOnly`, `disableBypassPermissionsMode`)
 - `config/session-rules.md` — Session rules installed as `/etc/claude-code/CLAUDE.md`
-- `lib/render-managed-settings.js` — Renders the template: hook dir, `CLAUDE_GUARD_POLICY`, `DISABLE_AUTOUPDATER` (`--no-autoupdate`), `allowManagedPermissionRulesOnly` (strict), drops `allowManagedHooksOnly` (`--allow-user-hooks`), drops the `DBUS_SESSION_BUS_ADDRESS` pin (`--allow-dbus`)
+- `lib/render-managed-settings.js` — Renders the template: hook dir, `CLAUDE_GUARD_POLICY`, `DISABLE_AUTOUPDATER` (`--no-autoupdate`), `allowManagedPermissionRulesOnly` (strict), drops the `Edit(~/.claude/settings.json)`/`Edit(./.claude/settings.json)` deny rules outside strict, drops `allowManagedHooksOnly` (`--allow-user-hooks`), drops the `DBUS_SESSION_BUS_ADDRESS` pin (`--allow-dbus`)
 - `lib/ui-lib.sh` — Output helpers (`print_info`/`print_success` → stdout, `print_warning`/`print_error` → stderr; color only on a TTY, `NO_COLOR`). **Not executable directly.**
 - `tests/run-all.sh` — Runs every suite (`--verbose` lists known gaps, `--no-skip` fails on self-skipped suites)
 - `tests/claude-guard.test.mjs` — Security-policy regression tests (a deny is exit 2 exactly)
@@ -116,8 +116,9 @@ default `~/.config/claude-guard/env`, 0600) or `env.pass` (by name);
   expiry) and commands over 64 KiB are denied. An allow rule exempts only the
   text it matches, never a chained or substituted command.
 - Never break Claude Code's own features: the scratchpad, plan files and auto
-  memory stay writable for the file tools; user settings, skills, agents,
-  commands and `CLAUDE.md` stay refused.
+  memory stay writable for the file tools; `settings.json` (user and project
+  scope) is writable unless the strict policy is in force; `settings.local.json`,
+  skills, agents, commands and `CLAUDE.md` stay refused.
 - `claude-guarded` fails closed (exit 5) on any integrity problem before the
   sandbox starts, rebuilds the environment from nothing, and only tightens
   the installed policy (`CLAUDE_GUARD_SESSION_POLICY`, honored by the hooks

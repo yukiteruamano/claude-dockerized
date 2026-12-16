@@ -84,8 +84,11 @@ AGENT_RW_DEFAULT=(projects plans todos tasks sessions session-env shell-snapshot
 AGENT_SEED_DIRS=(projects plans todos sessions session-env shell-snapshots file-history)
 # Never writable, whatever the config says: what later sessions load as
 # settings, instructions or code (also a plain, unsandboxed claude).
-AGENT_RO_FORCED=(settings.json settings.local.json CLAUDE.md skills agents commands hooks plugins
+AGENT_RO_FORCED=(settings.local.json CLAUDE.md skills agents commands hooks plugins
     output-styles rules workflows keybindings.json)
+# Forced read-only only while the strict policy is in force: the user's
+# settings stay writable otherwise (the hooks and the managed policy agree).
+AGENT_RO_STRICT=(settings.json)
 # Git metadata scan limits.
 GIT_SCAN_DEPTH=4
 GIT_MOUNT_MAX=64
@@ -898,10 +901,17 @@ add_worktree_common() {
 add_claude_dir() {
     local entry forced path ok
     local -A writable=() scratch=()
+    local -a forced_entries=("${AGENT_RO_FORCED[@]}")
+    if [ "$SECURITY_POLICY" = strict ]; then
+        forced_entries+=("${AGENT_RO_STRICT[@]}")
+    else
+        # User settings: writable unless the strict policy is in force.
+        writable[settings.json]=1
+    fi
     for entry in "${AGENT_RW_DEFAULT[@]}" "${AGENT_RW[@]}"; do
         [[ "$entry" == */* || "$entry" == . || "$entry" == .. || -z "$entry" ]] &&
             die "$E_CONFIG" "agent.rw '$entry': give one entry name of ~/.claude"
-        for forced in "${AGENT_RO_FORCED[@]}"; do
+        for forced in "${forced_entries[@]}"; do
             [ "$entry" = "$forced" ] && die "$E_CONFIG" "agent.rw '$entry' must stay read-only"
         done
         writable[$entry]=1

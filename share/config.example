@@ -120,9 +120,10 @@ setting.autoupdate=false
 
 # ~/.claude entries the session may write besides projects/, plans/, todos/,
 # sessions/, shell-snapshots/, file-history/, history.jsonl, the login and
-# the other runtime state (repeatable). settings.json, settings.local.json,
-# CLAUDE.md, skills/, agents/, commands/, hooks/, plugins/, output-styles/,
-# rules/, workflows/ and keybindings.json always stay read-only.
+# the other runtime state (repeatable). settings.local.json, CLAUDE.md,
+# skills/, agents/, commands/, hooks/, plugins/, output-styles/, rules/,
+# workflows/ and keybindings.json always stay read-only; settings.json stays
+# read-only only while the strict policy is in force.
 # `claude-guarded --check` lists the entries that are read-only.
 # agent.rw=my-state-dir
 

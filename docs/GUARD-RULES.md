@@ -36,8 +36,9 @@
   are arrays, never a delimited string [T-03]. The per-user temp root
   `/tmp/claude-<uid>` comes from `id -u`, never from the environment, and
   counts only while it is a real directory owned by that uid [T-17]; in
-  `~/.claude` only Markdown plan files (`plans/*.md`) and auto memory
-  (`projects/<one segment>/memory/*.md`) are writable [T-05].
+  `~/.claude` only Markdown plan files (`plans/*.md`), auto memory
+  (`projects/<one segment>/memory/*.md`) and `settings.json` (unless the
+  strict policy is in force) are writable [T-05].
 - **`ask` is not `allow`.** The bash hook answers a plain `git push` in any
   spelling with the JSON `permissionDecision: "ask"` and exit 0, after every
   deny check passed. An alias configured earlier (`git config alias.p push`)

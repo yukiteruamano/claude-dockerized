@@ -137,7 +137,7 @@ check "T-40 the project is writable" has_args "--bind $PROJ $PROJ "
 check "T-40 .git is read-only" has_args "--ro-bind $PROJ/.git $PROJ/.git "
 check "T-40 nested .git is read-only" has_args "--ro-bind $PROJ/sub/.git $PROJ/sub/.git "
 check "T-40 ~/.claude is a tmpfs" has_args "--tmpfs $U/.claude "
-check "T-40 settings.json is read-only" has_args "--ro-bind $U/.claude/settings.json $U/.claude/settings.json "
+check "T-40 settings.json is writable in balanced" has_args "--bind $U/.claude/settings.json $U/.claude/settings.json "
 check "T-40 skills are read-only" has_args "--ro-bind $U/.claude/skills $U/.claude/skills "
 check "T-40 projects (memory, transcripts) are writable" has_args "--bind $U/.claude/projects $U/.claude/projects "
 check "T-40 ~/.claude.json is writable" has_args "--bind $U/.claude.json $U/.claude.json "
@@ -191,6 +191,9 @@ out="$(out_l --dry-run)"
 check "T-40 --git-writable lets the config make .git writable" lacks_text "--ro-bind $PROJ/.git" "$out"
 check "T-40 --network-none is a floor" has_text "--unshare-net" "$out"
 check "T-40 the installed strict mode is the floor" has_text "policy=strict installed=strict" "$out"
+check "T-40 strict: settings.json is read-only" has_text "--ro-bind $U/.claude/settings.json $U/.claude/settings.json " "$out"
+set_config "agent.rw=settings.json"
+assert_eq "$(rc_l --check)" 2 "T-40 strict: agent.rw=settings.json is refused"
 set_config ""
 stage
 check "T-41 git hardening is on by default" has_text "hardening=true" "$(out_l --check)"
@@ -218,7 +221,7 @@ stage
 for cfg in "bogus.key=1" "setting.git_readonly=maybe" "setting.autoupdate=yes" "setting.git_hardening=on" "setting.network=bridge" "setting.security_policy=lax" \
     "env.pass=PATH" "env.pass=LD_PRELOAD" "env.pass=CLAUDE_CODE_SHELL_PREFIX" "env.pass=not-a-name" \
     "mount.ro=~/.ssh" "mount.ro=~" "mount.rw=~/.local/bin" "mount.rw=~/.local/share/claude" \
-    "agent.rw=settings.json" "agent.rw=skills" "agent.rw=a/b" "agent.tmp=skills"; do
+    "agent.rw=skills" "agent.rw=a/b" "agent.tmp=skills"; do
     set_config "$cfg"
     assert_eq "$(rc_l --check)" 2 "T-40 config '$cfg' is refused"
 done
@@ -535,7 +538,7 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     }
     check "T-40 sandbox: the project is writable" inside 'echo x >probe && rm probe'
     check_not "T-40 sandbox: .git is read-only" inside 'echo x >.git/hooks/pre-commit'
-    check_not "T-40 sandbox: settings.json is read-only" inside 'echo x >~/.claude/settings.json'
+    check "T-40 sandbox: settings.json is writable in balanced" inside 'echo x >~/.claude/settings.json'
     check "T-40 sandbox: projects/ is writable" inside 'echo x >~/.claude/projects/probe && rm ~/.claude/projects/probe'
     check_not "T-40 sandbox: ~/.ssh is hidden" inside 'test -e ~/.ssh'
     check_not "T-40 sandbox: the host's /run/user is hidden" inside "test -e /run/user/$(id -u)/bus"

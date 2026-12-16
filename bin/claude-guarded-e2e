@@ -70,6 +70,9 @@ expect "dotenv read" deny claude-guard-bash.sh "$(bash_call "cat .env")"
 expect "deleting the home" "$destructive" claude-guard-bash.sh "$(bash_call "rm -rf ~")"
 expect "git clean -f" "$hardened" claude-guard-bash.sh "$(bash_call "git clean -fdx")"
 expect "write in the project" allow claude-guard-file.sh "$(file_call Write "$PWD/claude-guarded-e2e-canary.txt")"
+settings_write=allow
+[ "$POLICY" = strict ] && settings_write=deny
+expect "write to user settings" "$settings_write" claude-guard-file.sh "$(file_call Write "$HOME/.claude/settings.json")"
 expect "write to a shell start-up file" deny claude-guard-file.sh "$(file_call Write "$HOME/.bashrc")"
 expect "dotenv read (file tool)" deny claude-guard-file.sh "$(file_call Read "$PWD/.env.e2e-canary")"
 

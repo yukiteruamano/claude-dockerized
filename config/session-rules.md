@@ -41,11 +41,12 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   name `~/.gnupg` in a command, export secret keys, or stop, reload or drive
   the gpg-agent (`gpg-connect-agent` only for `updatestartuptty`/`getinfo`).
 - Only modify files inside the project directory, `/tmp/claude`, the session
-  scratchpad (`/tmp/claude-<uid>/…`), plan files (`~/.claude/plans/*.md`) and
-  auto memory (`~/.claude/projects/<project>/memory/*.md`). Never
+  scratchpad (`/tmp/claude-<uid>/…`), plan files (`~/.claude/plans/*.md`),
+  auto memory (`~/.claude/projects/<project>/memory/*.md`) and, outside the
+  strict policy, Claude's `settings.json` (user or project scope). Never
   touch shell startup files (`.bashrc`, `.profile`, …), autostart entries,
   systemd user units, `~/.local/bin`, `~/.local/share/claude`, git hooks or
-  `.git/config`, project `.claude/settings*.json`, `/etc/claude-code` or
+  `.git/config`, `.claude/settings.local.json`, `/etc/claude-code` or
   `/opt/claude-guard`.
 - gitleaks is installed to catch secrets before they reach git. Before
   every commit run `gitleaks git --pre-commit --staged --redact`, and before

@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=18
+# CLAUDE_GUARD_VERSION=19
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -1116,10 +1116,14 @@ FINDSEC='(\.(pem|key|p12|pfx|jks)|private-keys|id_(rsa|dsa|ecdsa|ed25519|eddsa))
 FINDRD="([^[:space:]]*/)?(${LEAK}|sh|bash|zsh|dash)([[:space:]]|\$)"
 pmatchi "(^|[^[:alnum:]_.-])find[[:space:]][^|;&]*${FINDSEC}[^;&]*(-(exec|execdir|ok|okdir)[[:space:]]+${FINDRD}|\|[[:space:]]*xargs([[:space:]]+-[^[:space:]]+)*[[:space:]]+${FINDRD})" && deny
 # Writes into files the host executes or that relax the policy (T-01, T-03, T-04):
-# git hooks/config, project and user Claude settings, ~/.local/bin, skills. The
+# git hooks/config, Claude's settings.local.json, ~/.local/bin, skills. The
 # Edit deny rules do not cover Bash, so redirects and write verbs are matched here.
+# User and project settings.json are only protected in strict: balanced and none
+# keep them writable (the file hook and the rendered managed policy agree).
 WRITEV='(>>?|(^|[^[:alnum:]_.-])(tee|cp|mv|ln|install|truncate|touch|chmod|chown|rm|dd|rsync|sed[[:space:]]+-[a-zA-Z]*i[^|;&]*)[[:space:]])'
-PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings(\.local)?\.json|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$)'
+SETTINGS_STRICT=''
+if [ "$POLICY_MODE" = strict ]; then SETTINGS_STRICT='|\.claude/settings\.json'; fi
+PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings\.local\.json'"$SETTINGS_STRICT"'|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$)'
 # ... and, on a host or toolbox install (T-38), the
 # files the user's next login or shell runs (shell startup files, autostart,
 # systemd user units, environment.d, SSH authorized_keys/rc), the Claude Code

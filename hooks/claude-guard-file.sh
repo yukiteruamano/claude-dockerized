@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=12
+# CLAUDE_GUARD_VERSION=13
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -602,10 +602,11 @@ case "$_uid" in
     ;;
 esac
 
-# Claude Code state that its own features write with the file tools: plan
-# mode's plan files (~/.claude/plans/*.md) and auto memory
-# (~/.claude/projects/<project>/memory/*.md). Markdown only, one project
-# segment, nothing else in ~/.claude (settings, skills, agents, commands,
+# Claude Code state the file tools may write: plan mode's plan files
+# (~/.claude/plans/*.md), auto memory (~/.claude/projects/<project>/memory/*.md)
+# and the user's settings.json (writable unless the strict policy protects it,
+# see is_protected). Markdown only for the state paths, one project segment,
+# nothing else in ~/.claude (settings.local.json, skills, agents, commands,
 # CLAUDE.md stay refused: they change what later sessions run, T-03/T-05).
 # Auto memory directory names: the project dir (and the git checkout holding
 # it) with every non-alphanumeric character turned into "-".
@@ -629,11 +630,14 @@ fi
 
 is_claude_state() {
     local c="$1" home rest seg s ok
-    case "$c" in *.md) ;; *) return 1 ;; esac
     [ "${#SESSION_HOMES[@]}" -gt 0 ] || return 1
     for home in "${SESSION_HOMES[@]}"; do
         rest="${c#"$home"/.claude/}"
         [ "$rest" != "$c" ] || continue
+        # The user's settings are writable unless strict protects them (the
+        # is_protected check below refuses them there).
+        if [ "$rest" = settings.json ]; then return 0; fi
+        case "$rest" in *.md) ;; *) continue ;; esac
         case "$rest" in
         plans/*)
             rest="${rest#plans/}"
@@ -670,9 +674,9 @@ deny_outside() {
 }
 
 # Strict mode also protects files the host executes or that relax the policy
-# (T-01, T-03): git hooks/config, submodules, MCP servers, project Claude
-# settings, commands and agents. Balanced mode leaves them writable (review
-# their diffs: they run on the host or in later sessions).
+# (T-01, T-03): git hooks/config, submodules, MCP servers, Claude settings
+# (user and project scope), commands and agents. Balanced and none leave them
+# writable (review their diffs: they run on the host or in later sessions).
 is_protected() {
     case "$1" in
     */.git/hooks/* | */.git/config | */.gitmodules | */.mcp.json | */.claude/settings.json | */.claude/settings.local.json | */.claude/commands/* | */.claude/agents/*) return 0 ;;
@@ -700,7 +704,7 @@ for target in "${TARGETS[@]}"; do
             */.git | */.git/* | */.gitmodules) deny_reason "git metadata runs on the host: refusing to write $target" ;;
             esac
             if [ "$POLICY_MODE" = strict ] && is_protected "$c"; then
-                deny_reason "strict policy protects $target (git hooks/config, MCP servers, project Claude settings)"
+                deny_reason "strict policy protects $target (git hooks/config, MCP servers, Claude settings)"
             fi
         done
         # A hard link shares its inode with another name, possibly .git/config
