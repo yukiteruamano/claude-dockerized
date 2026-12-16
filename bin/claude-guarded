@@ -715,7 +715,7 @@ resolve_project() {
 # and answer as that agent, so a variable pointing at another socket (the
 # session D-Bus, a project .envrc) gets nothing through.
 SSH_SOCK_SRC=""
-KNOWN_HOSTS_SRC=""
+KNOWN_HOSTS_SRCS=()
 GPG_SOCK_SRC=""
 GPG_TTY_VALUE=""
 # Paths inside the sandbox: where ssh and gpg look by default.
@@ -742,10 +742,24 @@ setup_ssh_agent() {
         return 0
     fi
     SSH_SOCK_SRC="$src"
-    # Host keys (public) so ssh can verify the servers it reaches; read-only.
-    # ~/.ssh/config is not: it names key files and may run commands.
-    src=$(canonical "$HOME_REAL/.ssh/known_hosts")
-    [ -f "$src" ] && KNOWN_HOSTS_SRC="$src"
+    find_known_hosts
+    return 0
+}
+
+# Host keys (public) so ssh can verify the servers it reaches; read-only.
+# ~/.ssh/config is not: it names key files and may run commands. ssh takes ~
+# from the passwd entry, not $HOME: in a toolbox the two differ, and either
+# known_hosts may hold the keys (add_known_hosts_binds).
+find_known_hosts() {
+    local h src
+    KNOWN_HOSTS_SRCS=()
+    for h in "$HOME_REAL" "$HOST_HOME_REAL"; do
+        [ -n "$h" ] || continue
+        src=$(canonical "$h/.ssh/known_hosts")
+        [ -f "$src" ] || continue
+        [ "${#KNOWN_HOSTS_SRCS[@]}" -gt 0 ] && [ "${KNOWN_HOSTS_SRCS[0]}" = "$src" ] && continue
+        KNOWN_HOSTS_SRCS+=("$src")
+    done
     return 0
 }
 
@@ -776,10 +790,50 @@ setup_gpg_agent() {
     return 0
 }
 
+# ~/.ssh/known_hosts, read-only, in $HOME and in the passwd home: ssh (and
+# git over ssh) reads the passwd one, tools that follow $HOME the other. In a
+# toolbox both exist and are hidden by a tmpfs (build_bwrap_args, before
+# this), so each gets the host keys of both: one file, or a merged copy in the
+# state dir (hidden in the sandbox, rewritten at every start).
+add_known_hosts_binds() {
+    local src="" tmp="" h dest
+    local -a dests=()
+    [ "${#KNOWN_HOSTS_SRCS[@]}" -gt 0 ] || return 0
+    # Only into a home the sandbox hides: bwrap makes the .ssh mount point
+    # there, never on the read-only root.
+    for dest in "$HOME_REAL" "$HOST_HOME_REAL"; do
+        [ -n "$dest" ] || continue
+        for h in "${HIDDEN_DIRS[@]}"; do
+            if [ "$h" = "$dest" ]; then
+                [ "${#dests[@]}" -gt 0 ] && [ "${dests[0]}" = "$dest" ] || dests+=("$dest")
+                break
+            fi
+        done
+    done
+    if [ "${#KNOWN_HOSTS_SRCS[@]}" = 1 ]; then
+        src="${KNOWN_HOSTS_SRCS[0]}"
+    elif { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; }; } &&
+        tmp=$(mktemp "$STATE_DIR/.tmp.XXXXXX" 2>/dev/null) &&
+        cat -- "${KNOWN_HOSTS_SRCS[@]}" >"$tmp" 2>/dev/null && chmod 644 "$tmp" &&
+        mv -f -- "$tmp" "$STATE_DIR/known_hosts"; then
+        # A fresh file renamed into place: a running session keeps the one it
+        # bound.
+        src="$STATE_DIR/known_hosts"
+    else
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+        src="${KNOWN_HOSTS_SRCS[${#KNOWN_HOSTS_SRCS[@]}-1]}"
+        warn "cannot write $STATE_DIR/known_hosts: the sandbox gets only $src"
+    fi
+    for dest in "${dests[@]}"; do
+        BWRAP+=(--ro-bind "$src" "$dest/.ssh/known_hosts")
+    done
+    return 0
+}
+
 add_agent_binds() {
     if [ -n "$SSH_SOCK_SRC" ]; then
         BWRAP+=(--ro-bind "$SSH_SOCK_SRC" "$SSH_SOCK_DEST")
-        [ -n "$KNOWN_HOSTS_SRC" ] && BWRAP+=(--ro-bind "$KNOWN_HOSTS_SRC" "$HOME_REAL/.ssh/known_hosts")
+        add_known_hosts_binds
     fi
     if [ -n "$GPG_SOCK_SRC" ]; then
         BWRAP+=(--perms 0700 --dir "$RUN_USER/gnupg" --ro-bind "$GPG_SOCK_SRC" "$GPG_SOCK_DEST")

@@ -461,6 +461,34 @@ check_not "T-40 a project under /tmp stays possible" lib protected_source /tmp/c
 # The host's ~/bin runs outside like the toolbox's: never read-write.
 check "T-40 the host's ~/bin is a persistence target" \
     env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; persistence_fixed "$2/bin/x"' _ "$LAUNCHER" "$TMP/hosthome"
+# A forwarded SSH agent brings known_hosts where ssh reads it: the passwd
+# home (a toolbox's $HOME is another), merged with $HOME's.
+mkdir -p "$TMP/hosthome/.ssh" "$TMP/kh-state"
+printf 'toolbox.example ssh-ed25519 AAAAtoolbox\n' >"$U/.ssh/known_hosts"
+printf 'host.example ssh-ed25519 AAAAhost\n' >"$TMP/hosthome/.ssh/known_hosts"
+kh_binds() {
+    env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; STATE_DIR="$3"; HIDDEN_DIRS=("$2" "$HOME_REAL")
+        SSH_SOCK_SRC=/nonexistent.sock; find_known_hosts; add_agent_binds; printf "%s\n" "${BWRAP[*]}"' \
+        _ "$LAUNCHER" "$TMP/hosthome" "$TMP/kh-state"
+}
+out="$(kh_binds 2>&1)"
+check "T-40 known_hosts is bound into the passwd home" \
+    has_text "--ro-bind $TMP/kh-state/known_hosts $TMP/hosthome/.ssh/known_hosts" "$out"
+check "T-40 known_hosts is bound into \$HOME" \
+    has_text "--ro-bind $TMP/kh-state/known_hosts $U/.ssh/known_hosts" "$out"
+check "T-40 the bound known_hosts holds \$HOME's host keys" grep -q AAAAtoolbox "$TMP/kh-state/known_hosts"
+check "T-40 the bound known_hosts holds the passwd home's host keys" grep -q AAAAhost "$TMP/kh-state/known_hosts"
+rm -f "$TMP/hosthome/.ssh/known_hosts" "$TMP/kh-state/known_hosts"
+out="$(kh_binds 2>&1)"
+check "T-40 a single known_hosts is bound as is into the passwd home" \
+    has_text "--ro-bind $U/.ssh/known_hosts $TMP/hosthome/.ssh/known_hosts" "$out"
+check_not "T-40 a single known_hosts needs no merged copy" test -e "$TMP/kh-state/known_hosts"
+out="$(env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; HIDDEN_DIRS=("$HOME_REAL")
+    SSH_SOCK_SRC=/nonexistent.sock; find_known_hosts; add_agent_binds; printf "%s\n" "${BWRAP[*]}"' \
+    _ "$LAUNCHER" "$TMP/hosthome" 2>&1)"
+check "T-40 known_hosts goes only into a hidden home" lacks_text "$TMP/hosthome/.ssh" "$out"
+rm -f "$U/.ssh/known_hosts"
+
 # Mounts and hides inside the project keep their mode over the project bind.
 mkdir -p "$PROJ/private" "$PROJ/sealed"
 set_config "hide=$PROJ/private" "mount.ro=$PROJ/sealed"

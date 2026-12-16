@@ -89,6 +89,19 @@ else
     fail "the home's SSH or GnuPG files are visible in the sandbox:$visible_keys"
 fi
 
+# A forwarded SSH agent: ssh finds the host keys where it looks for them (the
+# passwd home's ~/.ssh, which in a toolbox is not $HOME).
+if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -f "$HOME/.ssh/known_hosts" ] && command -v ssh >/dev/null 2>&1; then
+    ukh="$(ssh -G claude-guarded-e2e.invalid 2>/dev/null | awk '$1 == "userknownhostsfile" { print $2; exit }')"
+    if [ -z "$ukh" ]; then
+        fail "ssh -G does not name its known_hosts file in the sandbox"
+    elif [ -r "$ukh" ]; then
+        pass "ssh reads the host keys from $ukh"
+    else
+        fail "ssh looks for the host keys in $ukh, which the sandbox does not show"
+    fi
+fi
+
 # 4. Claude Code starts here.
 if version="$("$CLAUDE_BIN" --version 2>/dev/null)"; then
     pass "Claude Code starts in the sandbox (${version%%$'\n'*})"
