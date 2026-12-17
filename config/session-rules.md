@@ -37,12 +37,18 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 
 ## Files and secrets
 
-- Never read or print secret files: `.env*` (except the templates
-  `.env.example`, `.sample`, `.template`, `.dist`, `.defaults`), `*.pem`,
-  `*.key`, `auth.json`, SSH keys and `~/.ssh/`, `~/.npmrc`, `~/.mcp-auth/`,
-  GnuPG private keys, credential stores (`.credentials.json`,
-  `.git-credentials`, `.netrc`, docker/gh/kube/gcloud/aws configs), the
-  desktop keyring, `pass` and browser profiles.
+- Never read or print secret files: dotenv files (`.env`, `.env.local`,
+  `.env-prod`; their templates are fine: a name that says `example`,
+  `sample`, `template`, `dist` or `defaults`, like `.env.local.example`),
+  `*.pem`, `*.key`, `auth.json`, SSH keys and `~/.ssh/`, `~/.npmrc`,
+  `~/.mcp-auth/`, GnuPG private keys, credential stores
+  (`.credentials.json`, `.git-credentials`, `.netrc`,
+  docker/gh/kube/gcloud/aws configs), the desktop keyring, `pass` and
+  browser profiles.
+- Never print a credential held in a variable (`echo "$GITHUB_TOKEN"`) or
+  the whole environment. To know whether one is set use `${VAR:+set}` or
+  `${#VAR}`; hand it to the program that needs it (`echo "$TOKEN" | docker
+  login --password-stdin`).
 - GnuPG: use `gpg` normally (sign, verify, encrypt, decrypt, list), but never
   name `~/.gnupg` in a command, export secret keys, or stop, reload or drive
   the gpg-agent (`gpg-connect-agent` only for `updatestartuptty`/`getinfo`).
@@ -80,7 +86,8 @@ of operating against a remote.
 
 A session started with `claude-guarded` runs inside a bubblewrap sandbox:
 the home is an empty tmpfs (only what the user's config mounts is there),
-`/run` and the host home are hidden, `/tmp` is private, `.git` is usually
+`/run` and the host home are hidden, `/tmp` is private (`TMPDIR` is
+`/tmp/claude`, which the file tools may write), `.git` is usually
 read-only and the environment holds only what the user passed. The
 project's `.env` files read as empty there: what the code needs from them
 comes through the environment (the user's env file, `env.pass=` or
@@ -110,7 +117,7 @@ The hooks read a command the way the shell splits it and judge the program
 each part runs and the files it names: a word in a commit message, a heredoc
 body written to a file by `cat`, text echoed into a file or a `grep` pattern
 is text. The same text piped to a shell or passed to an interpreter is a
-command again. A refusal names its rule (`[bash-v20:L1311]`,
+command again. A refusal names its rule (`[bash-v21:L1311]`,
 `policy/<id>`), and every refusal and question is logged for the user
 (`claude-guarded --audit`), who tunes the guard with it. Avoid dumping the
 environment. If a rule blocks a legitimate task, tell the user (with the

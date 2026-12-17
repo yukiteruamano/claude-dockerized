@@ -53,7 +53,13 @@ tenants): `balanced` mode drops those, plus the IDs listed as excluded in
 since bash hook v20 also `cat-secret`, `ld-preload`, `ld-library-path`, `curl-sh-1`,
 `wget-sh` and `curl-bash`: the hook judges secret reads by the word a reader names,
 lets `LD_LIBRARY_PATH=… cmd` and `LD_PRELOAD=… cmd` through (a library the session
-can load is a program it can run) and asks before a download is piped into a shell). `strict` refuses the same set as balanced;
+can load is a program it can run) and asks before a download is piped into a shell;
+since bash hook v21 also `env-direct-4`, `echo-secret`, `cat-idrsa` and `base64-pipe-1`:
+the hook refuses a bare `export`, a credential printed by name (`secret-print`), a key
+file read and decoded data piped into a shell (`decode-exec`) by what runs, so `next
+export`, `echo $API_URL`, `cat src/id_rsa_parser.ts` and `base64 -d <<< …` pass; the
+`source-remote` rule is overridden to let a tool's own completion script through,
+`source <(kubectl completion bash)`). `strict` refuses the same set as balanced;
 a match of any other rule is answered `review|<id>|<reason>` and becomes the reason
 of the question strict asks about every command, and an upload rule (`curl-post-1`,
 `curl-post-2`, `curl-form`, `curl-put`) that matches outside the command's data words

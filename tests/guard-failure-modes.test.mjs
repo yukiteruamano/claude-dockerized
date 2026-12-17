@@ -310,6 +310,15 @@ for (const omit of [[], ["jq"], ["jq", "python3"]]) {
     ["LSP: a source file", { tool_name: "LSP", tool_input: { operation: "hover", filePath: join(PROJECT, "a.ts"), line: 1, character: 1 } }, "allow"],
     ["MCP tool: free text and a URL", { tool_name: "mcp__x__search", tool_input: { query: "rotate .env keys", url: "https://example.com/a.pem" } }, "allow"],
     ["MCP tool: no input at all", { tool_name: "mcp__x__ping" }, "allow"],
+    // A value that is an expression or a name, not a path (v15).
+    ["MCP tool: a JSONPath is no file", { tool_name: "mcp__db__query", tool_input: { path: "$.data.key", jsonpath: "$..id_rsa" } }, "allow"],
+    ["MCP tool: a profile name is no file", { tool_name: "mcp__aws__list", tool_input: { profile: "prod_key" } }, "allow"],
+    ["MCP tool: an XPath is no file", { tool_name: "mcp__browser__click", tool_input: { xpath: "//div[@id='api_key']" } }, "allow"],
+    ["MCP tool: a path that starts at $HOME is a path", { tool_name: "mcp__fs__read", tool_input: { path: "$HOME/.ssh/id_rsa" } }, "deny"],
+    ["MCP tool: a credentials file under another key", { tool_name: "mcp__aws__list", tool_input: { config_file: "~/.aws/credentials" } }, "deny"],
+    // One definition of a dotenv file in the three parsers' caller.
+    ["MCP tool: a dotenv file with a dash", { tool_name: "mcp__fs__read_file", tool_input: { path: join(PROJECT, ".env-prod") } }, "deny"],
+    ["MCP tool: a dotenv template of two parts", { tool_name: "mcp__fs__read_file", tool_input: { path: join(PROJECT, ".env.local.example") } }, "allow"],
     ["unknown tool name: judged as a file tool", { tool_name: "Frobnicate", tool_input: { file_path: join(OUTSIDE, "x"), content: "x" } }, "deny"],
   ];
   for (const omit of [[], ["jq"], ["jq", "python3"]]) {

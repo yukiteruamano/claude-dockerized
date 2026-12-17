@@ -98,6 +98,15 @@ const excluded = new Set([
   // A download piped into a shell: the hook's pipe-to-shell rule judges the
   // pipeline by its commands and asks (strict refuses); these match text.
   "curl-sh-1", "wget-sh", "curl-bash",
+  // More words the hook judges by what runs: a command line that ends in
+  // `export` (`next export`, `pnpm run export`; a bare `export` is the hook's
+  // env_dump_segment), `echo $API_URL` (any name holding KEY, PASS or API;
+  // the hook's secret-print rule reads the name and also the quoted, braced
+  // and printf forms), `cat src/id_rsa_parser.ts` (the hook's secret rules
+  // know a source file from a key) and `base64 -d <<< …` / `base64 -d | jq`
+  // (decoding is no exfiltration; a decoded payload that runs is DECODE_EXEC
+  // and the pipe-to-shell rule, a secret file the hook's reader rules).
+  "env-direct-4", "echo-secret", "cat-idrsa", "base64-pipe-1",
 ]);
 
 // Vendored rules whose upstream regex misfires, by id, with the pattern used
@@ -107,6 +116,13 @@ const RULE_OVERRIDES = {
   // `oast\.` also matches `toast.` (`toast.success(…)`, `toast.ts`): the
   // out-of-band testing domains start a word.
   interactsh: { from: "interactsh|interact\\.sh|oast\\.", to: "interactsh|interact\\.sh|\\boast\\." },
+  // A tool's own completion script is the documented way to load it
+  // (`source <(kubectl completion bash)`, `source <(fzf --bash)`): running
+  // the tool is all it does. Any other process substitution stays refused.
+  "source-remote": {
+    from: "\\bsource\\s+<\\(",
+    to: "\\bsource\\s+<\\((?!\\s*[\\w./-]+\\s+(?:completions?\\b[^|;&<>`$()]*|--(?:bash|zsh)\\s*)\\))",
+  },
 };
 
 // base64-payload-1/-2 fire on any 40+ character run before or after "run" or

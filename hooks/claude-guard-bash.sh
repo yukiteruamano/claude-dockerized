@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=20
+# CLAUDE_GUARD_VERSION=21
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -65,7 +65,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 # with the file hook) writes one JSON line per verdict to the audit log and
 # prints the "ask" answer.
 GUARD_HOOK=bash
-GUARD_VERSION=20
+GUARD_VERSION=21
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -317,13 +317,71 @@ git_sub() {
     GSUB_AT="$i"
 }
 
+# Usage: jq_filter_index: GPI = index in W of the filter of the jq-family
+# command at CI (jq, gojq, jaq, yq), else -1. The filter is a program in
+# jq's language, not a file: `.env` and `.[].key` there are field names. It
+# is the first positional; with -f the filter is a file and every positional
+# is an input. Not data: a yq filter that loads a file (`load("x")`), and a
+# yq with one positional only (yq reads it as a file when one exists).
+jq_filter_index() {
+    local i="$CI" k w n=${#W[@]} name="${W[CI]##*/}" first=-1 count=0
+    GPI=-1
+    for ((k = i + 1; k < n; k++)); do
+        w="${W[k]}"
+        case "$w" in
+        ">" | ">>" | "<" | "<<<")
+            k=$((k + 1))
+            continue
+            ;;
+        # (also in a cluster: `jq -rf prog.jq`; jq prints the line of a
+        # "program" it cannot parse)
+        -f | --from-file | --from-file=* | -[!-]*f*) return 0 ;;
+        --arg | --argjson | --slurpfile | --rawfile)
+            k=$((k + 2))
+            continue
+            ;;
+        --indent | -L | --library-path | -o | -p | -I | --output-format | --input-format | --front-matter | --expression)
+            k=$((k + 1))
+            continue
+            ;;
+        --args | --jsonargs) break ;;
+        -*) continue ;;
+        esac
+        if [ "$name" = yq ] && [ "$count" -eq 0 ]; then
+            case "$w" in eval | e | eval-all | ea) continue ;; esac
+        fi
+        [ "$first" -ge 0 ] || first="$k"
+        count=$((count + 1))
+    done
+    [ "$first" -ge 0 ] || return 0
+    if [ "$name" = yq ]; then
+        [ "$count" -ge 2 ] || return 0
+        case "${W[first]}" in *load*) return 0 ;; esac
+    fi
+    GPI="$first"
+}
+
+# Usage: jq_names_env <word>: a jq filter that reads the whole environment
+# (`env`, `$ENV`, `env | to_entries`, `[$ENV]`). One variable (`env.HOME`,
+# `$ENV.PATH`, `env["X"]`), a field (`.env`) and a string ("env") are not.
+jq_names_env() {
+    [[ "$1" =~ (^|[^[:alnum:]_.\"\'$])(\$ENV|env)($|[^[:alnum:]_.[\"\']) ]]
+}
+
 # Usage: grep_pattern_index: GPI = index in W of a grep-family command's
-# search pattern (grep, rg, ag, ack, git grep), else -1. An option that
-# supplies the pattern makes every positional a file.
+# search pattern (grep, rg, ag, ack, git grep) or of a jq-family command's
+# filter (jq_filter_index), else -1. An option that supplies the pattern
+# makes every positional a file.
 grep_pattern_index() {
     local i="$CI" k w n=${#W[@]}
     GPI=-1
     [ "$i" -ge 0 ] || return 0
+    case "${W[i]##*/}" in
+    jq | gojq | jaq | yq)
+        jq_filter_index
+        return 0
+        ;;
+    esac
     if [ "${W[i]##*/}" = git ]; then
         for ((i = i + 1; i < n; i++)); do
             case "${W[i]}" in
@@ -438,6 +496,14 @@ sh_mark_data() {
     grep | egrep | fgrep | zgrep | rg | ag | ack)
         grep_pattern_index
         [ "$GPI" -ge 0 ] && data+=("$GPI")
+        ;;
+    jq | gojq | jaq | yq)
+        # (A filter that names the environment is no data: jq_env_segment
+        # and the text rules judge it.)
+        grep_pattern_index
+        if [ "$GPI" -ge 0 ] && ! jq_names_env "${seg[GPI]}"; then
+            case "${seg[GPI]}" in *'`'* | *'$('* | *'${'*) ;; *) data+=("$GPI") ;; esac
+        fi
         ;;
     git)
         git_sub
@@ -650,6 +716,8 @@ _sh_flush_word() {
             heredoc_next=false
             pending+=("$word")
             pending_q+=("$word_quoted")
+            # (its command is the segment being read: the next one flushed)
+            pending_seg+=("$((line_nseg + 1))")
         else
             # (with the tokens the word was read from; "x" when a
             # substitution is part of it: see sh_mark_data)
@@ -707,6 +775,7 @@ _sh_flush_segment() {
         line_nseg=$((line_nseg + 1))
         line_cmd=""
         [ "$depth" -eq 0 ] && [ "${#mk[@]}" -eq 0 ] && sh_mark_data "${1:-0}"
+        line_cmds[line_nseg]="$line_cmd"
         # Only a command that can run another command line is followed.
         for w in "${seg[@]}"; do
             case "${w##*/}" in
@@ -769,7 +838,7 @@ sh_scan() {
     local tok prev word have in_param skip_word heredoc_next line_shell lt_run consumed restart pre off d k amp group
     local word_quoted in_comment keep_state=false ansi hd_body
     local dpi=-1 wparts wtaint wflushed w0 h0 seg_fd line_nseg line_cmd hd_data
-    local -a words pending pending_q mk stk_word cur cur_stack widx
+    local -a words pending pending_q pending_seg line_cmds mk stk_word cur cur_stack widx
     while [ -n "$s" ]; do
         if [ "$keep_state" = true ]; then
             # Read again from a newline the tokens ran past (a comment's quote):
@@ -778,7 +847,7 @@ sh_scan() {
         else
             prev="" word="" have=false in_param=false skip_word=false heredoc_next=false line_shell=false
             lt_run=0 consumed=0 restart="" amp=false group=0 word_quoted=false in_comment=false
-            words=() pending=() pending_q=() mk=() stk_word=() cur=() cur_stack=() widx=()
+            words=() pending=() pending_q=() pending_seg=() line_cmds=() mk=() stk_word=() cur=() cur_stack=() widx=()
             wparts="" wtaint=false wflushed=false seg_fd=false line_nseg=0 line_cmd=""
         fi
         while IFS= read -r -d '' tok; do
@@ -866,10 +935,15 @@ sh_scan() {
                             # (copied first: the nested scan splits its own)
                             hd_body="$HD_BODY"
                             restart="$HD_REST"
-                            # Text for the data form too when cat or tee, alone
-                            # on its line, reads it and nothing in it runs.
+                            # Text for the data form too when the command
+                            # it belongs to is a cat or tee that stands alone
+                            # (sh_mark_data: no pipe, no group) and nothing in
+                            # it runs. Other commands of the line (`mkdir -p d
+                            # && cat > d/f <<'EOF'`) do not read it; a shell
+                            # among them (line_shell) keeps the whole body
+                            # judged.
                             hd_data=false
-                            [ "$line_nseg" -eq 1 ] && [ -n "$line_cmd" ] && hd_data=true
+                            [ -n "${line_cmds[${pending_seg[k]:-0}]:-}" ] && hd_data=true
                             if [ "${pending_q[k]}" = false ]; then
                                 # An unquoted delimiter expands the body:
                                 # variables are written out, substitutions run.
@@ -889,6 +963,8 @@ sh_scan() {
                     fi
                     pending=()
                     pending_q=()
+                    pending_seg=()
+                    line_cmds=()
                     line_shell=false
                     line_nseg=0
                     line_cmd=""
@@ -1541,7 +1617,14 @@ gmatch "(^|[^[:alnum:]_.-])${GIT_WRITE_VERBS}([[:space:]][^|;&]*)?\\.gitmodules"
 # (include.path, diff.external, filter.*, core.*, alias.*, gpg.*,
 # credential.*, safe.directory widens what git trusts). A session may set
 # only identity and cosmetic or line-ending preferences; reads are fine.
-GIT_CONFIG_SAFE='^(user\.(name|email)|init\.defaultbranch|pull\.(rebase|ff)|push\.(default|autosetupremote)|core\.(autocrlf|eol)|color\.[[:alnum:]_.-]+)$'
+# Plain switches of everyday work (`fetch.prune`, `rebase.autoStash`,
+# `branch.main.rebase`, `advice.*`) name no program, no file and no remote
+# either. The signing switches (`commit.gpgsign`, `tag.gpgsign`, `gpg.format`,
+# `user.signingkey`) are preferences too: git still runs only gpg or
+# ssh-keygen, and `gpg.program`/`gpg.ssh.program` stay refused. What stays
+# out: every key that names a program, a path, a URL or a remote
+# (`remote.*`, `url.*`, `branch.*.remote|merge`, `core.hooksPath`…).
+GIT_CONFIG_SAFE='^(user\.(name|email|signingkey)|init\.defaultbranch|pull\.(rebase|ff)|push\.(default|autosetupremote|followtags)|fetch\.(prune|prunetags)|merge\.(ff|conflictstyle)|rebase\.(autostash|autosquash|updaterefs)|rerere\.enabled|diff\.(renames|algorithm|colormoved)|core\.(autocrlf|eol|safecrlf|filemode|ignorecase|quotepath|longpaths)|branch\.autosetup(merge|rebase)|branch\.[[:alnum:]_./-]+\.rebase|status\.(short|branch|showuntrackedfiles)|log\.(date|abbrevcommit)|advice\.[[:alnum:]_]+|color\.[[:alnum:]_.-]+|commit\.(gpgsign|verbose)|tag\.gpgsign|gpg\.format)$'
 # (git_sub and grep_pattern_index live with the shell analysis above.)
 # Usage: git_config_segment: the git in W (git_sub done) writes a config key
 # outside the safe ones, a structural change or an explicit file.
@@ -1652,6 +1735,45 @@ env_dump_segment() {
     }
     return 1
 }
+# Printing a credential (T-19): echo/printf/print expanding a variable named
+# like one (an upper-case name ending in TOKEN, SECRET, PASSWORD, API_KEY…),
+# quoted or braced too (`echo "$GITHUB_TOKEN"`, `printf '%s' "${OPENAI_API_KEY}"`).
+# `$API_URL`, `$CACHE_KEY`, `$MAX_TOKENS` and a loop's `$key` are ordinary
+# names. Nothing is shown by the length (`${#VAR}`), a presence test
+# (`${VAR:+set}`), a redirection into a file or a pipe into a login that
+# reads the password from its input (`--password-stdin`, `--with-token`).
+SECRET_VAR_RE='\$(\{)?([A-Z][A-Z0-9]*_)*(API_?KEY|(ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER|LICENSE)_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?)(:?\+|[^A-Za-z0-9_]|$)'
+# Usage: secret_print_segment <segment index>: the echo/printf/print in W
+# prints one.
+secret_print_segment() {
+    local i="$1" k w hit=false
+    {
+        for ((k = CI + 1; k < ${#W[@]}; k++)); do
+            w="${W[k]}"
+            case "$w" in
+            ">" | ">>")
+                case "${W[k + 1]:-}" in "&"* | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/*) ;; *) return 1 ;; esac
+                k=$((k + 1))
+                continue
+                ;;
+            "<" | "<<<")
+                k=$((k + 1))
+                continue
+                ;;
+            *'$'*) ;;
+            *) continue ;;
+            esac
+            [[ "$w" =~ $SECRET_VAR_RE ]] || continue
+            case "${BASH_REMATCH[5]}" in "+" | ":+") continue ;; esac
+            hit=true
+        done
+        [ "$hit" = true ] || return 1
+        if [ "${SEG_PIPED[i]}" = 1 ]; then
+            case "${SEGS[i + 1]:-}" in *--password-stdin* | *--with-token* | *--token-stdin*) return 1 ;; esac
+        fi
+    }
+    return 0
+}
 match '(^|[^[:alnum:]_])export[[:space:]]+-p([^[:alnum:]]|$)' && deny
 match '(^|[^[:alnum:]_])declare[[:space:]]+-p([^[:alnum:]]|$)' && deny
 match '(^|[^[:alnum:]_])typeset[[:space:]]+-p([^[:alnum:]]|$)' && deny
@@ -1675,6 +1797,11 @@ match '(^|[^[:alnum:]_])for[[:space:]][^:]*[[:space:]]in[[:space:]]+(os[[:space:
 match '(^|[^[:alnum:]_])ENVIRON([^[:alnum:]_[]|$)' && deny
 # interpreter bulk env dumps (scoped member access stays allowed)
 match 'console[[:space:]]*\.[[:space:]]*(log|dir|debug|info)[[:space:]]*\([[:space:]]*process[[:space:]]*\.[[:space:]]*env[[:space:]]*\)' && deny
+# ... and the same object spread, listed or serialized whole: `{...process.env}`,
+# `Object.entries(process.env)`, `JSON.stringify(process.env)`, Bun's `Bun.env`
+# (`Bun.env.NAME` is one variable).
+match '(\.\.\.|Object[[:space:]]*\.[[:space:]]*(entries|keys|values|assign)[[:space:]]*\([^)]*|JSON[[:space:]]*\.[[:space:]]*stringify[[:space:]]*\([[:space:]]*|inspect[[:space:]]*\([[:space:]]*)(process|Bun|Deno)[[:space:]]*\.[[:space:]]*env([^[:alnum:]_.[]|$)' && deny
+match 'console[[:space:]]*\.[[:space:]]*(log|dir|debug|info|table)[[:space:]]*\([[:space:]]*Bun[[:space:]]*\.[[:space:]]*env[[:space:]]*\)' && deny
 match 'print[[:space:]]*\([[:space:]]*os[[:space:]]*\.[[:space:]]*environ([[:space:]]*\.[[:space:]]*(copy|items|keys|values)[[:space:]]*\([[:space:]]*\))?[[:space:]]*\)' && deny
 match 'pprint[[:space:]]*\([[:space:]]*os[[:space:]]*\.[[:space:]]*environ[[:space:]]*\)' && deny
 # puts/p ENV: bare dumps denied, scoped access (ENV["X"], ENV.fetch(..)) allowed
@@ -1754,6 +1881,9 @@ is_read_verb() {
 # it (`api_key.ts`, `credentials.md`); `enc` is an encrypted store.
 CODE_EXTS='ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|cs|php|md|mdx|rst|adoc|html|htm|css|scss|sass|less|vue|svelte|astro|sql|ex|exs|erl|hs|lua|dart|scala|clj|test|spec|stories|d|snap|enc'
 # Ordinary words ending in "key" are not key material (`cat monkey.py`).
+# What marks a template of a secret file: placeholders, checked into the
+# repository (.env.example, .env.local.sample, credentials.example.yml).
+DOTENV_TEMPLATES='example|sample|template|dist|defaults'
 SAFE_KEY_WORDS='monkey|donkey|turkey|hockey|jockey|whiskey|lackey|hotkey|turnkey|lowkey|smokey|pokey|hokey|mickey|malarkey'
 
 # Usage: secret_file_kind <word>: SFK=pem (*.pem, *.key, a glob over them),
@@ -1779,7 +1909,11 @@ secret_file_kind() {
     [[ "$lc" == *.pub ]] && return 0
     [[ "$base" =~ ^[A-Z0-9_]+$ ]] && return 0
     if [[ "$lc" =~ ^credentials((\.[a-z0-9_-]+)*)$ ]]; then
-        [[ "${BASH_REMATCH[1]}" =~ ^(\.[a-z0-9_-]+)*\.($CODE_EXTS)$ ]] || SFK=named
+        tail="${BASH_REMATCH[1]}"
+        # A template checked into the repository (credentials.example.yml,
+        # credentials.sample.json) holds placeholders, like .env.example.
+        [[ "$tail" =~ \.($DOTENV_TEMPLATES)(\.|$) ]] && return 0
+        [[ "$tail" =~ ^(\.[a-z0-9_-]+)*\.($CODE_EXTS)$ ]] || SFK=named
         return 0
     fi
     if [[ "$lc" =~ ^(id_(rsa|dsa|ecdsa|ed25519|eddsa)(_sk)?)((\.[a-z0-9_-]+)*)$ ]]; then
@@ -1969,20 +2103,31 @@ secret_leak_segment() {
 }
 
 # --- Dotenv files (T-26) ---
-# A dotenv file by any name (.env, .env.local, x/.env.production), but not
-# its templates (.env.example, .sample, .template, .dist, .defaults) nor
-# direnv's .envrc. Usage: is_dotenv <text>: true when it names one.
+# A dotenv file by any name: `.env` alone or with a suffix after `.`, `-` or
+# `_` (.env.local, x/.env.production, .env-prod, .env_local). Not one: a
+# template (a suffix part that says example, sample, template, dist or
+# defaults: .env.example, .env.local.sample), a longer word (direnv's .envrc,
+# .envoy.yaml, .environment) or a directory (`.env/bin/activate`, a
+# virtualenv). The file hook (dotenv_name) and the launcher's masks use the
+# same definition. Usage: is_dotenv <text>: true when it names one.
 is_dotenv() {
-    local w="${1,,}" pre post
+    local w="${1,,}" pre post suf
     while [[ "$w" == *.env* ]]; do
         pre="${w%%.env*}"
         post="${w#*.env}"
         case "$pre" in
         "" | *[[:space:]\'\"=:\(/@,\<\>-])
             case "$post" in
-            rc | rc[!a-z0-9_]*) ;;
-            .example | .example[!a-z0-9_]* | .sample | .sample[!a-z0-9_]* | .template | .template[!a-z0-9_]* | \
-                .dist | .dist[!a-z0-9_]* | .defaults | .defaults[!a-z0-9_]*) ;;
+            [a-z0-9/]*) ;;
+            [._-]*)
+                suf="${post%%[!a-z0-9._-]*}"
+                if [[ "${post:${#suf}}" != /* ]]; then
+                    case "${suf//[-_]/.}." in
+                    *.example.* | *.sample.* | *.template.* | *.dist.* | *.defaults.*) ;;
+                    *) return 0 ;;
+                    esac
+                fi
+                ;;
             *) return 0 ;;
             esac
             ;;
@@ -1997,7 +2142,7 @@ is_dotenv_text() {
     local c
     while IFS= read -r c; do
         is_dotenv "$c" && return 0
-    done < <(printf '%s' "$1" | grep -oiE "(^|[[:space:]'\"=:(/@,<>-])\\.env[[:alnum:]_.-]*")
+    done < <(printf '%s' "$1" | grep -oiE "(^|[[:space:]'\"=:(/@,<>-])\\.env[[:alnum:]_.-]*/?")
     return 1
 }
 
@@ -2561,7 +2706,7 @@ judge_segments() {
     # The words as the analysis read them too: an ANSI-C string ($'\x2eenv')
     # names a file the text does not spell.
     local i name interp=false lc="${T,,} ${SEGS[*],,}" need_secret=false need_dotenv=false need_cron=false
-    local w download=false cron_ok cron_seen=false cron_shell=false
+    local w download=false decoded=false fed_shell=false fed_reader=false cron_ok cron_seen=false cron_shell=false
     # (A glob may name a key file without spelling it: `deploy_ke?`.)
     [[ "$lc" == *key* || "$lc" == *_priv* || "$lc" == *id_* || "$lc" == *credentials* || "$lc" == *.pem* ||
         "$lc" == *[*?[]* ]] && need_secret=true
@@ -2584,6 +2729,18 @@ judge_segments() {
             flatpak-spawn | host-spawn | distrobox-host-exec | journalctl | coredumpctl | podman-remote) deny ;;
         dd) dd_segment && deny ;;
         env | printenv | set | export | declare | typeset) env_dump_segment && deny ;;
+        echo | printf | print)
+            secret_print_segment "$i" &&
+                deny_reason "this prints a credential into the conversation. Test it with \${VAR:+set} or \${#VAR}, or hand the variable to the program that needs it." secret-print
+            ;;
+        jq | gojq | jaq | yq)
+            # `jq -n env`, `jq -n '$ENV'`: the whole environment as JSON.
+            for w in "${W[@]:CI+1}"; do jq_names_env "$w" && deny; done
+            ;;
+        systemctl)
+            # `systemctl [--user] show-environment`: the manager's environment.
+            ws_has show-environment && deny
+            ;;
         crontab) crontab_segment && deny ;;
         git)
             git_config_segment && deny
@@ -2628,11 +2785,42 @@ judge_segments() {
             fi
             case "$name" in curl | wget) [ "${SEG_PIPED[i]}" = 1 ] && download=true ;; esac
             [ "${SEG_PIPED[i]}" = 1 ] || download=false
+            # Decoded data piped into a shell or an interpreter (`echo … |
+            # base64 -d | sh`): what runs is hidden from every rule here.
+            # Decoding by itself (`base64 -d <<< …`, `… | base64 -d | jq`) is
+            # ordinary.
+            if [ "$i" -gt 0 ] && [ "${SEG_PIPED[i - 1]}" = 1 ]; then
+                if [[ "$name" =~ $SH_SHELL_RE || "$name" =~ $SH_CODE_RE || "$name" == source || "$name" == . ]]; then
+                    [ "$decoded" = true ] &&
+                        deny_reason "decoded data piped into $name hides what it runs" decode-exec
+                    # Text piped into a shell is a command again.
+                    [[ "$name" =~ $SH_SHELL_RE ]] && fed_shell=true
+                fi
+            else
+                decoded=false
+            fi
+            case "$name" in
+            base64 | base32 | basenc | openssl | uudecode)
+                for w in "${W[@]:CI+1}"; do
+                    case "$w" in --decode | -D | -[!-]*d* | -d) decoded=true ;; esac
+                done
+                [ "$name" = uudecode ] && decoded=true
+                ;;
+            xxd) for w in "${W[@]:CI+1}"; do case "$w" in -[!-]*r* | -r | -revert) decoded=true ;; esac; done ;;
+            esac
+            [ "${SEG_PIPED[i]}" = 1 ] || decoded=false
             if [ "$POLICY_MODE" = strict ]; then
                 exfil_segment "$i"
                 [ -z "$EXFIL" ] ||
                     deny_reason "$EXFIL (the strict policy refuses uploads of local data). Ask the user to run it themselves if it is really wanted." exfil
             fi
+        fi
+        # A reader that takes its file names from its input (`xargs cat` fed
+        # a here-document of names): the names are no words of it.
+        if [ "$need_dotenv" = true ] && [ "$CI" -gt 0 ] && is_leak_verb "$name"; then
+            for w in "${W[@]:0:CI}"; do
+                case "${w##*/}" in xargs | parallel) fed_reader=true ;; esac
+            done
         fi
         if [ "$need_secret" = true ] || [ "$need_dotenv" = true ]; then
             grep_pattern_index
@@ -2647,6 +2835,8 @@ judge_segments() {
         fi
     done
     [ "$SH_CODE" = true ] && program_named_in_code && deny
+    # ... and text piped into a shell (`echo 'sudo id' | bash`).
+    [ "$fed_shell" = true ] && program_named_in_code && deny
     # crontab named where text is parsed again as code, or next to a shell
     # that may be fed it (`echo 'crontab -' | sh`): any mention that is not
     # the listing form. Named, but in no word the analysis saw (assembled by
@@ -2670,6 +2860,7 @@ judge_segments() {
         # fail closed. Where text is parsed again as code, or ANSI-C quoting
         # hides a name (`$'\x2eenv'`), a dotenv name anywhere counts.
         [ "$DOTENV_NAMED" = false ] && is_dotenv_text "$LITERAL" && deny
+        [ "$fed_reader" = true ] && is_dotenv_text "$T" && deny
         if [ "$SH_CODE" = true ] || [[ "$CMD" == *"\$'"* ]]; then
             is_dotenv_text "$T" && deny
         fi
@@ -2682,6 +2873,12 @@ judge_segments() {
     return 0
 }
 judge_segments
+# The same download handed to a shell or an interpreter without a pipe:
+# `sh -c "$(curl …)"`, `bash <(curl …)`, `eval "$(wget -qO- …)"`, `source
+# <(curl …)`, `python3 -c "$(curl …)"`.
+if match "(^|[;&|({[:space:]])(r?bash|sh|zsh|dash|ksh|fish|eval|source|\\.|python[0-9.]*|node|perl|ruby)[[:space:]]+(-[[:alnum:]-]+[[:space:]]+)*[\"']?(\\\$\\(|<\\(|\`)[[:space:]]*(command[[:space:]]+)?(curl|wget)[[:space:]]"; then
+    refuse_in_strict pipe-to-shell "a download handed to a shell or an interpreter runs whatever the server sends"
+fi
 
 # --- Verdict: hardened git, destructive actions, questions, strict ---
 if [ -n "$GIT_FOUND_DENY" ]; then

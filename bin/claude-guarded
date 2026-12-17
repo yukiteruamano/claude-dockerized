@@ -133,9 +133,50 @@ within() { [ "$2" = / ] || [ "$1" = "$2" ] || [[ "$1" == "$2/"* ]]; }
 HOME_REAL=$(canonical "$HOME")
 CLAUDE_REAL=$(canonical "$CLAUDE_DIR")
 # The host home: the passwd entry (a toolbox home lives inside it).
-HOST_HOME=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
-HOST_HOME_REAL=""
-[ -n "$HOST_HOME" ] && HOST_HOME_REAL=$(canonical "$HOST_HOME")
+PASSWD_HOME=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)
+PASSWD_HOME_REAL=""
+[ -n "$PASSWD_HOME" ] && PASSWD_HOME_REAL=$(canonical "$PASSWD_HOME")
+# A box may name its own home in passwd already (distrobox --home, or a
+# session started inside another sandbox, whose passwd copy names $HOME): the
+# host home is then what the host's own passwd says, what distrobox exports,
+# or this user's directory under /home that holds $HOME. Without it the real
+# home would stay visible in the sandbox.
+host_home_detect() {
+    local cand p
+    if [ -n "$PASSWD_HOME_REAL" ] && [ "$PASSWD_HOME_REAL" != "$HOME_REAL" ]; then
+        printf '%s' "$PASSWD_HOME_REAL"
+        return 0
+    fi
+    for cand in "$(awk -F: -v u="$(id -un)" '$1 == u { print $6; exit }' /run/host/etc/passwd 2>/dev/null)" \
+        "${DISTROBOX_HOST_HOME:-}"; do
+        [[ "$cand" == /* ]] || continue
+        cand=$(canonical "$cand")
+        if [ -d "$cand" ] && [ -O "$cand" ] && [ "$cand" != "$HOME_REAL" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    cand=$(host_home_walk "$HOME_REAL")
+    if [ -n "$cand" ] && [ -O "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    printf '%s' "$PASSWD_HOME_REAL"
+}
+# Usage: host_home_walk <path>: the directory /home/<x> or /var/home/<x> above
+# it (one line), or nothing.
+host_home_walk() {
+    local p="$1"
+    while [ "$p" != / ] && [ -n "$p" ]; do
+        p="${p%/*}"
+        if [[ "$p" =~ ^(/var)?/home/[^/]+$ ]]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+    done
+    return 0
+}
+HOST_HOME_REAL=$(host_home_detect)
 # The launcher's own scratch files: in the toolbox home, never in the /tmp a
 # toolbox shares with the host.
 STATE_DIR="$HOME_REAL/.cache/claude-guard"
@@ -207,7 +248,16 @@ protected_source() {
         "$HOME_REAL/.keychain" "$HOME_REAL/.composio" "$HOME_REAL/.mcp-auth" "$HOME_REAL/.pi" \
         "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
         "$HOME_REAL/.pypirc" "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" \
-        "$HOME_REAL/.password-store" "$(canonical "$CONFIG_DIR")" "$CLAUDE_REAL" \
+        "$HOME_REAL/.password-store" "$HOME_REAL/.local/state/claude-guard" \
+        "$HOME_REAL/.mozilla" "$HOME_REAL/.thunderbird" "$HOME_REAL/.var" "$HOME_REAL/.pki" \
+        "$HOME_REAL/.azure" "$HOME_REAL/.oci" "$HOME_REAL/.terraform.d" "$HOME_REAL/.vault-token" \
+        "$HOME_REAL/.pgpass" "$HOME_REAL/.my.cnf" "$HOME_REAL/.electrum" "$HOME_REAL/.bitcoin" \
+        "$HOME_REAL/.ethereum" "$HOME_REAL/.local/share/kwalletd" "$HOME_REAL/.local/share/atuin" \
+        "$HOME_REAL/.local/share/fish" "$HOME_REAL/.local/share/TelegramDesktop" \
+        "$HOME_REAL/.local/share/evolution" "$HOME_REAL/.bash_history" "$HOME_REAL/.zsh_history" \
+        "$HOME_REAL/.python_history" "$HOME_REAL/.node_repl_history" "$HOME_REAL/.psql_history" \
+        "$HOME_REAL/.mysql_history" \
+        "$(canonical "$CONFIG_DIR")" "$CLAUDE_REAL" \
         "$(canonical "$GUARD_DIR")" "$(canonical "$MANAGED_DIR")" \
         /run/host /run/user /run/dbus /proc /sys /dev; do
         # Neither the place, anything inside it, nor a directory that holds
@@ -220,8 +270,14 @@ protected_source() {
     for p in "${HIDDEN_ALWAYS[@]}"; do
         within "$p" "$src" && return 0
     done
-    if [ -n "$HOST_HOME_REAL" ] && [[ "$src" == "$HOST_HOME_REAL/."* ]]; then
-        return 0 # the host's dot-directories (credentials, browser profiles)
+    # The host's dot-directories (credentials, browser profiles), when there
+    # is a host home apart from $HOME. Where passwd names $HOME itself (a
+    # plain host install) they are the session's own: ~/.local/bin, ~/.cache
+    # and the toolchain homes must stay mountable, and the list above already
+    # names the credential stores among them.
+    if [ -n "$HOST_HOME_REAL" ] && [ "$HOST_HOME_REAL" != "$HOME_REAL" ] &&
+        [[ "$src" == "$HOST_HOME_REAL/."* ]] && ! within "$src" "$HOME_REAL"; then
+        return 0
     fi
     return 1
 }
@@ -294,6 +350,14 @@ TOOL_HOMES=()
 TOOL_BINS=()
 # Files of a toolchain home that hold a registry token: masked.
 TOOL_SECRETS=(credentials credentials.toml)
+# Files of a toolchain home that run or configure programs outside the
+# sandbox: what a shell sources at start-up (`. ~/.cargo/env`, nvm.sh) and the
+# tool's own configuration (cargo's config.toml names wrappers and runners).
+# Read-only when they exist. The rest of the home stays the session's to
+# write: toolchains and packages it installs there run outside too, which is
+# what handing a toolchain home to a session means.
+TOOL_STARTUP=(env env.fish env.nu env.sh env.ps1 nvm.sh nvm-exec bash_completion asdf.sh asdf.fish
+    config config.toml)
 # Every home mount, canonical source -> ro|rw|hide|empty|mask (add_home_mounts).
 declare -A MOUNT_MODE=()
 HIDDEN_DIRS=()
@@ -495,48 +559,105 @@ env_key_forbidden() {
         GIT_CONFIG* | GIT_SSH | GIT_SSH_COMMAND | GIT_ASKPASS | SSH_ASKPASS | \
         GIT_EXEC_PATH | GIT_TEMPLATE_DIR | GIT_DIR | GIT_WORK_TREE | GIT_COMMON_DIR | \
         GIT_EXTERNAL_DIFF | GIT_PAGER | GIT_EDITOR | GIT_SEQUENCE_EDITOR | GNUPGHOME | SSH_AUTH_SOCK | \
-        DBUS_* | XDG_RUNTIME_DIR | TMPDIR)
+        DBUS_* | XDG_RUNTIME_DIR | TMPDIR | \
+        BASH* | SHELLOPTS | PS[0-9] | IFS | CDPATH | GLOBIGNORE | ZDOTDIR | INPUTRC)
+        # The last line: what every shell of the session would obey
+        # (SHELLOPTS=xtrace with a PS4 that substitutes a command runs it).
         return 0
         ;;
     esac
     return 1
 }
 
+# The project's .env is the repository's file, not yours: on top of the names
+# above it never sets what points Claude Code, its tools or their traffic
+# somewhere else. Claude Code's own variables (ANTHROPIC_BASE_URL would send
+# the conversation and your login to another server, ANTHROPIC_API_KEY would
+# replace your login, CLAUDE_CODE_* switch providers and helpers), proxies and
+# certificate stores, config and toolchain homes, editors and pagers, and the
+# endpoints of other model providers. What the code under test needs under
+# such a name goes in the env file or env.pass, which you write.
+dotenv_key_forbidden() {
+    env_key_forbidden "$1" && return 0
+    case "$1" in
+    NODE_ENV | PYTHONUNBUFFERED | PYTHONDONTWRITEBYTECODE | PYTHONHASHSEED | PYTHONIOENCODING | PYTHONUTF8)
+        return 1
+        ;;
+    ANTHROPIC_* | CLAUDE_* | CLAUDECODE | DISABLE_* | MCP_* | MAX_THINKING_TOKENS | MAX_MCP_OUTPUT_TOKENS | \
+        API_TIMEOUT_MS | USE_BUILTIN_RIPGREP | CLOUD_ML_REGION | VERTEX_REGION_* | \
+        XDG_* | GIT_* | EDITOR | VISUAL | PAGER | MANPAGER | BROWSER | LESS* | TERM* | \
+        *_PROXY | *_proxy | NODE_* | SSL_CERT_* | OPENSSL_* | CURL_CA_BUNDLE | REQUESTS_CA_BUNDLE | \
+        PYTHON* | JAVA_TOOL_OPTIONS | _JAVA_OPTIONS | JDK_JAVA_OPTIONS | MAVEN_OPTS | GRADLE_OPTS | \
+        RUBYLIB | GEM_* | BUNDLE_* | CARGO_* | RUSTC* | RUSTFLAGS | RUSTUP_* | \
+        GOFLAGS | GOPROXY | GOPATH | GOBIN | GOROOT | GOENV | GOPRIVATE | GOINSECURE | GONOSUMDB | GOSUMDB | \
+        DOCKER_* | CONTAINER_* | KUBECONFIG | CLOUDSDK_CONFIG | GOOGLE_APPLICATION_CREDENTIALS | \
+        AWS_CONFIG_FILE | AWS_SHARED_CREDENTIALS_FILE | AWS_ENDPOINT_URL* | AWS_EC2_METADATA_* | GCE_METADATA_*)
+        return 0
+        ;;
+    # Where another provider's client sends the conversation and your key.
+    # An application's own `API_BASE_URL` is no provider's.
+    OPENAI_* | AZURE_* | GOOGLE_* | GEMINI_* | VERTEX* | LLAMA_* | OLLAMA_* | OPENROUTER_* | \
+        MISTRAL_* | GROQ_* | XAI_* | DEEPSEEK_* | TOGETHER_* | FIREWORKS_* | CEREBRAS_* | COHERE_* | \
+        HF_* | HUGGINGFACE_* | LITELLM_*)
+        case "$1" in
+        *_BASE_URL | *_API_BASE | *_API_URL | *_API_HOST | *_ENDPOINT | *_HOST | *_BASE) return 0 ;;
+        esac
+        ;;
+    esac
+    return 1
+}
+
 # The env.pass names and the env file, checked before anything runs (so
-# --check reports them). Fills ENV_FILE_NAMES/ENV_FILE_VALUES.
+# --check reports them). Fills ENV_FILE_NAMES/ENV_FILE_VALUES: the project's
+# .env first (DOTENV_ENV_COUNT of them), then the env file.
 ENV_FILE_NAMES=()
 ENV_FILE_VALUES=()
 DOTENV_ENV_COUNT=0 # how many of them come from the project's .env
 check_env_config() {
     local name v value lineno=0
+    ENV_FILE_NAMES=()
+    ENV_FILE_VALUES=()
+    DOTENV_ENV_COUNT=0
     for name in "${ENV_PASS[@]}"; do
         [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
         env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
     done
-    # setting.dotenv=env: the project's own .env first, so the env file
-    # (yours) wins. It is the repository's file: a line that is no plain
-    # KEY=VALUE, or a name that controls the sandbox or the runtime, is left
-    # out and counted, never an error.
+    # setting.dotenv=env: the project's own .env first, so what comes from
+    # you (the pass-through names, then the env file) wins (launch_env). It
+    # is the repository's file: a line that is no plain KEY=VALUE is left out
+    # and counted, a name that controls the sandbox, the runtime or where
+    # Claude Code and its tools connect is left out and named; never an error.
     if [ "$DOTENV" = env ] && [ -f "$PROJECT/.env" ] && [ ! -L "$PROJECT/.env" ]; then
-        local skipped=0
+        local skipped=0 refused=""
         while IFS= read -r v || [ -n "$v" ]; do
             v="${v%$'\r'}"
             [[ -z "${v//[[:space:]]/}" || "$v" =~ ^[[:space:]]*# ]] && continue
+            v="${v#"${v%%[![:space:]]*}"}"
             v="${v#export }"
             name="${v%%=*}"
             value="${v#*=}"
-            if [[ "$v" != *=* || ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || env_key_forbidden "$name"; then
+            if [[ "$v" != *=* || ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
                 skipped=$((skipped + 1))
+                continue
+            fi
+            if dotenv_key_forbidden "$name"; then
+                refused+="${refused:+, }$name"
                 continue
             fi
             if [[ ${#value} -ge 2 && (("$value" == \"*\") || ("$value" == \'*\')) ]]; then
                 value="${value:1:${#value}-2}"
+            else
+                # Unquoted: a comment may follow the value (`PORT=3000 # dev`).
+                value="${value%%[[:space:]]#*}"
+                value="${value%"${value##*[![:space:]]}"}"
             fi
             ENV_FILE_NAMES+=("$name")
             ENV_FILE_VALUES+=("$value")
         done <"$PROJECT/.env"
         DOTENV_ENV_COUNT=${#ENV_FILE_NAMES[@]}
-        [ "$skipped" -eq 0 ] || warn "$PROJECT/.env: $skipped line(s) left out (not KEY=VALUE, or a name that controls the sandbox or the runtime)"
+        [ "$skipped" -eq 0 ] || warn "$PROJECT/.env: $skipped line(s) left out (not KEY=VALUE)"
+        [ -z "$refused" ] ||
+            warn "$PROJECT/.env: left out (they control the sandbox, the runtime or where Claude Code and its tools connect; put them in $ENV_FILE if the code needs them): $refused"
     fi
     [ -f "$ENV_FILE" ] || return 0
     if [ "$(stat -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -c %a -- "$ENV_FILE")" != 400 ]; then
@@ -704,9 +825,9 @@ self_test() {
 node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
 
 preflight() {
-    # Absolute paths, looked up once: after launch_env the PATH is the
-    # session's, and the launcher must never run a bwrap or timeout found in
-    # the project.
+    # Absolute paths, looked up once and before any file of the project or
+    # of the configuration is read: the launcher must never run a bwrap or a
+    # timeout found in the project.
     BWRAP_BIN=$(command -v bwrap 2>/dev/null) || BWRAP_BIN=""
     [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found"
     TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
@@ -747,6 +868,27 @@ seed_state() (
     mkdir -p "$STATE_DIR"
     chmod 700 "$STATE_DIR"
 )
+
+# A file the session must not read is covered by an empty, read-only regular
+# file: it reads as empty (`cat`, a dotenv loader, `git status` on a tracked
+# one). /dev/null would not: bubblewrap binds it `nodev`, so every open fails
+# with "Permission denied" and git cannot hash the file. The empty file lives
+# in the launcher's state dir, which the sandbox hides.
+MASK_FILE=""
+mask_bind() {
+    if [ -z "$MASK_FILE" ]; then
+        local f="$STATE_DIR/empty"
+        if { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; }; } &&
+            { { [ -f "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ] && [ -O "$f" ]; } ||
+                { rm -f -- "$f" && : >"$f" && chmod 444 "$f"; }; } 2>/dev/null; then
+            MASK_FILE="$f"
+        else
+            warn "cannot write $f: hidden files are unreadable in the session instead of empty"
+            MASK_FILE=/dev/null
+        fi
+    fi
+    BWRAP+=(--ro-bind "$MASK_FILE" "$1")
+}
 
 # --- project -------------------------------------------------------------------
 resolve_project() {
@@ -907,6 +1049,17 @@ overlay_works() {
     "$BWRAP_BIN" --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
 }
 
+# True when $1 (a canonical path) lies in a directory `hide=` hides inside the
+# project (reapply_inside_project puts a tmpfs there after the project bind).
+hidden_in_project() {
+    local p
+    for p in "${HIDE[@]}"; do
+        p=$(canonical "$(expand_tilde "$p")")
+        [ -d "$p" ] && [ "$p" != "$PROJECT" ] && within "$p" "$PROJECT" && within "$1" "$p" && return 0
+    done
+    return 1
+}
+
 # Read-only .git entries (project, nested repositories, in-project gitdirs).
 GIT_RO_COUNT=0
 add_git_readonly() {
@@ -949,6 +1102,9 @@ add_git_readonly() {
         fi
     fi
     while IFS= read -r -d '' src; do
+        # A repository under a `hide=` directory stays hidden: binding its
+        # .git would bring it back (read-only, but readable) on the tmpfs.
+        hidden_in_project "$src" && continue
         if [ "$src" = "$top_git" ] || [ "$src" = "$PROJECT/.gitmodules" ] || [ "$src" = "$top_dir" ]; then
             ro_bind "$src"
             GIT_RO_COUNT=$((GIT_RO_COUNT + 1))
@@ -1057,10 +1213,12 @@ SSH_HOME_REAL=""
 add_passwd_bind() {
     local dir="$STATE_DIR" user entry dest tmp=""
     SSH_HOME_REAL="$HOME_REAL"
-    [ -n "$HOST_HOME_REAL" ] && [ "$HOST_HOME_REAL" != "$HOME_REAL" ] || return 0
-    SSH_HOME_REAL="$HOST_HOME_REAL"
+    # (The passwd home, not the detected host home: a box whose passwd names
+    # $HOME already needs no copy.)
+    [ -n "$PASSWD_HOME_REAL" ] && [ "$PASSWD_HOME_REAL" != "$HOME_REAL" ] || return 0
+    SSH_HOME_REAL="$PASSWD_HOME_REAL"
     if [[ "$HOME_REAL" == *[:$'\n']* ]]; then
-        warn "\$HOME ($HOME_REAL) cannot be a passwd home: ssh in the sandbox uses $HOST_HOME_REAL"
+        warn "\$HOME ($HOME_REAL) cannot be a passwd home: ssh in the sandbox uses $PASSWD_HOME_REAL"
         return 0
     fi
     dest=$(readlink -f -- "$PASSWD_FILE" 2>/dev/null) || dest=""
@@ -1084,7 +1242,7 @@ add_passwd_bind() {
         SSH_HOME_REAL="$HOME_REAL"
     else
         [ -n "$tmp" ] && rm -f -- "$tmp"
-        warn "cannot write $dir/passwd: ssh in the sandbox uses $HOST_HOME_REAL, not \$HOME"
+        warn "cannot write $dir/passwd: ssh in the sandbox uses $PASSWD_HOME_REAL, not \$HOME"
     fi
     return 0
 }
@@ -1251,6 +1409,7 @@ build_bwrap_args() {
     # The synthesized ~/.gitconfig (fd 9, opened by main); an explicit
     # mount.ro of a real one, below, replaces it.
     [ -n "$GITCONFIG_DATA" ] && BWRAP+=(--ro-bind-data 9 "$HOME_REAL/.gitconfig")
+    add_git_ignore
 
     add_home_mounts
 
@@ -1276,17 +1435,28 @@ build_bwrap_args() {
 # The project's dotenv files, by the hooks' own definition (dotenv_name): at
 # most DOTENV_MAX within DOTENV_SCAN_DEPTH levels, dependency and build
 # directories left out. Fills DOTENV_FILES (canonical paths).
+# Usage: dotenv_name <base name>: a dotenv file (.env, .env.local, .env-prod,
+# .env_local), not one of its templates (a suffix part that says example,
+# sample, template, dist or defaults: .env.example, .env.local.sample) nor a
+# longer word (direnv's .envrc, .envoy.yaml). The hooks use the same
+# definition (dotenv_name in the file hook, is_dotenv in the bash hook).
+DOTENV_TEMPLATE_RE='(^|[._-])(example|sample|template|dist|defaults)([._-]|$)'
+dotenv_name() {
+    local b="${1,,}"
+    case "$b" in
+    .env) return 0 ;;
+    .env[._-]*)
+        if [[ "${b#.env}" =~ $DOTENV_TEMPLATE_RE ]]; then return 1; fi
+        return 0
+        ;;
+    esac
+    return 1
+}
 find_dotenv_files() {
-    local f lc
+    local f
     DOTENV_FILES=()
     while IFS= read -r -d '' f; do
-        lc="${f##*/}"
-        lc="${lc,,}"
-        case "$lc" in
-        .env.example | .env.sample | .env.template | .env.dist | .env.defaults) continue ;;
-        .env | .env.*) ;;
-        *) continue ;;
-        esac
+        dotenv_name "${f##*/}" || continue
         [ "${#DOTENV_FILES[@]}" -lt "$DOTENV_MAX" ] || break
         DOTENV_FILES+=("$f")
     done < <(find "$PROJECT" -maxdepth "$DOTENV_SCAN_DEPTH" \
@@ -1301,13 +1471,14 @@ find_dotenv_files() {
 add_file_masks() {
     local f
     for f in "${HIDE_FILES[@]}"; do
-        sandbox_visible "$f" && BWRAP+=(--ro-bind /dev/null "$f")
+        sandbox_visible "$f" && mask_bind "$f"
     done
     DOTENV_FILES=()
     [ "$DOTENV" = visible ] && return 0
     find_dotenv_files
     for f in "${DOTENV_FILES[@]}"; do
-        BWRAP+=(--ro-bind /dev/null "$f")
+        # (One under a `hide=` directory is gone with it.)
+        hidden_in_project "$f" || mask_bind "$f"
     done
     return 0
 }
@@ -1344,6 +1515,9 @@ add_home_mounts() {
         done
         for p in "${TOOL_SECRETS[@]}"; do
             [ -f "$src/$p" ] && MOUNT_MODE[$src/$p]=mask
+        done
+        for p in "${TOOL_STARTUP[@]}"; do
+            [ -f "$src/$p" ] && [ ! -L "$src/$p" ] && [ -z "${MOUNT_MODE[$src/$p]:-}" ] && MOUNT_MODE[$src/$p]=ro
         done
     done
     for i in "${!MOUNT_RO[@]}"; do
@@ -1415,7 +1589,7 @@ add_home_mounts() {
         rw) rw_bind "$src" ;;
         hide) BWRAP+=(--tmpfs "$src") ;;
         empty) BWRAP+=(--tmpfs "$src" --remount-ro "$src") ;;
-        mask) BWRAP+=(--ro-bind /dev/null "$src") ;;
+        mask) mask_bind "$src" ;;
         esac
     done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
 }
@@ -1441,7 +1615,7 @@ reapply_inside_project() {
         rw) rw_bind "$p" ;;
         hide) BWRAP+=(--tmpfs "$p") ;;
         empty) BWRAP+=(--tmpfs "$p" --remount-ro "$p") ;;
-        mask) BWRAP+=(--ro-bind /dev/null "$p") ;;
+        mask) mask_bind "$p" ;;
         esac
     done < <(printf '%s\0' "${!inside[@]}" | LC_ALL=C sort -z)
 }
@@ -1523,7 +1697,33 @@ synth_gitconfig() {
         value=$(git config --global --get "$key" 2>/dev/null) || continue
         gitconfig_add "$key" "$value"
     done
+    # The global ignore file is data (patterns): a copy is bound where git
+    # looks for it (add_git_ignore), so `git status` and `git add -A` leave
+    # out in the session what they leave out outside it.
+    GIT_IGNORE_SRC=""
+    value=$(git config --global --get --type=path core.excludesFile 2>/dev/null) || value=""
+    [ -n "$value" ] || value="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"
+    if [[ "$value" == /* ]] && [ -f "$value" ] && [ -r "$value" ] &&
+        [ "$(stat -c %s -- "$value" 2>/dev/null || echo 0)" -le 262144 ]; then
+        GIT_IGNORE_SRC="$value"
+        gitconfig_add core.excludesFile "$HOME_REAL/.config/git/ignore"
+    fi
     git_signing
+}
+GIT_IGNORE_SRC=""
+# A copy, not the file: nothing of ~/.config/git is mounted (its config holds
+# credential helpers), and the launcher's state dir is hidden in the sandbox.
+add_git_ignore() {
+    [ -n "$GIT_IGNORE_SRC" ] || return 0
+    local tmp=""
+    if { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR"; }; } &&
+        tmp=$(mktemp "$STATE_DIR/.tmp.XXXXXX" 2>/dev/null) && cat -- "$GIT_IGNORE_SRC" >"$tmp" 2>/dev/null &&
+        chmod 644 "$tmp" && mv -f -- "$tmp" "$STATE_DIR/gitignore"; then
+        BWRAP+=(--ro-bind "$STATE_DIR/gitignore" "$HOME_REAL/.config/git/ignore")
+    else
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+    fi
+    return 0
 }
 
 # Commit and tag signing, when the agent it needs is forwarded: the switches,
@@ -1597,10 +1797,33 @@ signing_unavailable() {
 }
 
 # --- environment -----------------------------------------------------------------
-# Rebuild the environment from nothing: the pass-through names, the env file
-# and the sandbox's own settings. Exported in a subshell (never on a command
-# line, where /proc/*/cmdline would show the secrets). check_env_config has
-# validated the names and read the env file.
+# The session's environment is built from nothing, as a list: the pass-through
+# names, the project's .env (setting.dotenv=env), the env file and the guard's
+# own settings. Nothing is exported into this shell on the way and nothing of
+# it is unset: a line `BWRAP_BIN=./x` or `SECURITY_POLICY=none` in one of those
+# files would replace the launcher's own variable of that name before the
+# sandbox starts (a program run outside it, a lower policy), and a variable
+# the caller exported under such a name would be unset in the launcher.
+
+# The calling environment as this process received it, read from the kernel
+# and not from the shell's variables: a launcher variable (PROJECT, TZ_NAME,
+# ...) never stands in for a variable of the same name, and one the caller
+# exported under such a name (SECURITY_POLICY=x claude-guarded) changes
+# nothing.
+declare -gA CALLER_ENV=()
+CALLER_ENV_READ=false
+read_caller_env() {
+    [ "$CALLER_ENV_READ" = true ] && return 0
+    local kv
+    [ -r /proc/self/environ ] ||
+        die "$E_CONFIG" "cannot read /proc/self/environ: the session's environment cannot be built"
+    while IFS= read -r -d '' kv; do
+        [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+        CALLER_ENV[${kv%%=*}]="${kv#*=}"
+    done </proc/self/environ
+    CALLER_ENV_READ=true
+}
+
 # The names the session inherits from the calling shell: ENV_PASS (the
 # defaults and every env.pass) and the ENV_PASS_PATHS whose directories the
 # sandbox shows. Needs the mounts (build_bwrap_args).
@@ -1610,15 +1833,17 @@ collect_env_pass() {
     local name part ok
     local -a parts=()
     local -A seen=()
+    read_caller_env
     PASS_NAMES=()
     for name in "${ENV_PASS[@]}"; do
-        [ -n "${!name+x}" ] && [ -z "${seen[$name]:-}" ] || continue
+        # (Names are checked by check_env_config, before anything is built.)
+        [ -n "${CALLER_ENV[$name]+x}" ] && [ -z "${seen[$name]:-}" ] || continue
         seen[$name]=1
         PASS_NAMES+=("$name")
     done
     for name in "${ENV_PASS_PATHS[@]}"; do
-        [ -n "${!name:-}" ] && [ -z "${seen[$name]:-}" ] || continue
-        IFS=: read -r -a parts <<<"${!name}"
+        [ -n "${CALLER_ENV[$name]:-}" ] && [ -z "${seen[$name]:-}" ] || continue
+        IFS=: read -r -a parts <<<"${CALLER_ENV[$name]}"
         ok=true
         for part in "${parts[@]}"; do
             [[ "$part" == /* ]] && sandbox_visible "$(canonical "$part")" || ok=false
@@ -1630,66 +1855,84 @@ collect_env_pass() {
     PASS_COLLECTED=true
 }
 
+# Fills LAUNCH_ENV, the whole environment of the session.
+declare -gA LAUNCH_ENV=()
 launch_env() {
-    local v name path_out="" part i
+    local name path_out="" part i
     local -a parts=()
-    local -A keep=()
+    read_caller_env
+    LAUNCH_ENV=()
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
     for part in "${parts[@]}"; do
-        [ -n "$part" ] || continue
+        [ -n "$part" ] || continue # an empty element is the current directory
         path_out="${path_out:+$path_out:}$(expand_tilde "$part")"
     done
+
+    # The project's .env (setting.dotenv=env) comes first and loses: like a
+    # dotenv loader, it never replaces what the session gets from you (the
+    # pass-through names, then the env file, whose lines win over everything).
+    for ((i = 0; i < DOTENV_ENV_COUNT; i++)); do
+        LAUNCH_ENV[${ENV_FILE_NAMES[$i]}]="${ENV_FILE_VALUES[$i]}"
+    done
     if [ "$PASS_COLLECTED" = true ]; then
-        for name in "${PASS_NAMES[@]}"; do keep[$name]="${!name}"; done
+        for name in "${PASS_NAMES[@]}"; do LAUNCH_ENV[$name]="${CALLER_ENV[$name]-}"; done
     else
         for name in "${ENV_PASS[@]}"; do
-            [ -n "${!name+x}" ] && keep[$name]="${!name}"
+            [ -n "${CALLER_ENV[$name]+x}" ] && LAUNCH_ENV[$name]="${CALLER_ENV[$name]}"
         done
     fi
-    while IFS= read -r v; do
-        unset "$v" 2>/dev/null || true
-    done < <(compgen -e)
-    # die() below still needs coreutils.
-    export PATH=/usr/bin:/bin
-    for name in "${!keep[@]}"; do export "$name=${keep[$name]}"; done
-    for i in "${!ENV_FILE_NAMES[@]}"; do
-        export "${ENV_FILE_NAMES[$i]}=${ENV_FILE_VALUES[$i]}"
+    for ((i = DOTENV_ENV_COUNT; i < ${#ENV_FILE_NAMES[@]}; i++)); do
+        LAUNCH_ENV[${ENV_FILE_NAMES[$i]}]="${ENV_FILE_VALUES[$i]}"
     done
     for ((i = DEFAULT_PASS_COUNT; i < ${#ENV_PASS[@]}; i++)); do
         name="${ENV_PASS[$i]}"
-        [ -n "${!name+x}" ] ||
+        [ -n "${LAUNCH_ENV[$name]+x}" ] ||
             warn "env.pass $name is not set: export it before claude-guarded or put it in $ENV_FILE"
     done
 
-    export HOME="$HOME_REAL" USER="$CURRENT_USER" LOGNAME="$CURRENT_USER" SHELL=/bin/bash
-    export PATH="$path_out" TMPDIR=/tmp XDG_RUNTIME_DIR="$RUN_USER"
-    [ -z "${TZ:-}" ] && [ -n "$TZ_NAME" ] && export TZ="$TZ_NAME"
-    [ -n "$SSH_SOCK_SRC" ] && export SSH_AUTH_SOCK="$SSH_SOCK_DEST"
-    [ -n "$GPG_SOCK_SRC" ] && [ -n "$GPG_TTY_VALUE" ] && export GPG_TTY="$GPG_TTY_VALUE"
+    LAUNCH_ENV[HOME]="$HOME_REAL"
+    LAUNCH_ENV[USER]="$CURRENT_USER"
+    LAUNCH_ENV[LOGNAME]="$CURRENT_USER"
+    LAUNCH_ENV[SHELL]=/bin/bash
+    LAUNCH_ENV[PATH]="$path_out"
+    # Temporary files go to the scratch dir, the one place outside the project
+    # the file tools write: what `mktemp` makes there can be edited with them
+    # (Claude Code's own scratchpad lands inside it as well).
+    LAUNCH_ENV[TMPDIR]="$SCRATCH_DIR"
+    LAUNCH_ENV[XDG_RUNTIME_DIR]="$RUN_USER"
+    [ -z "${LAUNCH_ENV[TZ]:-}" ] && [ -n "$TZ_NAME" ] && LAUNCH_ENV[TZ]="$TZ_NAME"
+    [ -n "$SSH_SOCK_SRC" ] && LAUNCH_ENV[SSH_AUTH_SOCK]="$SSH_SOCK_DEST"
+    [ -n "$GPG_SOCK_SRC" ] && [ -n "$GPG_TTY_VALUE" ] && LAUNCH_ENV[GPG_TTY]="$GPG_TTY_VALUE"
     # The binary directory is read-only in the sandbox, so an update can only
     # be installed outside it (plain `claude update`). setting.autoupdate=true
     # leaves the updater's check on, to hear of new versions. The hooks read
     # the session's policy (only ever stricter than the installed mode).
-    [ "$AUTOUPDATE" = true ] || export DISABLE_AUTOUPDATER=1
-    export CLAUDE_GUARDED=1 CLAUDE_GUARD_SESSION_POLICY="$SECURITY_POLICY"
+    [ "$AUTOUPDATE" = true ] || LAUNCH_ENV[DISABLE_AUTOUPDATER]=1
+    LAUNCH_ENV[CLAUDE_GUARDED]=1
+    LAUNCH_ENV[CLAUDE_GUARD_SESSION_POLICY]="$SECURITY_POLICY"
     # Destructive git (clean -f, reset --hard, forced pushes): refused by the
     # bash hook, or (0, honored only on an install without the hardening
     # floor) a confirmation.
-    if [ "$GIT_HARDENING" = true ]; then export CLAUDE_GUARD_GIT_HARDENING=1; else export CLAUDE_GUARD_GIT_HARDENING=0; fi
+    if [ "$GIT_HARDENING" = true ]; then LAUNCH_ENV[CLAUDE_GUARD_GIT_HARDENING]=1; else LAUNCH_ENV[CLAUDE_GUARD_GIT_HARDENING]=0; fi
     return 0
 }
 
-# exec "$@" with exactly the variables launch_env exported. Bash cannot unset
-# what it cannot name (exported functions, BASH_FUNC_x%%, or `odd.name=`
-# entries of the calling environment), so the environment is rebuilt with
-# env -i from the names bash lists.
+# exec "$@" (bubblewrap, or what starts it) with an empty environment and, on
+# fd 7, the session's variables as bubblewrap arguments (`--setenv NAME
+# VALUE`, NUL-separated; the caller passes `--args 7`). bubblewrap sets them
+# for the sandboxed program only. No value is ever on a command line, where
+# /proc/<pid>/cmdline shows it to every user of the machine, and what bash
+# could not unset by name (exported functions, BASH_FUNC_x%%, `odd.name=`
+# entries of the calling environment) never reaches the session.
 exec_clean() {
     local name
-    local -a vars=()
-    while IFS= read -r name; do
-        vars+=("$name=${!name}")
-    done < <(compgen -e)
-    exec /usr/bin/env -i "${vars[@]}" "$@"
+    local -a args=()
+    for name in "${!LAUNCH_ENV[@]}"; do
+        args+=(--setenv "$name" "${LAUNCH_ENV[$name]}")
+    done
+    [ "${#args[@]}" -gt 0 ] || args=(--setenv CLAUDE_GUARDED 1)
+    exec 7< <(printf '%s\0' "${args[@]}")
+    exec -c "$@"
 }
 
 # --- post-session checks ---------------------------------------------------------
@@ -1788,7 +2031,7 @@ summary() {
     [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
     info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write), their program directories: $tool_note"
     # Names only: the values may be secrets.
-    info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} passed: ${PASS_NAMES[*]:-none}"
+    info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} tmpdir=$SCRATCH_DIR passed: ${PASS_NAMES[*]:-none}"
     [ -z "$ro" ] || info "Read-only in ~/.claude: $ro"
     if [ "$MODE" = check ] && [ "${#MOUNT_MODE[@]}" -gt 0 ]; then
         local src
@@ -1834,20 +2077,38 @@ sandbox_which() {
 # The config line that would show $1 (a canonical path) in the sandbox: the
 # directory right below the home that holds it, as a tool home.
 mount_hint() {
-    local p="$1" rest
+    local p="$1" rest dir key
+    if within "$p" "$CLAUDE_REAL"; then
+        printf 'it is in ~/.claude, whose entries the session gets by name (agent.rw=)'
+        return 0
+    fi
     if within "$p" "$HOME_REAL" && [ "$p" != "$HOME_REAL" ]; then
         rest="${p#"$HOME_REAL"/}"
         case "$rest" in
         .local/share/*/*)
             rest="${rest#.local/share/}"
-            printf 'mount.ro=~/.local/share/%s' "${rest%%/*}"
+            dir="$HOME_REAL/.local/share/${rest%%/*}" key=mount.ro
             ;;
-        */*) printf 'mount.tool=~/%s' "${rest%%/*}" ;;
-        *) printf 'mount.ro=~/%s' "$rest" ;;
+        .local/bin/*) dir="$HOME_REAL/.local/bin" key=mount.ro ;;
+        */*) dir="$HOME_REAL/${rest%%/*}" key=mount.tool ;;
+        *) dir="$p" key=mount.ro ;;
         esac
     else
-        printf 'mount.ro=%s' "$(dirname "$p")"
+        dir=$(dirname "$p") key=mount.ro
     fi
+    # Only what the launcher accepts is proposed: a hint that ends in exit 2
+    # is worse than none.
+    if protected_source "$dir"; then
+        printf '%s cannot be mounted (a protected location): install the tool outside it' "$dir"
+        return 0
+    fi
+    # A directory the shell or the desktop runs from is shown, never handed
+    # over read-write.
+    [ "$key" = mount.tool ] && persistence_fixed "$dir" dir && key=mount.ro
+    case "$dir" in
+    "$HOME_REAL"/*) printf '%s=~/%s' "$key" "${dir#"$HOME_REAL"/}" ;;
+    *) printf '%s=%s' "$key" "$dir" ;;
+    esac
 }
 # True when the project holds a file with one of these names (globs), up to
 # three levels deep, dependency directories left out.
@@ -2085,7 +2346,7 @@ e2e_run() {
         if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
         # A session that follows prints the environment warnings itself.
         if [ "$MODE" = check ]; then launch_env; else launch_env 2>/dev/null; fi
-        exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" "${BWRAP[@]}" -- /bin/bash -p "$GUARD_DIR/bin/claude-guarded-e2e" \
+        exec_clean "$TIMEOUT_BIN" 120 "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- /bin/bash -p "$GUARD_DIR/bin/claude-guarded-e2e" \
             "$GUARD_DIR" "$MANAGED_DIR" "$CLAUDE_BIN" "$SECURITY_POLICY" </dev/null 2>&1
     ) || status=$?
     case "$status" in 0 | 1) ;; *) status=3 ;; esac
@@ -2196,7 +2457,7 @@ main() {
         exec 9< <(printf '%s' "$GITCONFIG_DATA")
         if [ -n "$GPG_PUBKEY_B64" ]; then exec 8< <(base64 -d <<<"$GPG_PUBKEY_B64"); fi
         launch_env
-        exec_clean "$BWRAP_BIN" "${BWRAP[@]}" -- "${cmd[@]}"
+        exec_clean "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?
     trap - INT
     git_watch_report

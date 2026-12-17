@@ -68,15 +68,27 @@ json_esc() {
     JSON_OUT="${s//[[:cntrl:]]/}"
 }
 
-# Values that look like credentials never reach the log: NAME=value for
-# secret-like names, Authorization values, well-known token prefixes and the
-# password of a URL.
+# Values that look like credentials never reach the log: Authorization values,
+# `-u user:password`, the value after an option or a NAME with a secret-like
+# name (`--token x`, `TOKEN=x`, `password: "x y"`, `X-Api-Key: x`), the
+# password of a login (`login -p x`), well-known token prefixes, the
+# credentials of a URL (`://user:pass@`, `://token@`) and signed query
+# strings. Schemes go first: `Authorization: Bearer x` must lose `x`, not the
+# word `Bearer`. Too much is redacted rather than too little (the argument
+# after `--password-stdin` goes as well).
+AUDIT_SECRET_NAME='(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|APIKEY|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIALS?)'
 audit_redact() {
+    local q="[\"']"
     printf '%s' "$1" | sed -E \
-        -e 's/(([A-Za-z0-9_]*(TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Za-z0-9_]*)["'"'"']?[[:space:]]*[=:][[:space:]]*["'"'"']?)[^[:space:]"'"'"'&;|)]{4,}/\1***/Ig' \
-        -e 's/((Bearer|Basic)[[:space:]]+)[A-Za-z0-9._~+\/=-]{8,}/\1***/Ig' \
+        -e 's/((Bearer|Basic)[[:space:]]+)[A-Za-z0-9._~+\/=-]{4,}/\1***/Ig' \
+        -e "s/((^|[[:space:]])(-u|--user|--proxy-user)([[:space:]]+|=)${q}?[^[:space:]:\"']+:)[^[:space:]\"']+/\\1***/g" \
+        -e "s/((^|[[:space:]])--?[A-Za-z0-9-]*${AUDIT_SECRET_NAME}[A-Za-z0-9-]*[[:space:]]+)(\"[^\"]*\"|'[^']*'|[^-<>|&;[:space:]\"'][^[:space:]\"']*)/\\1***/Ig" \
+        -e "s/([[:space:]]login[[:space:]][^|;&]*[[:space:]]-p[[:space:]]+)(\"[^\"]*\"|'[^']*'|[^-[:space:]\"'][^[:space:]\"']*)/\\1***/g" \
+        -e "s/([A-Za-z0-9_-]*${AUDIT_SECRET_NAME}[A-Za-z0-9_-]*${q}?[[:space:]]*[=:][[:space:]]*)(\"[^\"]*\"|'[^']*'|[^[:space:]\"'&;|)]+)/\\1***/Ig" \
         -e 's/(gh[pousr]_|github_pat_|glpat-|sk-|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}/\1***/g' \
-        -e 's#(://[^/:@[:space:]]+:)[^@/[:space:]]+@#\1***@#g' 2>/dev/null
+        -e 's#(://[^/:@[:space:]]+:)[^@/[:space:]]+@#\1***@#g' \
+        -e 's#(://)[^/:@[:space:]]{16,}@#\1***@#g' \
+        -e "s/([?&](sig|signature|key|code|token|access_token|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^&[:space:]\"']+/\\1***/Ig" 2>/dev/null
 }
 
 # What the payload says about the call (session, permission mode, subagent,

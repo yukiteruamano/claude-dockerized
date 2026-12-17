@@ -714,6 +714,29 @@ detect_auto_conf() {
     [[ " ${path_out[*]} " == *" /usr/bin "* ]] || path_out+=(/usr/bin)
     [[ " ${path_out[*]} " == *" /bin "* ]] || path_out+=(/bin)
 
+    # A read-write mount may hold no PATH directory (the launcher refuses the
+    # whole configuration then, on every start): one that does (an activated
+    # virtualenv's bin) is shown read-only instead.
+    local clash
+    local -a rw_kept=()
+    for d in "${rw[@]}"; do
+        clash=""
+        for entry in "${path_out[@]}"; do
+            real="$(realpath -m "${entry/#\~/$HOME_REAL}")"
+            if [ "$real" = "$d" ] || [[ "$real" == "$d"/* ]] || [[ "$d" == "$real"/* ]]; then
+                clash=1
+                break
+            fi
+        done
+        if [ -n "$clash" ]; then
+            skipped+=("$(tilde "$d") read-write (a PATH directory is inside it; mounted read-only)")
+            [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
+        else
+            rw_kept+=("$d")
+        fi
+    done
+    rw=("${rw_kept[@]}")
+
     # Variables: what ~/.claude.json interpolates (${VAR}, ${VAR:-default} in
     # MCP server definitions) and the exported API keys and Claude Code
     # settings.
@@ -807,8 +830,17 @@ do_user() {
     fi
     local launcher="$HOOK_DIR/bin/claude-guarded" link="$USER_BIN_DIR/claude-guarded" tool tmp
     HOME_REAL="$(realpath -m "$HOME")"
-    HOST_HOME_REAL="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)"
-    [ -n "$HOST_HOME_REAL" ] && HOST_HOME_REAL="$(realpath -m "$HOST_HOME_REAL")"
+    # The host home as the launcher finds it (a box whose passwd names its
+    # own home has one too): its PATH directories are hidden in the sandbox.
+    HOST_HOME_REAL=""
+    if [ -f "$launcher" ]; then
+        # shellcheck source=bin/claude-guarded
+        HOST_HOME_REAL="$(source "$launcher" >/dev/null 2>&1 && printf '%s' "$HOST_HOME_REAL")" || HOST_HOME_REAL=""
+    fi
+    if [ -z "$HOST_HOME_REAL" ]; then
+        HOST_HOME_REAL="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)"
+        [ -n "$HOST_HOME_REAL" ] && HOST_HOME_REAL="$(realpath -m "$HOST_HOME_REAL")"
+    fi
 
     if [ "$REMOVE" = true ] && [ "$DRY_RUN" = true ]; then
         # --dry-run writes nothing, --remove included: say what would go.

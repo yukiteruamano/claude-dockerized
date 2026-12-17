@@ -54,7 +54,7 @@
   for what they ask about. A plain `git push` in any spelling asks; an
   alias configured earlier (`git config alias.p push`) still evades it.
 - **Every refusal names its rule and is logged** [T-15]. `deny` records the
-  line of the hook that refused (`[bash-v20:L1311]`, shown to Claude and
+  line of the hook that refused (`[bash-v21:L1311]`, shown to Claude and
   written to the audit log), `deny_reason <reason> <rule>` and
   `deny_policy <id> <reason>` a named rule. `hooks/guard-log.sh` appends one
   JSON line per refusal and per question (never the strict policy's blanket
@@ -83,8 +83,13 @@
   blanks the words that are only text in `DATA_TEXT`, which the text rules
   (`T`) and the vendored tool rules (`CGB_DATA`) judge: a grep pattern, a
   `git commit`/`tag`/`stash`/`notes`/`merge` message, the arguments of
-  `echo`/`printf` and a here-document read by `cat`/`tee`. A word is data
-  only when nothing can run it: no `$` or backtick in it (an expansion is
+  `echo`/`printf`, the filter of `jq`/`gojq`/`jaq`/`yq` (`.env` and
+  `.[].key` there are field names; not with `-f`, a yq `load(…)` or a yq
+  with one positional, and never a filter that reads the whole
+  environment) and a here-document read by `cat`/`tee`. A here-document
+  belongs to the command that carries its `<<` (`pending_seg`): `mkdir -p d
+  && cat > d/f <<'EOF'` is text, `python3 - <<'PY' && cat x` is code. A
+  word is data only when nothing can run it: no `$` or backtick in it (an expansion is
   judged, and `echo $SECRET` prints it), the command alone at the top
   level for `echo`/`printf` (piped, in a group or a substitution it feeds
   something), a quoted heredoc delimiter or a body without `$`, and never
@@ -149,8 +154,27 @@
   `setting.git_hardening=true` **and** `CLAUDE_GUARD_GIT_HARDENING=0`; a
   missing `system.conf` keeps it on.
 - **Dump denials are best effort.** Environment dumps are matched by their
-  common spellings; a program can always print its environment in a way no
-  pattern foresees [T-19].
+  common spellings (`env`, `printenv`, `jq -n env`, `systemctl
+  show-environment`, `{...process.env}`, `Bun.env`…); a program can always
+  print its environment in a way no pattern foresees [T-19].
+- **Printing one credential is refused by its name** [T-19].
+  `secret_print_segment`: `echo`/`printf`/`print` expanding a variable named
+  like a credential (`$GITHUB_TOKEN`, `"${OPENAI_API_KEY}"`), in every
+  quoting. Not a refusal: other names (`$API_URL`, `$CACHE_KEY`), the
+  presence and length forms (`${VAR:+set}`, `${#VAR}`), a redirection into a
+  file and a pipe into `--password-stdin`/`--with-token`. It replaces the
+  vendored `echo-secret`, which matched any name holding KEY, PASS or API
+  and only the unquoted form.
+- **Hidden code is refused, a download asks** [T-08]. Decoded data piped
+  into a shell or an interpreter (`… | base64 -d | sh`, rule `decode-exec`)
+  is refused; decoding alone is ordinary. Text piped into a shell is a
+  command again (`echo 'sudo id' | bash` meets the program rules). A
+  download handed to a shell asks in every spelling: `curl … | sh`, `sh -c
+  "$(curl …)"`, `bash <(curl …)`, `eval "$(wget …)"`.
+- **`git config` keys are a closed list** [T-01]. `GIT_CONFIG_SAFE` holds
+  identity, signing switches and plain preferences (`fetch.prune`,
+  `rebase.autoStash`, `advice.*`); a key that names a program, a path, a
+  URL or a remote is never added to it.
 - **Every file-touching tool and field.** A new tool or input field goes
   into the matcher (`config/managed-settings.json`) and the parsers, with
   corpus cases [T-09]. `LSP`, `Artifact`, `WebFetch`, `WebSearch` and
@@ -199,10 +223,22 @@
   floors: the user config and `--policy` may be stricter, never weaker. The
   hooks accept `CLAUDE_GUARD_SESSION_POLICY` only when it is stricter
   (unknown → strict) [T-03].
-- **The environment is rebuilt, never inherited.** Only the terminal/locale
-  defaults, `env.pass` names and the env file reach the session, exported in
-  a subshell (never on a command line). `env_key_forbidden` is the single
-  list of refused names: extend it, never special-case a caller.
+- **The environment is a list, never the launcher's own.** Only the
+  terminal/locale defaults, `env.pass` names and the env file reach the
+  session. `launch_env` builds them in the `LAUNCH_ENV` array from the
+  calling environment as the kernel holds it (`read_caller_env`,
+  `/proc/self/environ`) and `exec_clean` hands them to bubblewrap as
+  `--setenv` arguments on a descriptor (`--args 7`) with an empty
+  environment (`exec -c`): nothing is exported or unset in the launcher's
+  shell and no value is on a command line. Exporting them was the bug: a
+  line `BWRAP_BIN=./x` or `SECURITY_POLICY=none` of the env file (or of the
+  project's `.env`) replaced the launcher's variable of that name, and a
+  variable the caller exported under such a name was unset, leaving the
+  session policy blank. `env_key_forbidden` is the single list of refused
+  names (runtime, shell, git, sandbox): extend it, never special-case a
+  caller. The project's `.env` goes through `dotenv_key_forbidden` on top
+  (where Claude Code and its tools connect, proxies, certificate stores,
+  toolchain homes, editors) and loses to `env.pass` and to the env file.
 - **One gate per question.** `protected_source` decides what may be mounted
   (and the project), `persistence_target` what may be writable;
   `install.sh user` sources them from the launcher, so the detection never
@@ -215,12 +251,36 @@
 - `bin/claude-guarded` must stay sourceable: the top level only defines
   variables and functions; `main` runs only when executed.
 - **Secrets come through the environment, not through files.** The
-  project's dotenv files are masked (`add_file_masks`: `/dev/null` bound
-  over each, after every other mount) unless `setting.dotenv=visible`;
-  `setting.dotenv=env` loads `KEY=VALUE` lines of the project's `.env`
-  before the user's env file (which wins), through the same
-  `env_key_forbidden` gate, skipping what it refuses instead of failing:
-  the file is the repository's, not the user's.
+  project's dotenv files are masked (`add_file_masks` → `mask_bind`: an
+  empty read-only regular file of the launcher's state dir bound over each,
+  after every other mount; never `/dev/null`, which bubblewrap binds
+  `nodev`, so every open fails with "Permission denied" and git cannot hash
+  a tracked file) unless `setting.dotenv=visible`; `setting.dotenv=env`
+  loads `KEY=VALUE` lines of the project's `.env` first (the pass-through
+  names and the user's env file win), through `dotenv_key_forbidden`,
+  skipping and naming what it refuses instead of failing: the file is the
+  repository's, not the user's.
+- **One definition of a dotenv file.** `.env` alone or with a suffix after
+  `.`, `-` or `_`; not a template (a suffix part that says example, sample,
+  template, dist or defaults), a longer word (`.envrc`, `.envoy.yaml`) or a
+  directory (`.env/bin/activate`). `dotenv_name` in the launcher and the
+  file hook and `is_dotenv` in the bash hook must agree: a name only one of
+  them knows is either readable in the session or refused for nothing.
+- **A hidden directory stays hidden.** Nothing is bound inside a `hide=`
+  directory of the project after its tmpfs (`hidden_in_project`): a nested
+  repository's `.git` or a dotenv mask there would bring the tree back.
+- **Toolchain homes run outside too.** `mount.tool` homes are writable
+  (downloads, caches) with `bin/` read-only; the files a shell sources at
+  start-up or the tool reads as configuration (`TOOL_STARTUP`: `env`,
+  `nvm.sh`, `config.toml`…) are read-only as well.
+- **The host home is found, not assumed.** `host_home_detect`: the passwd
+  home when it differs from `$HOME`, else the host's own passwd
+  (`/run/host/etc/passwd`), `DISTROBOX_HOST_HOME` or the user's directory
+  under `/home` that holds `$HOME`. A box whose passwd names its own home
+  would otherwise leave the real home visible. Where there is none (a plain
+  host install) the dot-directories of `$HOME` are its own: toolchain homes
+  and `~/.cache` stay mountable, the credential stores are named one by one
+  in `protected_source`.
 - **Nothing extra in the guard dir.** The preflight compares every file
   there with `manifest.sha256`; a file the installer did not write fails
   it. The audit log lives in the user's `~/.local/state/claude-guard`, the

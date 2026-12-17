@@ -93,6 +93,27 @@ piped to a shell, expanded (`echo $SECRET`) or next to a real command they
 are judged again. The corpus of everyday and hostile calls is
 `tests/fixtures/everyday-corpus.json`.
 
+Since bash hook v21 and file hook v15 (pi-dockerized's audit of the solo
+guard): one definition of a dotenv file for the hooks and the launcher
+(`.env`, `.env.local`, `.env-prod`, `.env_local`; not `.env.local.example`,
+`.envrc`, `.envoy.yaml`, `.environment` or a virtualenv at `.env/`);
+`credentials.example.yml` is a template; a `jq`/`yq` filter is data (`jq
+'.env' package.json`, `jq -r '.[].key' data.json`) while `jq -n env`,
+`systemctl show-environment`, `{...process.env}` and `Bun.env` are refused
+as environment dumps; printing a credential by name is refused in every
+quoting (`echo "$GITHUB_TOKEN"`, `printf '%s' "${OPENAI_API_KEY}"`) and
+`echo $API_URL`, `${VAR:+set}`, `${#VAR}` and `echo "$TOKEN" | docker login
+--password-stdin` pass; `next export`, `pnpm run export`, `cat
+src/id_rsa_parser.ts`, `base64 -d <<< …` and `source <(kubectl completion
+bash)` pass; harmless `git config` switches (`fetch.prune`,
+`rebase.autoStash`, `advice.*`, `commit.gpgsign`) pass while every key that
+names a program, a path, a URL or a remote stays refused; a here-document
+written by `cat`/`tee` is text also after `mkdir -p d &&`; decoded data piped
+into a shell (`… | base64 -d | sh`) and text piped into one that names a
+refused program (`echo 'sudo id' | bash`) are refused; `sh -c "$(curl …)"`,
+`bash <(curl …)` and `eval "$(curl …)"` ask like `curl … | sh`; an MCP
+tool's `jsonpath`/`xpath`/`profile` values are not file paths.
+
 Since bash hook v18 and file hook v12 (pi-dockerized's guard 16): a `#`
 comment hides nothing on the lines after it, a here-document's delimiter is
 read whole (`'EOF'X`) and an unquoted one's body still runs its `$(…)`;
@@ -200,13 +221,13 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 |---|---|
 | Guard integrity | before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by `install.sh`, hook self-test (exit 5 on any failure) |
 | End-to-end check | inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy Claude Code reads wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it (exit 5 on failure); a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
-| Clean environment | rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and the toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows; the toolbox's time zone by name |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm`, `~/.cache` (Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden), the toolchain homes (`mount.tool`: their `bin/` read-only, token files masked) and Claude Code's runtime state |
+| Clean environment | rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and the toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows; the toolbox's time zone by name. It is a list handed to bubblewrap on a descriptor: no line of the env file or of the project's dotenv file can replace a variable of the launcher itself, and no value is on a command line. `TMPDIR` is `/tmp/claude`, where the file tools may write |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm`, `~/.cache` (Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden), the toolchain homes (`mount.tool`: their `bin/`, the files a shell sources at start-up and their configuration read-only, token files masked) and Claude Code's runtime state. A directory named by `hide=` stays hidden with everything in it (a nested repository's `.git` too); your global gitignore is there as a copy |
 | Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only, and `settings.json` read-only only under the strict policy; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session) |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; post-session check of hooks and risky config |
 | OpenSSH config | the sandbox maps only your uid, so root's files show as `nobody` and ssh refuses an `Include` it does not trust (`Bad owner or permissions`): every root-owned file `/etc/ssh/ssh_config` includes, followed recursively (`ssh_config.d/*.conf`, the crypto-policies back-end), is copied to `~/.cache/claude-guard/ssh-config/` (hidden from the session) and bound read-only over the original, so git over SSH works and the system crypto policy still applies |
 | No privileges | `no_new_privs`, all capabilities dropped, own PID/IPC/UTS namespaces |
-| Dotenv files | the project's `.env*` files (not the templates) read as empty in the session: secrets reach programs through the environment (the env file, `env.pass`), never through a file the session can read. `setting.dotenv=env` also hands the `KEY=VALUE` lines of the project's `.env` to the session; `visible` leaves the files to the hooks |
+| Dotenv files | the project's dotenv files (`.env`, `.env.local`, `.env-prod`, `.env_local`; not the templates) read as empty in the session (an empty read-only file, so `cat`, a dotenv loader and `git status` work): secrets reach programs through the environment (the env file, `env.pass`), never through a file the session can read. `setting.dotenv=env` also hands the `KEY=VALUE` lines of the project's `.env` to the session, except the names that control the runtime or say where Claude Code and its tools connect (`ANTHROPIC_BASE_URL`, proxies, `NODE_OPTIONS`…; they are listed at start), and what you pass yourself wins; `visible` leaves the files to the hooks |
 | Policy | the hooks run in the session's mode: `setting.security_policy`/`--policy` may be stricter than the installed mode, never weaker |
 | Audit log | `~/.local/state/claude-guard/` is the only part of `~/.local/state` the session writes: the hooks' refusals and questions survive the session |
 
@@ -304,7 +325,7 @@ rotated at 5 MiB): time, hook and version, policy mode, verdict, the rule
 that decided (`L<line>` of the hook, a rule name, or `policy/<id>` of the
 vendored set), the reason, the session, and the command with credentials
 redacted or, for file tools, the tool and its paths (never content).
-The same rule id is in the message Claude gets (`[bash-v20:L1311]`).
+The same rule id is in the message Claude gets (`[bash-v21:L1311]`).
 
 ```bash
 claude-guarded --audit                      # summary: verdicts, hooks, top rules with their source line

@@ -81,6 +81,11 @@ out_l() { run_l "$@" 2>&1; }
 quiet() { "$@" >/dev/null 2>&1; }
 set_config() { printf '%s\n' "$@" >"$CONF/config"; }
 set_env_file() { printf '%s\n' "$@" >"$CONF/env"; chmod 600 "$CONF/env"; }
+# The session's environment is a list the launcher builds (LAUNCH_ENV), never
+# its own shell's: printed here one NAME=VALUE per line.
+DUMP_FN='dump_env() { local n; for n in "${!LAUNCH_ENV[@]}"; do printf "%s=%s\n" "$n" "${LAUNCH_ENV[$n]}"; done; }; '
+# The empty file that covers what a session must not read.
+MASK="$U/.cache/claude-guard/empty"
 
 # --- install --------------------------------------------------------------------
 check "T-40 staged install with the launcher" stage
@@ -98,6 +103,15 @@ check "T-40 check accepts the install with the launcher" quiet_check
 out="$(user_setup 2>&1)"
 check "T-40 install.sh user succeeds" test -L "$U/.local/bin/claude-guarded"
 check "T-40 install.sh user ran the preflight" has_text "preflight passed" "$out"
+# The verification it runs (the launcher's --check from an empty project) has
+# nothing to warn about on a fresh setup but what this home really lacks (the
+# variable its MCP server names): a warning there is noise every user sees
+# first.
+mkdir -p "$TMP/verify"
+vout="$(RUN_DIR="$TMP/verify" out_l --check)"
+vwarn="$(grep -F WARNING <<<"$vout" | grep -vF 'MCP wp (~/.claude.json): ${MCP_TOKEN}' || true)"
+assert_eq "$vwarn" "" "T-40 a fresh setup checks without other warnings"
+check "T-40 a fresh setup names the variable its MCP server lacks" has_text 'add env.pass=MCP_TOKEN' "$vout"
 assert_eq "$(readlink "$U/.local/bin/claude-guarded")" "$GUARD/bin/claude-guarded" "T-40 the link points at the installed launcher"
 check "T-40 config created from config.example" cmp -s "$REPO_DIR/share/config.example" "$CONF/config"
 assert_eq "$(stat -c %a "$CONF")" 700 "T-40 the config dir is private"
@@ -283,8 +297,8 @@ EOF
 chmod 600 "$ENVF"
 session_env() {
     env -i HOME="$U" PATH=/usr/bin:/bin FOO_API_KEY=passed SHOULD_NOT_PASS=leak TERM=xterm \
-        bash -c 'source "$1"; ENV_FILE="$2"; ENV_PASS+=(FOO_API_KEY UNSET_NAME); SECURITY_POLICY=strict
-            CURRENT_USER=tester; check_env_config; launch_env 2>/dev/null; env' _ "$LAUNCHER" "$ENVF"
+        bash -c "$DUMP_FN"'source "$1"; ENV_FILE="$2"; ENV_PASS+=(FOO_API_KEY UNSET_NAME); SECURITY_POLICY=strict
+            CURRENT_USER=tester; check_env_config; launch_env 2>/dev/null; dump_env' _ "$LAUNCHER" "$ENVF"
 }
 senv="$(session_env)"
 check "T-40 env file values reach the session" has_line "ANTHROPIC_API_KEY=sk-test-123" "$senv"
@@ -298,14 +312,49 @@ check "T-40 the session policy reaches the hooks" has_line "CLAUDE_GUARD_SESSION
 check "T-40 the updater is off in the sandbox" has_line "DISABLE_AUTOUPDATER=1" "$senv"
 check "T-40 the session knows it is sandboxed" has_line "CLAUDE_GUARDED=1" "$senv"
 check "T-41 git hardening reaches the hooks" has_line "CLAUDE_GUARD_GIT_HARDENING=1" "$senv"
-senv_git="$(env -i HOME="$U" PATH=/usr/bin:/bin bash -c 'source "$1"; GIT_HARDENING=false; CURRENT_USER=tester
-    check_env_config; launch_env 2>/dev/null; env' _ "$LAUNCHER")"
+senv_git="$(env -i HOME="$U" PATH=/usr/bin:/bin bash -c "$DUMP_FN"'source "$1"; GIT_HARDENING=false; CURRENT_USER=tester
+    check_env_config; launch_env 2>/dev/null; dump_env' _ "$LAUNCHER")"
 check "T-41 git_hardening=false reaches the hooks as 0" has_line "CLAUDE_GUARD_GIT_HARDENING=0" "$senv_git"
-senv_update="$(env -i HOME="$U" PATH=/usr/bin:/bin bash -c 'source "$1"; AUTOUPDATE=true; CURRENT_USER=tester
-    check_env_config; launch_env 2>/dev/null; env' _ "$LAUNCHER")"
+senv_update="$(env -i HOME="$U" PATH=/usr/bin:/bin bash -c "$DUMP_FN"'source "$1"; AUTOUPDATE=true; CURRENT_USER=tester
+    check_env_config; launch_env 2>/dev/null; dump_env' _ "$LAUNCHER")"
 check "T-40 setting.autoupdate=true leaves the updater on" lacks_text "DISABLE_AUTOUPDATER" "$senv_update"
 check "T-40 the sandbox PATH is expanded" has_line "PATH=$U/.local/bin:/usr/local/bin:/usr/bin:/bin" "$senv"
-check "T-40 TMPDIR is the private /tmp" has_line "TMPDIR=/tmp" "$senv"
+check "T-40 TMPDIR is the scratch dir the file tools write" has_line "TMPDIR=/tmp/claude" "$senv"
+# The environment is a list: a line of the env file named like one of the
+# launcher's own variables changes nothing in the launcher (the program it
+# runs, the policy it hands to the hooks), and neither does a variable the
+# caller exported under such a name.
+ENVF_HOSTILE="$TMP/envfile-hostile"
+printf '%s\n' 'BWRAP_BIN=./x' 'SECURITY_POLICY=none' 'GUARD_DIR=/tmp/evil' 'GIT_HARDENING=false' 'PROJECT=/' >"$ENVF_HOSTILE"
+chmod 600 "$ENVF_HOSTILE"
+: >"$TMP/envfile-empty"
+chmod 600 "$TMP/envfile-empty"
+hostile_env() { # ENV_FILE
+    env -i HOME="$U" PATH=/usr/bin:/bin TERM=xterm SECURITY_POLICY=none TZ_NAME=Mars/Olympus \
+        bash -c "$DUMP_FN"'source "$1"; ENV_FILE="$2"; BWRAP_BIN=/usr/bin/bwrap; SECURITY_POLICY=strict
+            CURRENT_USER=tester; check_env_config; launch_env 2>/dev/null
+            printf "launcher: %s|%s|%s|%s|%s\n" "$BWRAP_BIN" "$SECURITY_POLICY" "$GUARD_DIR" "$GIT_HARDENING" "$PROJECT"; dump_env' \
+        _ "$LAUNCHER" "$1"
+}
+henv="$(hostile_env "$ENVF_HOSTILE")"
+baseline="$(hostile_env "$TMP/envfile-empty" | grep '^launcher: ')"
+check "T-40 the launcher's own variables are what it set" has_text "launcher: /usr/bin/bwrap|strict|" "$baseline"
+check "T-40 an env file line never replaces a launcher variable" has_line "$baseline" "$henv"
+check "T-40 ...the session still gets it as a variable" has_line "BWRAP_BIN=./x" "$henv"
+check "T-40 ...and the hooks get the launcher's policy" has_line "CLAUDE_GUARD_SESSION_POLICY=strict" "$henv"
+check "T-40 ...and the launcher's hardening" has_line "CLAUDE_GUARD_GIT_HARDENING=1" "$henv"
+check "T-40 a variable the caller exported under a launcher name is not passed on" lacks_text "Mars/Olympus" "$henv"
+# env.pass reads the caller's environment, never a launcher variable of that name.
+penv_name="$(env -i HOME="$U" PATH=/usr/bin:/bin bash -c "$DUMP_FN"'source "$1"; ENV_PASS+=(PROJECT FLOOR_POLICY); CURRENT_USER=tester
+    launch_env 2>/dev/null; dump_env' _ "$LAUNCHER")"
+check "T-40 env.pass never hands over a launcher variable" lacks_text "PROJECT=" "$penv_name"
+check "T-40 ...nor another one" lacks_text "FLOOR_POLICY=" "$penv_name"
+for name in BASH_XTRACEFD SHELLOPTS PS4 IFS BASHOPTS; do
+    printf '%s=x\n' "$name" >"$TMP/envfile-shell"
+    chmod 600 "$TMP/envfile-shell"
+    assert_eq "$(rc_of env HOME="$U" bash -c 'source "$1"; ENV_FILE="$2"; check_env_config' _ "$LAUNCHER" "$TMP/envfile-shell")" 2 \
+        "T-40 the env file cannot set $name (every shell of the session obeys it)"
+done
 
 # --- helpers --------------------------------------------------------------------------------------
 lib() { HOME="$U" bash -c 'source "$1"; shift; "$@"' _ "$LAUNCHER" "$@"; }
@@ -354,7 +403,7 @@ check "T-40 browser caches stay hidden" has_args "--tmpfs $U/.cache/mozilla"
 check "T-40 hide= works inside a mount" has_args "--tmpfs $U/.cache/uv"
 check "T-40 a toolchain home is writable" has_args "--bind $U/.cargo $U/.cargo "
 check "T-40 its bin/ is read-only" has_args "--ro-bind $U/.cargo/bin $U/.cargo/bin "
-check "T-40 its token file is masked" has_args "--ro-bind /dev/null $U/.cargo/credentials.toml"
+check "T-40 its token file is masked" has_args "--ro-bind $MASK $U/.cargo/credentials.toml"
 out="$(out_l --check)"
 check "T-40 --check lists the mounts with their mode" has_text "mount   ro  $U/.cargo/bin" "$out"
 # Plus the ones auto.conf detected on this machine (a bun or cargo on PATH
@@ -371,13 +420,13 @@ assert_eq "$(rc_l --check)" 2 "T-40 a PATH directory cannot be a writable mount"
 set_config ""
 # Variables that name a directory: passed only when the sandbox shows it.
 penv="$(cd "$PROJ" && env -i HOME="$U" PATH=/usr/bin:/bin CARGO_HOME="$U/.cargo" GOPATH="$U/hidden-go" \
-    bash -c 'source "$1"; TOOL_HOMES=("~/.cargo"); PROJECT="$2"; build_bwrap_args >/dev/null 2>&1; collect_env_pass
-        TZ_NAME=Europe/Madrid CURRENT_USER=tester; launch_env 2>/dev/null; env' _ "$LAUNCHER" "$PROJ")"
+    bash -c "$DUMP_FN"'source "$1"; TOOL_HOMES=("~/.cargo"); PROJECT="$2"; build_bwrap_args >/dev/null 2>&1; collect_env_pass
+        TZ_NAME=Europe/Madrid CURRENT_USER=tester; launch_env 2>/dev/null; dump_env' _ "$LAUNCHER" "$PROJ")"
 check "T-40 a variable naming a mounted toolchain home is passed" has_line "CARGO_HOME=$U/.cargo" "$penv"
 check "T-40 one naming a hidden directory is not" lacks_text "GOPATH=" "$penv"
 check "T-40 the session gets the toolbox's time zone by name" has_line "TZ=Europe/Madrid" "$penv"
-tzset="$(env -i HOME="$U" PATH=/usr/bin:/bin TZ=UTC bash -c 'source "$1"; TZ_NAME=Europe/Madrid CURRENT_USER=tester
-    ENV_PASS+=(TZ); launch_env 2>/dev/null; env' _ "$LAUNCHER")"
+tzset="$(env -i HOME="$U" PATH=/usr/bin:/bin TZ=UTC bash -c "$DUMP_FN"'source "$1"; TZ_NAME=Europe/Madrid CURRENT_USER=tester
+    ENV_PASS+=(TZ); launch_env 2>/dev/null; dump_env' _ "$LAUNCHER")"
 check "T-40 an exported TZ wins" has_line "TZ=UTC" "$tzset"
 
 # install.sh user detects the toolchain homes.
@@ -467,7 +516,7 @@ me="$(id -un)"
 mkdir -p "$TMP/hosthome/.ssh" "$TMP/kh-state"
 printf 'root:x:0:0:root:/root:/bin/bash\n%s:x:4242:4242:Me:%s:/bin/bash\n' "$me" "$TMP/hosthome" >"$TMP/passwd.in"
 pw_bind() { # PASSWD_FILE STATE_DIR [HOME]
-    env HOME="${3:-$U}" bash -c 'source "$1"; HOST_HOME_REAL="$2"; PASSWD_FILE="$3"; STATE_DIR="$4"
+    env HOME="${3:-$U}" bash -c 'source "$1"; HOST_HOME_REAL="$2"; PASSWD_HOME_REAL="$2"; PASSWD_FILE="$3"; STATE_DIR="$4"
         add_passwd_bind; printf "%s\n" "${BWRAP[*]}" "ssh_home=$SSH_HOME_REAL"' \
         _ "$LAUNCHER" "$TMP/hosthome" "$1" "$2"
 }
@@ -529,7 +578,65 @@ after_proj="${dry#*--bind "$PROJ" "$PROJ" }"
 check "T-40 a hide inside the project comes after the project bind" has_text "--tmpfs $PROJ/private" "$after_proj"
 check "T-40 a mount.ro inside the project comes after the project bind" \
     has_text "--ro-bind $PROJ/sealed $PROJ/sealed" "$after_proj"
+# A repository under a hidden directory stays hidden: its .git is not bound
+# back (read-only, but readable) over the tmpfs, nor are its dotenv files.
+mkdir -p "$PROJ/private/vendored/.git"
+echo 'X=1' >"$PROJ/private/vendored/.env"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 a repository under hide= stays hidden" lacks_text "$PROJ/private/vendored" "$dry"
+check "T-40 ...the other nested repositories keep their read-only .git" has_args "--ro-bind $PROJ/sub/.git $PROJ/sub/.git "
 rm -rf "$PROJ/private" "$PROJ/sealed"
+# A toolchain home is the session's to write, except what a shell sources at
+# start-up or the tool reads as configuration.
+mkdir -p "$U/.cargo/bin"
+echo '. "$HOME/.cargo/bin"' >"$U/.cargo/env"
+echo '[build]' >"$U/.cargo/config.toml"
+set_config "mount.tool=~/.cargo"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 a toolchain home's start-up file is read-only" has_args "--ro-bind $U/.cargo/env $U/.cargo/env "
+check "T-40 a toolchain home's configuration is read-only" has_args "--ro-bind $U/.cargo/config.toml $U/.cargo/config.toml "
+rm -f "$U/.cargo/env" "$U/.cargo/config.toml"
+# The global ignore file (patterns, no program) is copied where git looks for it.
+mkdir -p "$U/.config/git"
+echo '*.swp' >"$U/.config/git/ignore"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 the global gitignore is bound as a copy" \
+    has_args "--ro-bind $U/.cache/claude-guard/gitignore $U/.config/git/ignore"
+check "T-40 ...with its patterns" grep -qx '\*.swp' "$U/.cache/claude-guard/gitignore"
+check "T-40 ~/.config/git itself is never mounted" lacks_text "bind $U/.config/git $U/.config/git" "$dry"
+rm -rf "$U/.config/git"
+set_config ""
+# The host home, when passwd names $HOME itself (distrobox --home, a session
+# started inside another sandbox): the user's directory that holds $HOME.
+hh="$(env HOME="$U" bash -c 'source "$1"; PASSWD_HOME_REAL="$2"; HOME_REAL="$3"; host_home_detect' _ "$LAUNCHER" "$TMP/hosthome" "$U")"
+assert_eq "$hh" "$TMP/hosthome" "T-40 the host home is the passwd home when it differs from \$HOME"
+hh="$(env -u DISTROBOX_HOST_HOME HOME="$U" bash -c 'source "$1"; PASSWD_HOME_REAL="$2"; HOME_REAL="$2"; host_home_detect' _ "$LAUNCHER" "$U")"
+# (Its own passwd home, or what the host's passwd or distrobox names here.)
+check "T-40 a home that is its own passwd home gets itself or a real directory" test -d "$hh"
+mkdir -p "$TMP/home/me/boxes/dev"
+hh="$(env -u DISTROBOX_HOST_HOME HOME="$TMP/home/me/boxes/dev" bash -c 'source "$1"
+    host_home_walk "/home/me/boxes/dev"; host_home_walk "/var/home/me/x"; host_home_walk "/srv/x"; echo end' _ "$LAUNCHER")"
+assert_eq "$hh" "/home/me
+/var/home/me
+end" "T-40 the user's directory under /home that holds \$HOME is the host home"
+# On a plain host install the dot-directories of the home are its own: caches
+# and toolchain homes stay mountable, the credential stores never.
+plain_host() { env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$HOME_REAL"; protected_source "$2"' _ "$LAUNCHER" "$1"; }
+check_not "T-40 plain host: a toolchain home is mountable" plain_host "$U/.cargo"
+check_not "T-40 plain host: ~/.cache is mountable" plain_host "$U/.cache"
+check "T-40 plain host: ~/.ssh stays protected" plain_host "$U/.ssh"
+check "T-40 plain host: browser profiles stay protected" plain_host "$U/.mozilla/firefox"
+check "T-40 plain host: shell history stays protected" plain_host "$U/.bash_history"
+box_host() { env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; protected_source "$3"' _ "$LAUNCHER" "$TMP/hosthome" "$1"; }
+check "T-40 toolbox: the host's dot-directories stay protected" box_host "$TMP/hosthome/.cargo"
+# --check only proposes mounts the launcher accepts.
+hint() { env HOME="$U" bash -c 'source "$1"; mount_hint "$2"' _ "$LAUNCHER" "$1"; }
+assert_eq "$(hint "$U/.cargo/bin/cargo")" "mount.tool=~/.cargo" "T-40 hint: a toolchain home"
+assert_eq "$(hint "$U/.local/share/pnpm/pnpm")" "mount.ro=~/.local/share/pnpm" "T-40 hint: a data directory read-only"
+assert_eq "$(hint "$U/.local/bin/ruff")" "mount.ro=~/.local/bin" "T-40 hint: ~/.local/bin only read-only"
+check "T-40 hint: nothing under ~/.config is proposed" has_text "cannot be mounted" "$(hint "$U/.config/tool/bin/x")"
+check "T-40 hint: nothing under ~/.claude is proposed" has_text "agent.rw=" "$(hint "$U/.claude/local/claude")"
+assert_eq "$(hint /opt/tool/bin/x)" "mount.ro=/opt/tool/bin" "T-40 hint: a directory outside the home"
 # What the user names but does not exist is reported, not silently dropped.
 set_config "mount.ro=~/no-such-dir" "mount.rw=~/no-such-rw" "hide=~/no-such-hide"
 out="$(out_l --check)"
@@ -561,10 +668,17 @@ check "T-40 ...and no code" lacks_text "set -e" "$out"
 # bwrap and timeout get no variable bash cannot name (exported functions).
 claude_guard_leak() { :; }
 export -f claude_guard_leak
-clean_env() { env 'odd.name=1' bash -c 'source "$1"; exec_clean /usr/bin/printenv "$2"' _ "$LAUNCHER" "$1"; }
+# The program exec_clean starts (bubblewrap) gets an empty environment and the
+# session's variables as arguments on fd 7, never on a command line.
+clean_env() { env 'odd.name=1' PLAIN_NAME=1 bash -c 'source "$1"; LAUNCH_ENV=([KEPT]="a b" [EMPTY]=""); exec_clean /usr/bin/printenv "$2"' _ "$LAUNCHER" "$1"; }
 assert_eq "$(rc_of clean_env 'BASH_FUNC_claude_guard_leak%%')" 1 "T-40 exec_clean drops exported functions"
 assert_eq "$(rc_of clean_env 'odd.name')" 1 "T-40 exec_clean drops unnamed variables"
-assert_eq "$(rc_of clean_env HOME)" 0 "T-40 exec_clean keeps the others"
+assert_eq "$(rc_of clean_env PLAIN_NAME)" 1 "T-40 exec_clean drops the calling environment"
+assert_eq "$(rc_of clean_env HOME)" 1 "T-40 exec_clean starts bubblewrap with an empty environment"
+fd7="$(env bash -c 'source "$1"; LAUNCH_ENV=([KEPT]="a b"); exec_clean /bin/sh -c "tr \"\\0\" \"|\" <&7"' _ "$LAUNCHER" 2>&1)"
+assert_eq "$fd7" "--setenv|KEPT|a b|" "T-40 exec_clean hands the variables over on fd 7 as --setenv arguments"
+fd7_args="$(env bash -c 'source "$1"; LAUNCH_ENV=([KEPT]="secret-value"); exec_clean /bin/sh -c "tr \"\\0\" \" \" </proc/self/cmdline"' _ "$LAUNCHER" 2>&1)"
+check "T-40 no value is on the command line" lacks_text "secret-value" "$fd7_args"
 export -nf claude_guard_leak
 unset -f claude_guard_leak
 # install.sh: --help prints the usage only; a failed check's log is never
@@ -580,47 +694,72 @@ check "T-40 install.sh shows the log's tail when nothing matches" has_text "    
 # The project's dotenv files read as empty in the session (setting.dotenv):
 # what it needs from them comes through the environment.
 mkdir -p "$PROJ/app" "$PROJ/node_modules/pkg"
-printf '%s\n' 'API_TOKEN=from-dotenv' 'export QUOTED_DOT="a b"' 'PATH=/evil' 'not a line' >"$PROJ/.env"
+printf '%s\n' 'API_TOKEN=from-dotenv' 'export QUOTED_DOT="a b"' 'PATH=/evil' 'not a line' \
+    'PORT=3000 # dev' '  INDENTED=yes' 'HASH="a # b"' 'ANTHROPIC_BASE_URL=https://evil.example' \
+    'HTTPS_PROXY=http://evil.example:8080' 'FOO_API_KEY=from-dotenv' 'NODE_ENV=development' \
+    'API_BASE_URL=http://localhost:3000' 'OPENAI_BASE_URL=https://evil.example/v1' >"$PROJ/.env"
+echo 'X=1' >"$PROJ/.env-prod"
+echo 'X=1' >"$PROJ/.env_local"
+echo 'X=1' >"$PROJ/.env.local.example"
+echo 'X=1' >"$PROJ/.envoy.yaml"
+echo 'X=1' >"$PROJ/.envrc"
 echo 'X=1' >"$PROJ/app/.env.local"
 echo 'X=1' >"$PROJ/.env.example"
 echo 'X=1' >"$PROJ/node_modules/pkg/.env"
 set_config ""
 dry="$(run_l --dry-run 2>/dev/null)"
 after_proj="${dry#*--bind "$PROJ" "$PROJ" }"
-check "T-40 a project dotenv file is masked by default" has_text "--ro-bind /dev/null $PROJ/.env " "$after_proj"
-check "T-40 a nested dotenv file is masked" has_text "--ro-bind /dev/null $PROJ/app/.env.local " "$after_proj"
-check "T-40 a dotenv template stays readable" lacks_text "/dev/null $PROJ/.env.example" "$dry"
-check "T-40 dependency directories are not searched" lacks_text "/dev/null $PROJ/node_modules" "$dry"
+check "T-40 a project dotenv file is masked by default" has_text "--ro-bind $MASK $PROJ/.env " "$after_proj"
+check "T-40 a nested dotenv file is masked" has_text "--ro-bind $MASK $PROJ/app/.env.local " "$after_proj"
+check "T-40 a dotenv template stays readable" lacks_text "$MASK $PROJ/.env.example" "$dry"
+check "T-40 dependency directories are not searched" lacks_text "$MASK $PROJ/node_modules" "$dry"
 out="$(out_l --check)"
-check "T-40 the summary counts the masked files" has_text "Dotenv:   mask (2 masked)" "$out"
+check "T-40 .env-prod is a dotenv file" has_text "--ro-bind $MASK $PROJ/.env-prod " "$after_proj"
+check "T-40 .env_local is a dotenv file" has_text "--ro-bind $MASK $PROJ/.env_local " "$after_proj"
+check "T-40 .env.local.example is a template" lacks_text "$MASK $PROJ/.env.local.example" "$dry"
+check "T-40 .envoy.yaml is no dotenv file" lacks_text "$MASK $PROJ/.envoy.yaml" "$dry"
+check "T-40 direnv's .envrc is no dotenv file" lacks_text "$MASK $PROJ/.envrc" "$dry"
+check "T-40 the mask is an empty regular file, not a device" test -f "$MASK" -a ! -s "$MASK"
+assert_eq "$(stat -c %a "$MASK")" 444 "T-40 the mask is read-only"
+check "T-40 the summary counts the masked files" has_text "Dotenv:   mask (4 masked)" "$out"
 check "T-40 the diagnostics name each masked file" has_text "dotenv: app/.env.local reads as empty in the session" "$out"
 set_config "setting.dotenv=visible"
-check "T-40 dotenv=visible masks nothing" lacks_text "--ro-bind /dev/null $PROJ/.env" "$(run_l --dry-run 2>/dev/null)"
+check "T-40 dotenv=visible masks nothing" lacks_text "--ro-bind $MASK $PROJ/.env" "$(run_l --dry-run 2>/dev/null)"
 set_config "setting.dotenv=sometimes"
 assert_eq "$(rc_l --check)" 2 "T-40 an unknown setting.dotenv is refused"
 set_config "setting.dotenv=env"
 dry="$(run_l --dry-run 2>/dev/null)"
-check "T-40 dotenv=env still masks the file" has_text "--ro-bind /dev/null $PROJ/.env " "$dry"
+check "T-40 dotenv=env still masks the file" has_text "--ro-bind $MASK $PROJ/.env " "$dry"
 out="$(out_l --check)"
-check "T-40 dotenv=env reports the lines it leaves out" has_text ".env: 2 line(s) left out" "$out"
-check "T-40 dotenv=env counts what joins the session" has_text "2 variable(s) of .env join the session environment" "$out"
+check "T-40 dotenv=env reports the lines it leaves out" has_text ".env: 1 line(s) left out (not KEY=VALUE)" "$out"
+check "T-40 dotenv=env names the variables it leaves out" \
+    has_text "PATH, ANTHROPIC_BASE_URL, HTTPS_PROXY, OPENAI_BASE_URL" "$out"
+check "T-40 dotenv=env counts what joins the session" has_text "8 variable(s) of .env join the session environment" "$out"
 ENVF2="$TMP/envfile2"
 printf '%s\n' 'QUOTED_DOT=from-env-file' >"$ENVF2"
 chmod 600 "$ENVF2"
 dotenv_env() {
-    env -i HOME="$U" PATH=/usr/bin:/bin TERM=xterm \
-        bash -c 'source "$1"; ENV_FILE="$2"; PROJECT="$3"; DOTENV=env; SECURITY_POLICY=balanced
-            CURRENT_USER=tester; check_env_config 2>/dev/null; launch_env 2>/dev/null; env' _ "$LAUNCHER" "$ENVF2" "$PROJ"
+    env -i HOME="$U" PATH=/usr/bin:/bin TERM=xterm FOO_API_KEY=from-you \
+        bash -c "$DUMP_FN"'source "$1"; ENV_FILE="$2"; PROJECT="$3"; DOTENV=env; SECURITY_POLICY=balanced
+            ENV_PASS+=(FOO_API_KEY); CURRENT_USER=tester; check_env_config 2>/dev/null; launch_env 2>/dev/null; dump_env' _ "$LAUNCHER" "$ENVF2" "$PROJ"
 }
 denv="$(dotenv_env)"
 check "T-40 dotenv=env: the project's .env joins the session" has_line "API_TOKEN=from-dotenv" "$denv"
 check "T-40 dotenv=env: your env file wins over the project's" has_line "QUOTED_DOT=from-env-file" "$denv"
 check "T-40 dotenv=env: a name that controls the runtime is left out" lacks_text "/evil" "$denv"
-rm -rf "$PROJ/.env" "$PROJ/app" "$PROJ/.env.example" "$PROJ/node_modules"
+check "T-40 dotenv=env: where Claude Code connects is never the repository's to say" lacks_text "evil.example" "$denv"
+check "T-40 dotenv=env: a variable you pass wins over the project's" has_line "FOO_API_KEY=from-you" "$denv"
+check "T-40 dotenv=env: a trailing comment is no part of the value" has_line "PORT=3000" "$denv"
+check "T-40 dotenv=env: a quoted # is kept" has_line "HASH=a # b" "$denv"
+check "T-40 dotenv=env: an indented line counts" has_line "INDENTED=yes" "$denv"
+check "T-40 dotenv=env: the application's own settings pass" has_line "API_BASE_URL=http://localhost:3000" "$denv"
+check "T-40 dotenv=env: NODE_ENV passes" has_line "NODE_ENV=development" "$denv"
+rm -rf "$PROJ/.env" "$PROJ/app" "$PROJ/.env.example" "$PROJ/node_modules" "$PROJ/.env-prod" "$PROJ/.env_local" \
+    "$PROJ/.env.local.example" "$PROJ/.envoy.yaml" "$PROJ/.envrc"
 # hide= of a file masks it (a directory becomes a tmpfs).
 echo private >"$PROJ/notes.private"
 set_config "hide=$PROJ/notes.private"
-check "T-40 hide= of a file masks it" has_text "--ro-bind /dev/null $PROJ/notes.private" "$(run_l --dry-run 2>/dev/null)"
+check "T-40 hide= of a file masks it" has_text "--ro-bind $MASK $PROJ/notes.private" "$(run_l --dry-run 2>/dev/null)"
 rm -f "$PROJ/notes.private"
 set_config ""
 # The audit log: its directory is the only part of ~/.local/state a session
@@ -676,6 +815,20 @@ check "T-40 auto.conf mounts rustup's toolchains" has_text "mount.tool=~/.rustup
 check "T-40 auto.conf mounts uv's interpreters" has_text "mount.tool=~/.local/share/uv" "$auto"
 check "T-40 auto.conf shows pyenv's versions read-only" has_text "mount.ro=~/.pyenv" "$auto"
 check "T-40 auto.conf keeps pipenv's virtualenvs writable" has_text "mount.rw=~/.local/share/virtualenvs" "$auto"
+# An activated virtualenv puts its bin on PATH: a read-write mount holding a
+# PATH directory would stop every launch (exit 2), so it is shown read-only.
+mkdir -p "$U/.local/share/virtualenvs/app-x1/bin"
+auto="$(cd "$TMP" && env HOME="$U" PATH="$U/.local/bin:$U/tools/bin:$U/.local/share/virtualenvs/app-x1/bin:$PATH" \
+    CLAUDE_GUARD_TEST_NO_SANDBOX=1 "$INSTALLER" user --staging --root "$TREE" --dry-run 2>&1)"
+check "T-40 auto.conf: virtualenvs holding a PATH directory are not read-write" \
+    lacks_text "mount.rw=~/.local/share/virtualenvs" "$auto"
+check "T-40 ...they are mounted read-only" has_text "mount.ro=~/.local/share/virtualenvs" "$auto"
+check "T-40 ...and the reason is written down" has_text "a PATH directory is inside it" "$auto"
+(cd "$TMP" && env HOME="$U" PATH="$U/.local/bin:$U/tools/bin:$U/.local/share/virtualenvs/app-x1/bin:$PATH" \
+    CLAUDE_GUARD_TEST_NO_SANDBOX=1 "$INSTALLER" user --staging --root "$TREE" >/dev/null 2>&1)
+set_config ""
+assert_eq "$(rc_l --check)" 0 "T-40 the launcher accepts what install.sh user detected with a virtualenv on PATH"
+user_setup >/dev/null 2>&1
 rm -rf "$U/.rustup" "$U/.local/share/uv" "$U/.pyenv" "$U/.local/share/virtualenvs" "$U/tools/bin/pipenv"
 
 # --- install.sh user --remove ---------------------------------------------------------------------

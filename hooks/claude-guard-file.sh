@@ -22,7 +22,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=14
+# CLAUDE_GUARD_VERSION=15
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -47,7 +47,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 # Verdicts and the audit log (see guard-log.sh): the message names the rule,
 # this hook's version and the line that refused (`file-v14:L412`).
 GUARD_HOOK="file"
-GUARD_VERSION=14
+GUARD_VERSION=15
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -105,7 +105,8 @@ INPUT="$(cat)"
 # wherever it sits (`filePath`, `files[].path`, `uri`, nested objects). A
 # value is a path when it starts like one (`/`, `~/`, `./`, `../`, `file://`,
 # `$HOME`) or when its key says so (it ends in path, file, filename, uri, dir,
-# directory, folder or cwd) and the value is no other kind of URL. Text with
+# directory, folder or cwd; not `profile`, `xpath`, `jsonpath`, `jmespath`)
+# and the value is no other kind of URL nor a JSONPath (`$.data.key`). Text with
 # control characters and values over 4096 characters are content (blanks and
 # line ends around a value are dropped first: a server would trim them). More than
 # 64 distinct paths in one call are refused (exit 3): nothing is waved through
@@ -117,7 +118,8 @@ def clean: if test("[\u0000-\u001f]") then error("control character") else . end
 def trimmed: if length <= 4352 then (sub("^[ \\t\\r\\n]+"; "") | sub("[ \\t\\r\\n]+$"; "")) else . end;
 def shaped($k): (length > 0) and (length <= 4096) and (test("[\u0000-\u001f]") | not)
   and (test("^(/|~/|~$|\\./|\\.\\./|file://|\\$HOME|\\$\\{HOME\\})")
-       or (($k | ascii_downcase | test("(path|file|filename|uri|dir|directory|folder|cwd)$")) and (test("^[A-Za-z][A-Za-z0-9+.-]*://") | not)));
+       or (($k | ascii_downcase | (test("(path|file|filename|uri|dir|directory|folder|cwd)$") and (test("(profile|xpath|jsonpath|jmespath)$") | not)))
+           and (test("^[A-Za-z][A-Za-z0-9+.-]*://|^\\$([.\\[]|$)") | not)));
 if type != "object" then error("not an object") else . end
 | (.tool_name | if type == "string" then . else "" end) as $tool
 | (.tool_input // {}) as $ti
@@ -164,12 +166,13 @@ if not re.match(r"^(LSP|Artifact|WebFetch|WebSearch)$|^mcp__",tool):
 else:
     PFX=re.compile(r"^(/|~/|~$|\./|\.\./|file://|\$HOME|\$\{HOME\})")
     KEY=re.compile(r"(path|file|filename|uri|dir|directory|folder|cwd)$")
-    URL=re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+    NOKEY=re.compile(r"(profile|xpath|jsonpath|jmespath)$")
+    URL=re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://|^\$([.\[]|$)")
     acc=set()
     def walk(v,k):
         if isinstance(v,str):
             if len(v)<=4352: v=v.strip(" \t\r\n")
-            if 0<len(v)<=4096 and not any(ord(c)<32 for c in v) and (PFX.match(v) or (KEY.search(k.lower()) and not URL.match(v))): acc.add(v)
+            if 0<len(v)<=4096 and not any(ord(c)<32 for c in v) and (PFX.match(v) or (KEY.search(k.lower()) and not NOKEY.search(k.lower()) and not URL.match(v))): acc.add(v)
         elif isinstance(v,dict):
             for kk,vv in v.items(): walk(vv,kk)
         elif isinstance(v,list):
@@ -196,9 +199,9 @@ for(const f of ["file_path","notebook_path"])if(typeof ti[f]==="string")out.push
 if((tool==="Grep"||tool==="Glob")&&typeof ti.path==="string")out.push("search\t"+clean(ti.path));
 if(tool==="Grep"&&typeof ti.glob==="string")out.push("glob\t"+clean(ti.glob));
 }else{
-const PFX=/^(\/|~\/|~$|\.\/|\.\.\/|file:\/\/|\$HOME|\$\{HOME\})/,KEY=/(path|file|filename|uri|dir|directory|folder|cwd)$/,URL=/^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const PFX=/^(\/|~\/|~$|\.\/|\.\.\/|file:\/\/|\$HOME|\$\{HOME\})/,KEY=/(path|file|filename|uri|dir|directory|folder|cwd)$/,NOKEY=/(profile|xpath|jsonpath|jmespath)$/,URL=/^[A-Za-z][A-Za-z0-9+.-]*:\/\/|^\$([.\[]|$)/;
 const acc=new Set();
-const walk=(v,k)=>{if(typeof v==="string"){if(v.length<=4352)v=v.replace(/^[ \t\r\n]+/,"").replace(/[ \t\r\n]+$/,"");if(v.length>0&&v.length<=4096&&!/[\u0000-\u001f]/.test(v)&&(PFX.test(v)||(KEY.test(k.toLowerCase())&&!URL.test(v))))acc.add(v)}else if(Array.isArray(v)){for(const x of v)walk(x,k)}else if(v&&typeof v==="object"){for(const[kk,x]of Object.entries(v))walk(x,kk)}};
+const walk=(v,k)=>{if(typeof v==="string"){if(v.length<=4352)v=v.replace(/^[ \t\r\n]+/,"").replace(/[ \t\r\n]+$/,"");if(v.length>0&&v.length<=4096&&!/[\u0000-\u001f]/.test(v)&&(PFX.test(v)||(KEY.test(k.toLowerCase())&&!NOKEY.test(k.toLowerCase())&&!URL.test(v))))acc.add(v)}else if(Array.isArray(v)){for(const x of v)walk(x,k)}else if(v&&typeof v==="object"){for(const[kk,x]of Object.entries(v))walk(x,kk)}};
 try{walk(ti,"")}catch{bad()}
 if(acc.size>64)bad();
 out.push("other\t1");
@@ -341,21 +344,32 @@ CODE_EXTS='ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi|rb|go|rs|java|kt|kts|swift|c|h|c
 # Ordinary words ending in "key" are not key material (`docs/hotkey`).
 SAFE_KEY_WORDS='monkey|donkey|turkey|hockey|jockey|whiskey|lackey|hotkey|turnkey|lowkey|smokey|pokey|hokey|mickey|malarkey'
 
-# Usage: dotenv_name <base name>: a dotenv file (.env, .env.local), not one of
-# its templates (.env.example, .sample, .template, .dist, .defaults) nor
-# direnv's .envrc.
+# What marks a template of a secret file: placeholders, checked into the
+# repository (.env.example, .env.local.sample, credentials.example.yml).
+DOTENV_TEMPLATES='example|sample|template|dist|defaults'
+# Usage: dotenv_name <base name>: a dotenv file (.env, or .env with a suffix
+# after `.`, `-` or `_`: .env.local, .env-prod, .env_local), not one of its
+# templates (a suffix part that says example, sample, template, dist or
+# defaults: .env.example, .env.local.sample) nor a longer word (direnv's
+# .envrc, .envoy.yaml). The bash hook (is_dotenv) and the launcher's masks use
+# the same definition.
 dotenv_name() {
-    local b="${1,,}"
+    local b="${1,,}" suf
     case "$b" in
     .env) return 0 ;;
-    .env.example | .env.sample | .env.template | .env.dist | .env.defaults) return 1 ;;
-    .env.*) return 0 ;;
+    .env[._-]*)
+        suf="${b#.env}"
+        case "${suf//[-_]/.}." in
+        *.example.* | *.sample.* | *.template.* | *.dist.* | *.defaults.*) return 1 ;;
+        esac
+        return 0
+        ;;
     esac
     return 1
 }
 
 check_deny_read() {
-    local p="$1" base="${1##*/}" lc
+    local p="$1" base="${1##*/}" lc tail
     lc="${base,,}"
     # Exemptions look at the final path component only (T-08): a directory that
     # merely contains one of these names must not whitelist what is inside it.
@@ -369,8 +383,12 @@ check_deny_read() {
     printf '%s' "$p" | grep -Eiq "$DENY_RE" && return 0
     dotenv_name "$base" && return 0
     # `credentials` unless it is a source or doc file (credentials.ts).
+    # A template of it (credentials.example.yml) holds placeholders.
     if [[ "$lc" =~ ^credentials((\.[a-z0-9_-]+)*)$ ]]; then
-        [[ "${BASH_REMATCH[1]}" =~ ^(\.[a-z0-9_-]+)*\.($CODE_EXTS)$ ]] || return 0
+        tail="${BASH_REMATCH[1]}"
+        if [[ ! "$tail" =~ \.($DOTENV_TEMPLATES)(\.|$) ]]; then
+            [[ "$tail" =~ ^(\.[a-z0-9_-]+)*\.($CODE_EXTS)$ ]] || return 0
+        fi
     fi
     # Key-like names (deploy_key, api-key, mykey): never an ordinary word.
     if [[ "$lc" =~ ^[a-z0-9._-]*key$ ]]; then

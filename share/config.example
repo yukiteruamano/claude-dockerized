@@ -54,17 +54,23 @@ setting.git_hardening=true
 # Network: host (shared, Claude Code needs it for the API) | none.
 setting.network=host
 
-# The project's dotenv files (.env, .env.local, .env.production, ...; not
-# the templates .env.example/.sample/.template/.dist/.defaults), up to four
-# levels deep, dependency and build directories left out:
+# The project's dotenv files (.env, .env.local, .env.production, .env-prod,
+# .env_local, ...; not the templates: a name that says example, sample,
+# template, dist or defaults, like .env.example or .env.local.sample), up to
+# four levels deep, dependency and build directories left out. A secret file
+# under another name (prod.env, secrets.yaml) is not one: name it with hide=.
 #   mask    (default) they read as empty in the session. What the code needs
 #           from them goes in the env file below or in env.pass: secrets
 #           reach programs through the environment, never through a file
 #           the session can read.
 #   env     masked too, and the KEY=VALUE lines of the project's own .env
-#           join the session environment (your env file wins; names that
-#           control the sandbox or the runtime are left out and counted).
-#           For a project whose .env you trust and do not want to copy.
+#           join the session environment. What you pass yourself wins
+#           (env.pass, then your env file). Left out and listed at start:
+#           the names that control the sandbox or the runtime and the ones
+#           that say where Claude Code and its tools connect
+#           (ANTHROPIC_BASE_URL, proxies, certificate stores, NODE_OPTIONS,
+#           toolchain homes): put those in your env file if the code needs
+#           them. For a project whose .env you trust and do not want to copy.
 #   visible not masked: only the hooks stand between the session and them.
 # `claude-guarded --check` lists the files that are masked.
 # setting.dotenv=mask
@@ -140,7 +146,9 @@ setting.autoupdate=false
 # outside the sandbox too, so they are read-only: `go install`, `cargo
 # install` and `bun add -g` are done outside the session (inside, use the
 # project: GOBIN=$PWD/bin, cargo install --root .tools, pnpm add -D). Token
-# files (credentials, credentials.toml) are masked. One that does not exist
+# files (credentials, credentials.toml) are masked, and the files a shell
+# sources at start-up or the tool reads as configuration (env, nvm.sh,
+# config.toml) are read-only. One that does not exist
 # yet is created at the first session. Not accepted: ~/.local,
 # ~/.config/..., ~/.ssh and other protected places.
 # mount.tool=~/.cargo
