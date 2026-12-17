@@ -38,8 +38,9 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 ## Files and secrets
 
 - Never read or print secret files: dotenv files (`.env`, `.env.local`,
-  `.env-prod`; their templates are fine: a name that says `example`,
-  `sample`, `template`, `dist` or `defaults`, like `.env.local.example`),
+  `.env-prod`, `prod.env`; their templates are fine: a name that says
+  `example`, `sample`, `template`, `dist` or `defaults`, like
+  `.env.local.example` or `example.env`),
   `*.pem`, `*.key`, `auth.json`, SSH keys and `~/.ssh/`, `~/.npmrc`,
   `~/.mcp-auth/`, GnuPG private keys, credential stores
   (`.credentials.json`, `.git-credentials`, `.netrc`,
@@ -48,7 +49,10 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 - Never print a credential held in a variable (`echo "$GITHUB_TOKEN"`) or
   the whole environment. To know whether one is set use `${VAR:+set}` or
   `${#VAR}`; hand it to the program that needs it (`echo "$TOKEN" | docker
-  login --password-stdin`).
+  login --password-stdin`). The same for what a CLI hands out (`gh auth
+  token`, `gcloud auth print-access-token`, `kubectl config view --raw`):
+  use it in a substitution (`GH_TOKEN=$(gh auth token) cmd`), never print
+  it.
 - GnuPG: use `gpg` normally (sign, verify, encrypt, decrypt, list), but never
   name `~/.gnupg` in a command, export secret keys, or stop, reload or drive
   the gpg-agent (`gpg-connect-agent` only for `updatestartuptty`/`getinfo`).
@@ -117,7 +121,7 @@ The hooks read a command the way the shell splits it and judge the program
 each part runs and the files it names: a word in a commit message, a heredoc
 body written to a file by `cat`, text echoed into a file or a `grep` pattern
 is text. The same text piped to a shell or passed to an interpreter is a
-command again. A refusal names its rule (`[bash-v21:L1311]`,
+command again. A refusal names its rule (`[bash-v22:L1311]`,
 `policy/<id>`), and every refusal and question is logged for the user
 (`claude-guarded --audit`), who tunes the guard with it. Avoid dumping the
 environment. If a rule blocks a legitimate task, tell the user (with the

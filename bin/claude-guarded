@@ -342,10 +342,12 @@ DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 CACHE_HIDDEN=(claude-guard claude claude-cli-nodejs pi-guard emacs mozilla chromium google-chrome
     BraveSoftware microsoft-edge vivaldi thumbnails)
 # Toolchain homes (mount.tool; `install.sh user` detects Cargo's, Go's, Bun's
-# and the pnpm store): read-write, downloads and build caches included. Their
-# bin/ and any other directory of theirs on PATH hold programs that run
-# outside the sandbox too: read-only (TOOL_BINS), so a session can run them
-# but never replace or add one. Installing a tool is done outside the session.
+# and the pnpm store): read-only by default (TOOL_HOMES_MODE, in every policy
+# mode), token files masked. With setting.tool_homes=rw they are writable,
+# downloads and build caches included, but their bin/ and any other
+# directory of theirs on PATH hold programs that run outside the sandbox
+# too: read-only (TOOL_BINS), so a session can run them but never replace or
+# add one. Installing a tool is done outside the session.
 TOOL_HOMES=()
 TOOL_BINS=()
 # Files of a toolchain home that hold a registry token: masked.
@@ -353,9 +355,9 @@ TOOL_SECRETS=(credentials credentials.toml)
 # Files of a toolchain home that run or configure programs outside the
 # sandbox: what a shell sources at start-up (`. ~/.cargo/env`, nvm.sh) and the
 # tool's own configuration (cargo's config.toml names wrappers and runners).
-# Read-only when they exist. The rest of the home stays the session's to
-# write: toolchains and packages it installs there run outside too, which is
-# what handing a toolchain home to a session means.
+# Read-only when they exist, with setting.tool_homes=rw. The rest of the home
+# is then the session's to write: toolchains and packages it installs there
+# run outside too, which is what a writable toolchain home means.
 TOOL_STARTUP=(env env.fish env.nu env.sh env.ps1 nvm.sh nvm-exec bash_completion asdf.sh asdf.fish
     config config.toml)
 # Every home mount, canonical source -> ro|rw|hide|empty|mask (add_home_mounts).
@@ -381,6 +383,11 @@ AUTODETECT=true
 #            join the session environment (the env file wins over them)
 #   visible  left as they are (the hooks still refuse to read them)
 DOTENV=mask
+# Toolchain homes (mount.tool): ro (default, every policy mode) or rw
+# (setting.tool_homes=rw). Read-only, nothing the session does there runs
+# later outside the sandbox: no toolchain, package or crate it installs or
+# replaces, but no download into the home either (registry, module cache).
+TOOL_HOMES_MODE=ro
 DOTENV_SCAN_DEPTH=4
 DOTENV_MAX=64
 DOTENV_FILES=()
@@ -458,6 +465,11 @@ load_config_file() {
         setting.dotenv)
             case "$value" in mask | env | visible) DOTENV="$value" ;;
             *) die "$E_CONFIG" "$where: dotenv must be mask, env or visible" ;;
+            esac
+            ;;
+        setting.tool_homes)
+            case "$value" in ro | rw) TOOL_HOMES_MODE="$value" ;;
+            *) die "$E_CONFIG" "$where: tool_homes must be ro or rw" ;;
             esac
             ;;
         setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
@@ -1436,10 +1448,11 @@ build_bwrap_args() {
 # most DOTENV_MAX within DOTENV_SCAN_DEPTH levels, dependency and build
 # directories left out. Fills DOTENV_FILES (canonical paths).
 # Usage: dotenv_name <base name>: a dotenv file (.env, .env.local, .env-prod,
-# .env_local), not one of its templates (a suffix part that says example,
-# sample, template, dist or defaults: .env.example, .env.local.sample) nor a
-# longer word (direnv's .envrc, .envoy.yaml). The hooks use the same
-# definition (dotenv_name in the file hook, is_dotenv in the bash hook).
+# .env_local, or a name ending in .env: prod.env), not one of its templates (a
+# name part that says example, sample, template, dist or defaults:
+# .env.example, .env.local.sample, example.env) nor a longer word (direnv's
+# .envrc, .envoy.yaml). The hooks use the same definition (dotenv_name in the
+# file hook, is_dotenv/is_named_env in the bash hook).
 DOTENV_TEMPLATE_RE='(^|[._-])(example|sample|template|dist|defaults)([._-]|$)'
 dotenv_name() {
     local b="${1,,}"
@@ -1450,6 +1463,10 @@ dotenv_name() {
         return 0
         ;;
     esac
+    if [[ "$b" =~ ^[a-z0-9_-][a-z0-9_.-]*\.env$ ]]; then
+        if [[ "${b%.env}" =~ $DOTENV_TEMPLATE_RE ]]; then return 1; fi
+        return 0
+    fi
     return 1
 }
 find_dotenv_files() {
@@ -1462,7 +1479,7 @@ find_dotenv_files() {
     done < <(find "$PROJECT" -maxdepth "$DOTENV_SCAN_DEPTH" \
         \( -name .git -o -name node_modules -o -name vendor -o -name target -o -name .venv -o -name venv \
         -o -name dist -o -name build -o -name .tox -o -name __pycache__ \) -prune \
-        -o -type f -iname '.env*' -print0 2>/dev/null | LC_ALL=C sort -z)
+        -o -type f \( -iname '.env*' -o -iname '*.env' \) -print0 2>/dev/null | LC_ALL=C sort -z)
 }
 
 # Files that read as empty in the session: `hide` entries that are files and,
@@ -1502,6 +1519,15 @@ add_home_mounts() {
         protected_source "$src" && die "$E_CONFIG" "mount.tool '$src' is a protected location"
         persistence_fixed "$src" dir &&
             die "$E_CONFIG" "mount.tool '$src': the shell, desktop or a plain claude run what is there"
+        # Token files are masked in either mode.
+        if [ "$TOOL_HOMES_MODE" = ro ]; then
+            [ -d "$src" ] || continue
+            MOUNT_MODE[$src]=ro
+            for p in "${TOOL_SECRETS[@]}"; do
+                [ -f "$src/$p" ] && MOUNT_MODE[$src/$p]=mask
+            done
+            continue
+        fi
         # One its tool has not made yet (cargo before its first download):
         # made here, so the session writes to the toolbox and not to a tmpfs.
         if [ ! -e "$src" ] && within "$src" "$HOME_REAL"; then
@@ -2029,7 +2055,11 @@ summary() {
     info "Config:   autodetect=$AUTODETECT env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} agent-rw=${#AGENT_RW[@]}"
     local tool_note="none"
     [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
-    info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write), their program directories: $tool_note"
+    if [ "$TOOL_HOMES_MODE" = rw ]; then
+        info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write: setting.tool_homes=rw), their program directories: $tool_note"
+    else
+        info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-only; setting.tool_homes=rw lets the session download into them)"
+    fi
     # Names only: the values may be secrets.
     info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} tmpdir=$SCRATCH_DIR passed: ${PASS_NAMES[*]:-none}"
     [ -z "$ro" ] || info "Read-only in ~/.claude: $ro"

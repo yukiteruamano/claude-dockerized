@@ -22,7 +22,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=15
+# CLAUDE_GUARD_VERSION=16
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -47,7 +47,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 # Verdicts and the audit log (see guard-log.sh): the message names the rule,
 # this hook's version and the line that refused (`file-v14:L412`).
 GUARD_HOOK="file"
-GUARD_VERSION=15
+GUARD_VERSION=16
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -365,6 +365,12 @@ dotenv_name() {
         return 0
         ;;
     esac
+    # A name ending in .env (prod.env, staging.env), not a template of one
+    # (example.env, prod.sample.env).
+    if [[ "$b" =~ ^[a-z0-9_-][a-z0-9_.-]*\.env$ ]]; then
+        [[ "${b%.env}" =~ (^|[._-])($DOTENV_TEMPLATES)([._-]|$) ]] && return 1
+        return 0
+    fi
     return 1
 }
 
@@ -517,7 +523,30 @@ if [ "$TOOL" = Glob ]; then
     done
     READS=("${_reads[@]}")
 fi
+# Grep's glob is judged as a glob below (the secrets it can select), not as
+# the name it spells (`.env.*example` selects templates only).
+if [ "$TOOL" = Grep ] && [ "${#GLOBS[@]}" -gt 0 ]; then
+    _reads=()
+    for _r in "${READS[@]}"; do
+        _g=false
+        for _x in "${GLOBS[@]}"; do [ "$_r" = "$_x" ] && _g=true; done
+        [ "$_g" = true ] || _reads+=("$_r")
+    done
+    READS=("${_reads[@]}")
+fi
 for target in "${READS[@]}"; do
+    # A tool that is not a file tool (an MCP server's API, Artifact) may name
+    # a route that only looks like a path: `/v1/users/42/credentials`. An
+    # absolute path whose first directory does not exist on this machine
+    # names no file here, and nothing can be created in / without root. A
+    # path from the home (`~/`, `$HOME`), a relative one (the server's own
+    # directory may be anywhere) and a file:// URL are judged as always.
+    if [ "$OTHER" = true ] && [[ "$target" == /* ]]; then
+        _top="$(lexical_path "$target")"
+        _top="${_top#/}"
+        _top="/${_top%%/*}"
+        [ "$_top" = / ] || [ -e "$_top" ] || continue
+    fi
     check_deny_read "$target" && deny_read "$target"
     while IFS= read -r abs_target; do
         check_deny_read "$abs_target" && deny_read "$target"
@@ -536,7 +565,8 @@ done
 # as in the bash hook: the glob keeps literal text of the name (two
 # characters in a row) or has no `*`, so `*.json` and `*.{ts,tsx}` stay
 # ordinary. `!glob` excludes and selects nothing.
-GLOB_SECRET_PROBES=(.env:.env .env.local:.env .env.production:.env auth.json:auth .credentials.json:.credentials
+GLOB_SECRET_PROBES=(.env:.env .env.local:.env .env.production:.env .env-prod:.env .env_local:.env prod.env:.env
+    auth.json:auth .credentials.json:.credentials
     .netrc:.netrc .git-credentials:.git-credentials .npmrc:.npmrc .pgpass:.pgpass .pypirc:.pypirc
     .gitconfig:.gitconfig .claude.json:.claude .bash_history:_history .zsh_history:_history
     id_rsa:id_rsa_dsa_ecdsa_ed25519 id_dsa:id_rsa_dsa_ecdsa_ed25519 id_ecdsa:id_rsa_dsa_ecdsa_ed25519
@@ -616,9 +646,17 @@ glob_reads_secret() {
     while IFS= read -r word; do
         for word in $word; do
             case "$word" in '!'*) continue ;; esac
-            check_deny_read "$word" && printf '%s' "$word" && return 0
             base="${word##*/}"
-            case "$base" in *[][?*]*) ;; *) continue ;; esac
+            # A literal name is judged as a name; a glob by the secrets it can
+            # select (`.env.*example` selects only templates, `.env.*` a
+            # .env.local too).
+            case "$base" in
+            *[][?*]*) ;;
+            *)
+                check_deny_read "$word" && printf '%s' "$word" && return 0
+                continue
+                ;;
+            esac
             [ "${#base}" -le 128 ] || continue
             case "$base" in *[\(\)\|]*) continue ;; esac
             base="${base,,}"

@@ -66,7 +66,7 @@ guard was extracted from, so the numbering has holes.
 | T-11 | The guard fails open: malformed payload, missing parser/`node`/`timeout`, corrupt policy data, unknown mode, a command slow enough to outlast the hook timeout, a hook killed or stopped before it answers | mitigated (every failure exits 2, and an exit 0 that is not the end of the judgment is turned into 2; commands over 64 KiB are denied; the evaluator runs under a 15 s deadline; multi-wildcard rules are linear; both matchers carry `onFailure: block`, so a hook that is killed, crashes or times out refuses the call instead of letting it through, and the template does not render without it; commands that stop the guard's own processes (`pkill`/`killall`/`kill $(pgrep …)` on `claude-guard`, `guard-eval`) are refused; a log that cannot be written changes no verdict) | `guard-failure-modes`; `guard-tool-coverage`; `guard-audit`; corpus `empty-policy-mode-file-*`, `remote-override-*`, `guard-process-*` |
 | T-15 | Guard tampering: the installed hooks, policy data or managed policy edited or replaced | mitigated (root-owned install in `/opt/claude-guard` and `/etc/claude-code`; Bash writes and the Edit tool are refused in both; `install.sh check` compares every file byte for byte, the managed policy with its rendering, the ownership of the files and of every directory above the guard dir, and runs smoke tests; every refusal and every question is written to an audit log, `~/.local/state/claude-guard/audit.jsonl` of a home `install.sh` recorded, with the rule that decided, credentials redacted and file content never included; the session cannot write the log through Bash or the file tools, and a symlinked log or log directory is never followed) · detected, not prevented, where the session runs code of its own: an interpreter can still append to or truncate a log its own user owns | `guard-install`; `guard-audit`; `claude-guarded`; corpus `host-rewrite-guard-*`, `host-rewrite-managed-dir`, `audit-log-*` |
 | T-17 | Scratch directories: a predictable `/tmp` path pre-created by another account, or a symlink out of the scratchpad | mitigated (`/tmp/claude-<uid>` counts only while it is a real directory owned by that uid; writes are judged on the lexical and the resolved path) | corpus `claude-scratchpad-*` |
-| T-19 | Secrets read through the process environment | accepted (the guard denies `env`/`printenv` in command position, `ps e`, `os.environ`/`ENVIRON`/`process.env`/`Bun.env` dumps, `jq -n env`, `systemctl show-environment`, `/proc/*/environ` in any spelling and a credential printed by name, `echo "$GITHUB_TOKEN"`; an interpreter can always read its own environment) | `claude-guard` env-dump cases; corpus `proc-*environ*`, `env-dump-*`, `secret-print-*` |
+| T-19 | Secrets read through the process environment | accepted (the guard denies `env`/`printenv` in command position, `ps e`, `os.environ`/`ENVIRON`/`process.env`/`Bun.env` dumps, `jq -n env`, `systemctl show-environment`, `/proc/*/environ` in any spelling, a credential printed by name (`echo "$GITHUB_TOKEN"`, `print(os.environ["GITHUB_TOKEN"])`) and one a program hands out (`gh auth token`, `gcloud auth print-access-token`, `kubectl config view --raw`) when printed; an interpreter can always read its own environment) | `claude-guard` env-dump cases; corpus `proc-*environ*`, `env-dump-*`, `secret-print-*`, `r22-*` |
 | T-20 | Docker escapes when the user can reach a Docker or Podman socket | accepted (the guard denies host-root volumes, `--privileged`, `--cap-add`, host namespaces and unconfined security options, but cannot make a socket safe) | corpus `docker-*` |
 | T-25 | Cloud metadata / link-local exfiltration | mitigated (dotted, decimal, hex, octal and IPv6 forms) | `claude-guard` metadata cases |
 | T-26 | Secret file reads through tools (`.env`, keys, `auth.json`, symlinks, `~` paths, quotes, backslashes, globs), and the false positives of the same rules (a secret's name as a mere word: a grep pattern, a source file named after a key, a commit message) | mitigated (judged by command position after a quote-aware analysis: the word a program reads or copies, never a grep pattern, a message or `echo` text; the text rules and the vendored tool rules judge the command without its data words (a grep pattern, a commit, tag or stash message, text echoed or here-documented into a file), and a data word exempts only itself: piped to a shell, expanded, or next to another command it is code again (T-08); dotenv templates, `.envrc` and the project's own `.npmrc` are readable; read as bash reads it: comments, whole heredoc delimiters, decoded `$'…'`, empty expansions such as `$1` dropped; a `<` redirection and a glob that can only name a key or `credentials` count as reads; Grep's `glob` is judged; `@` and `file://` paths are judged where they land) · known gaps `brace-expansion-env`, `variable-concat-env` in balanced/none | `claude-guard` read cases; corpus `glob-*`, `quote-split-*`, `grep-home-root`, `gnupg-glob-*`, `ssh-dir-glob-tar`, `find-*`, `g16-*`, `data-*`; `guard-everyday-corpus` |
@@ -91,25 +91,32 @@ guard was extracted from, so the numbering has holes.
   signs and authenticates for the session. The toolbox's storage is the
   user's on the host: from outside both, `/opt/claude-guard` can be
   rewritten.
-- **Toolchain homes and `~/.cache` are writable in the sandbox.** A
-  `mount.tool` home keeps its `bin/`, its start-up files and its
+- **`~/.cache` is writable in the sandbox, toolchain homes on request.**
+  `mount.tool` homes are read-only by default in every policy mode. With
+  `setting.tool_homes=rw` they keep their `bin/`, start-up files and
   configuration read-only, but a toolchain or a package the session
-  installs there (a rustup toolchain, a Go module's binary, a cached
-  wheel) runs later outside the sandbox too. That is what handing a
-  toolchain home to a session means; use `mount.ro` for a home the session
-  must not change.
+  installs there (a rustup toolchain, a Go module's binary) runs later
+  outside the sandbox too: that is what the setting means. A cache in
+  `~/.cache` (a wheel, a build artifact) is reused outside as well.
 - **Dotenv masking goes by name.** The launcher masks and the hooks refuse
-  `.env` with any suffix after `.`, `-` or `_`; a secret file under another
-  name (`prod.env`, `secrets.yaml`, `config.local.json`) is an ordinary
-  file to both: name it with `hide=`. A name with a template word
-  (`.env.local.example`) is readable by design, so real values never
-  belong in one.
-- **Credentials a CLI prints.** `gh auth token`, `gcloud auth
-  print-access-token`, `aws configure export-credentials`, `kubectl config
-  view --raw` and their like are ordinary commands to the hooks. The
-  sandbox does not mount those CLIs' credential stores, so there the
-  commands have nothing to print; a plain `claude` session has what the
-  user has.
+  `.env` with any suffix after `.`, `-` or `_` and any name ending in
+  `.env` (`prod.env`); a secret file under another name (`secrets.yaml`,
+  `config.local.json`) is an ordinary file to both: name it with `hide=`.
+  A name with a template word (`.env.local.example`, `example.env`) is
+  readable by design, so real values never belong in one.
+- **Credentials a program hands out, printed in ways no rule knows.**
+  `gh auth token`, `gcloud auth print-access-token`, `kubectl config view
+  --raw`, password managers and the like are refused when printed (T-19),
+  and interpreter code that prints a credential variable by name; a CLI the
+  list does not know, a variable with another name, or code that encodes
+  the value first is not recognized. The sandbox mounts none of those
+  CLIs' credential stores; a plain `claude` session has what the user has.
+- **Uploads in balanced.** Sending local data out (`curl -d @file`, `scp`,
+  `rsync` to a remote) is refused only under strict: in balanced it is
+  ordinary development (API calls, deploys). What balanced refuses is
+  naming a secret on the way (a dotenv file, a key, a credential store, the
+  home as a volume or a search root); a file of the project sent out is the
+  user's to review.
 - **The project is read-write.** Code that runs later on the host (tests,
   build scripts, a nested repository's git config) needs human review.
 - **What an MCP server does.** `mcp__*` tools, `Artifact`, `LSP` and

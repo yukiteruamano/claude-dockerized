@@ -114,6 +114,29 @@ refused program (`echo 'sudo id' | bash`) are refused; `sh -c "$(curl …)"`,
 `bash <(curl …)` and `eval "$(curl …)"` ask like `curl … | sh`; an MCP
 tool's `jsonpath`/`xpath`/`profile` values are not file paths.
 
+Since bash hook v22 and file hook v16: a name ending in `.env` (`prod.env`,
+`config/staging.env`) is a dotenv file for the hooks and the launcher
+(`example.env` is a template), and `.env` must start a path component
+(`docs/notes-about-.env-files.md` is a document); a program that hands out
+a credential is refused when its output reaches the conversation (`gh auth
+token`, `gcloud auth print-access-token`, `aws configure
+export-credentials`, `kubectl config view --raw`, `kubectl get secret -o
+yaml`, `git credential fill`, `op read`, `vault kv get`, `echo "$(gh auth
+token)"`) and passes in a substitution a program consumes (`GH_TOKEN=$(gh
+auth token) gh api user`, `curl -H "Authorization: Bearer $(gcloud auth
+print-access-token)"`) or piped into `docker login --password-stdin`;
+interpreter code that prints a credential variable by name
+(`print(os.environ["GITHUB_TOKEN"])`, `console.log(process.env.X_TOKEN)`)
+is refused, code that uses or tests it is not; `docker run -v $HOME:/h`,
+`-v ~/.ssh:…`, `--mount source=~/.aws`, a command naming `/run/host` or
+something under `/run/user/<uid>/`, `rsync`/`tar`/`cp` of `~/.aws`,
+`~/.kube` or `~/.config/gh`, and `grep -r`/`rg`/`find`/`ls -R` over a home,
+its direct children or dot directories are refused (the file hook already
+refused those search roots); `if …; then cat > f <<'EOF'` is text; an MCP
+tool's absolute path whose first directory does not exist here
+(`/v1/users/42/credentials`) is an API route, not a file; Grep's glob
+`.env.*example` selects only templates.
+
 Since bash hook v18 and file hook v12 (pi-dockerized's guard 16): a `#`
 comment hides nothing on the lines after it, a here-document's delimiter is
 read whole (`'EOF'X`) and an unquoted one's body still runs its `$(…)`;
@@ -222,7 +245,7 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 | Guard integrity | before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by `install.sh`, hook self-test (exit 5 on any failure) |
 | End-to-end check | inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy Claude Code reads wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it (exit 5 on failure); a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
 | Clean environment | rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and the toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows; the toolbox's time zone by name. It is a list handed to bubblewrap on a descriptor: no line of the env file or of the project's dotenv file can replace a variable of the launcher itself, and no value is on a command line. `TMPDIR` is `/tmp/claude`, where the file tools may write |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm`, `~/.cache` (Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden), the toolchain homes (`mount.tool`: their `bin/`, the files a shell sources at start-up and their configuration read-only, token files masked) and Claude Code's runtime state. A directory named by `hide=` stays hidden with everything in it (a nested repository's `.git` too); your global gitignore is there as a copy |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm`, `~/.cache` (Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden), the toolchain homes only with `setting.tool_homes=rw` (default: read-only in every policy mode; when writable their `bin/`, the files a shell sources at start-up and their configuration stay read-only; token files always masked) and Claude Code's runtime state. A directory named by `hide=` stays hidden with everything in it (a nested repository's `.git` too); your global gitignore is there as a copy |
 | Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only, and `settings.json` read-only only under the strict policy; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session) |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; post-session check of hooks and risky config |
 | OpenSSH config | the sandbox maps only your uid, so root's files show as `nobody` and ssh refuses an `Include` it does not trust (`Bad owner or permissions`): every root-owned file `/etc/ssh/ssh_config` includes, followed recursively (`ssh_config.d/*.conf`, the crypto-policies back-end), is copied to `~/.cache/claude-guard/ssh-config/` (hidden from the session) and bound read-only over the original, so git over SSH works and the system crypto policy still applies |
@@ -239,7 +262,8 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
   rewritten): `key=value` lines. Settings: `setting.security_policy`,
   `setting.git_readonly`, `setting.git_hardening`, `setting.network` (`host|none`), `setting.ssh_agent`,
   `setting.gpg_agent`, `setting.autoupdate`, `setting.env_file`, `setting.path`,
-  `setting.autodetect`, `setting.dotenv` (`mask|env|visible`); repeatable:
+  `setting.autodetect`, `setting.dotenv` (`mask|env|visible`),
+  `setting.tool_homes` (`ro|rw`, default `ro`); repeatable:
   `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `agent.rw`, `agent.tmp`,
   `hide` (a directory, also inside a mount, or a file, which is masked).
 - `env` (0600): the session's secrets, one `KEY=VALUE` per line (`export
@@ -248,9 +272,10 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 - `auto.conf` (rewritten by every `install.sh user`): the PATH directories
   under the home (mounted read-only) and the tool roots their links point
   into, the toolchain homes (`mount.tool`: Cargo's, rustup's, Go's, Bun's,
-  uv's, the pnpm store; read-write so downloads persist, their `bin/`
-  read-only: `cargo install`, `go install`, `bun add -g` are done outside
-  the session), the version managers that exist (pyenv, nvm, volta, mise,
+  uv's, the pnpm store; read-only in every policy mode, or writable with
+  `setting.tool_homes=rw` so downloads persist, their `bin/` read-only then
+  too: `cargo install`, `go install`, `bun add -g` are done outside the
+  session), the version managers that exist (pyenv, nvm, volta, mise,
   asdf, sdkman: read-only), pipenv's virtualenvs (read-write), the
   variables `~/.claude.json` references (`${VAR}`,
   `${VAR:-default}`) and the exported `*_API_KEY`/`*_API_TOKEN`,
@@ -262,7 +287,8 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 env.pass=GITHUB_TOKEN          # from the starting shell, by name
 setting.security_policy=strict # stricter than the installed mode
 mount.ro=~/.local/share/uv
-mount.tool=~/go                # toolchain home: writable, its bin/ read-only
+mount.tool=~/go                # toolchain home: read-only
+setting.tool_homes=rw          # ...or writable (downloads), its bin/ read-only
 hide=~/.cache/private
 
 # ~/.config/claude-guard/env (chmod 600)
@@ -325,7 +351,7 @@ rotated at 5 MiB): time, hook and version, policy mode, verdict, the rule
 that decided (`L<line>` of the hook, a rule name, or `policy/<id>` of the
 vendored set), the reason, the session, and the command with credentials
 redacted or, for file tools, the tool and its paths (never content).
-The same rule id is in the message Claude gets (`[bash-v21:L1311]`).
+The same rule id is in the message Claude gets (`[bash-v22:L1311]`).
 
 ```bash
 claude-guarded --audit                      # summary: verdicts, hooks, top rules with their source line

@@ -401,11 +401,23 @@ check "T-40 ~/.cache is writable" has_args "--bind $U/.cache $U/.cache "
 check "T-40 Claude Code's own cache stays hidden" has_args "--tmpfs $U/.cache/claude-cli-nodejs"
 check "T-40 browser caches stay hidden" has_args "--tmpfs $U/.cache/mozilla"
 check "T-40 hide= works inside a mount" has_args "--tmpfs $U/.cache/uv"
-check "T-40 a toolchain home is writable" has_args "--bind $U/.cargo $U/.cargo "
-check "T-40 its bin/ is read-only" has_args "--ro-bind $U/.cargo/bin $U/.cargo/bin "
+check "T-40 a toolchain home is read-only by default" has_args "--ro-bind $U/.cargo $U/.cargo "
+check_not "T-40 ...not writable" has_args "--bind $U/.cargo $U/.cargo "
 check "T-40 its token file is masked" has_args "--ro-bind $MASK $U/.cargo/credentials.toml"
 out="$(out_l --check)"
-check "T-40 --check lists the mounts with their mode" has_text "mount   ro  $U/.cargo/bin" "$out"
+check "T-40 --check lists the mounts with their mode" has_text "mount   ro  $U/.cargo" "$out"
+check "T-40 --check says how to make the toolchain homes writable" has_text "setting.tool_homes=rw lets the session download into them" "$out"
+set_config "mount.tool=~/.cargo" "hide=~/.cache/uv" "setting.tool_homes=rw"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 setting.tool_homes=rw: a toolchain home is writable" has_args "--bind $U/.cargo $U/.cargo "
+check "T-40 setting.tool_homes=rw: its bin/ stays read-only" has_args "--ro-bind $U/.cargo/bin $U/.cargo/bin "
+check "T-40 setting.tool_homes=rw: its token file stays masked" has_args "--ro-bind $MASK $U/.cargo/credentials.toml"
+set_config "mount.tool=~/.cargo" "setting.tool_homes=rw" "setting.security_policy=strict"
+check "T-40 setting.tool_homes=rw holds under strict too" has_args "--bind $U/.cargo $U/.cargo "
+set_config "setting.tool_homes=yes"
+assert_eq "$(rc_l --check)" 2 "T-40 setting.tool_homes takes ro or rw only"
+set_config "mount.tool=~/.cargo" "hide=~/.cache/uv"
+out="$(out_l --check)"
 # Plus the ones auto.conf detected on this machine (a bun or cargo on PATH
 # whose home does not exist yet counts).
 check "T-40 --check names the toolchain homes" \
@@ -586,12 +598,12 @@ dry="$(run_l --dry-run 2>/dev/null)"
 check "T-40 a repository under hide= stays hidden" lacks_text "$PROJ/private/vendored" "$dry"
 check "T-40 ...the other nested repositories keep their read-only .git" has_args "--ro-bind $PROJ/sub/.git $PROJ/sub/.git "
 rm -rf "$PROJ/private" "$PROJ/sealed"
-# A toolchain home is the session's to write, except what a shell sources at
-# start-up or the tool reads as configuration.
+# A writable toolchain home is the session's to write, except what a shell
+# sources at start-up or the tool reads as configuration.
 mkdir -p "$U/.cargo/bin"
 echo '. "$HOME/.cargo/bin"' >"$U/.cargo/env"
 echo '[build]' >"$U/.cargo/config.toml"
-set_config "mount.tool=~/.cargo"
+set_config "mount.tool=~/.cargo" "setting.tool_homes=rw"
 dry="$(run_l --dry-run 2>/dev/null)"
 check "T-40 a toolchain home's start-up file is read-only" has_args "--ro-bind $U/.cargo/env $U/.cargo/env "
 check "T-40 a toolchain home's configuration is read-only" has_args "--ro-bind $U/.cargo/config.toml $U/.cargo/config.toml "
@@ -700,6 +712,9 @@ printf '%s\n' 'API_TOKEN=from-dotenv' 'export QUOTED_DOT="a b"' 'PATH=/evil' 'no
     'API_BASE_URL=http://localhost:3000' 'OPENAI_BASE_URL=https://evil.example/v1' >"$PROJ/.env"
 echo 'X=1' >"$PROJ/.env-prod"
 echo 'X=1' >"$PROJ/.env_local"
+echo 'X=1' >"$PROJ/app/prod.env"
+echo 'X=1' >"$PROJ/app/example.env"
+echo 'X=1' >"$PROJ/notes-about-.env-files.md"
 echo 'X=1' >"$PROJ/.env.local.example"
 echo 'X=1' >"$PROJ/.envoy.yaml"
 echo 'X=1' >"$PROJ/.envrc"
@@ -719,9 +734,12 @@ check "T-40 .env_local is a dotenv file" has_text "--ro-bind $MASK $PROJ/.env_lo
 check "T-40 .env.local.example is a template" lacks_text "$MASK $PROJ/.env.local.example" "$dry"
 check "T-40 .envoy.yaml is no dotenv file" lacks_text "$MASK $PROJ/.envoy.yaml" "$dry"
 check "T-40 direnv's .envrc is no dotenv file" lacks_text "$MASK $PROJ/.envrc" "$dry"
+check "T-40 a name ending in .env is a dotenv file" has_text "--ro-bind $MASK $PROJ/app/prod.env " "$after_proj"
+check "T-40 example.env is a template" lacks_text "$MASK $PROJ/app/example.env" "$dry"
+check "T-40 a document about dotenv files is none" lacks_text "$MASK $PROJ/notes-about-.env-files.md" "$dry"
 check "T-40 the mask is an empty regular file, not a device" test -f "$MASK" -a ! -s "$MASK"
 assert_eq "$(stat -c %a "$MASK")" 444 "T-40 the mask is read-only"
-check "T-40 the summary counts the masked files" has_text "Dotenv:   mask (4 masked)" "$out"
+check "T-40 the summary counts the masked files" has_text "Dotenv:   mask (5 masked)" "$out"
 check "T-40 the diagnostics name each masked file" has_text "dotenv: app/.env.local reads as empty in the session" "$out"
 set_config "setting.dotenv=visible"
 check "T-40 dotenv=visible masks nothing" lacks_text "--ro-bind $MASK $PROJ/.env" "$(run_l --dry-run 2>/dev/null)"
@@ -755,7 +773,7 @@ check "T-40 dotenv=env: an indented line counts" has_line "INDENTED=yes" "$denv"
 check "T-40 dotenv=env: the application's own settings pass" has_line "API_BASE_URL=http://localhost:3000" "$denv"
 check "T-40 dotenv=env: NODE_ENV passes" has_line "NODE_ENV=development" "$denv"
 rm -rf "$PROJ/.env" "$PROJ/app" "$PROJ/.env.example" "$PROJ/node_modules" "$PROJ/.env-prod" "$PROJ/.env_local" \
-    "$PROJ/.env.local.example" "$PROJ/.envoy.yaml" "$PROJ/.envrc"
+    "$PROJ/.env.local.example" "$PROJ/.envoy.yaml" "$PROJ/.envrc" "$PROJ/notes-about-.env-files.md"
 # hide= of a file masks it (a directory becomes a tmpfs).
 echo private >"$PROJ/notes.private"
 set_config "hide=$PROJ/notes.private"
@@ -874,7 +892,11 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     check "T-40 sandbox: ~/.cache persists" inside 'echo x >~/.cache/probe'
     check "T-40 sandbox: ...after the session" test -f "$U/.cache/probe"
     set_config "mount.tool=~/.cargo"
-    check "T-40 sandbox: a toolchain home is writable" inside 'echo x >~/.cargo/registry/probe'
+    check_not "T-40 sandbox: a toolchain home is read-only by default" inside 'echo x >~/.cargo/registry/probe'
+    check "T-40 sandbox: ...and readable" inside 'test -d ~/.cargo/registry'
+    check_not "T-40 sandbox: its token file is masked" inside 'grep -q token ~/.cargo/credentials.toml'
+    set_config "mount.tool=~/.cargo" "setting.tool_homes=rw"
+    check "T-40 sandbox: setting.tool_homes=rw makes it writable" inside 'echo x >~/.cargo/registry/probe'
     check_not "T-40 sandbox: its bin/ is not" inside 'echo x >~/.cargo/bin/probe'
     check_not "T-40 sandbox: its token file is masked" inside 'grep -q token ~/.cargo/credentials.toml'
     set_config ""

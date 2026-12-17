@@ -54,7 +54,7 @@
   for what they ask about. A plain `git push` in any spelling asks; an
   alias configured earlier (`git config alias.p push`) still evades it.
 - **Every refusal names its rule and is logged** [T-15]. `deny` records the
-  line of the hook that refused (`[bash-v21:L1311]`, shown to Claude and
+  line of the hook that refused (`[bash-v22:L1311]`, shown to Claude and
   written to the audit log), `deny_reason <reason> <rule>` and
   `deny_policy <id> <reason>` a named rule. `hooks/guard-log.sh` appends one
   JSON line per refusal and per question (never the strict policy's blanket
@@ -88,7 +88,11 @@
   with one positional, and never a filter that reads the whole
   environment) and a here-document read by `cat`/`tee`. A here-document
   belongs to the command that carries its `<<` (`pending_seg`): `mkdir -p d
-  && cat > d/f <<'EOF'` is text, `python3 - <<'PY' && cat x` is code. A
+  && cat > d/f <<'EOF'` is text, `python3 - <<'PY' && cat x` is code. In a
+  compound command (`if …; then cat > f <<'EOF'`, a loop) only a `cat` that
+  writes to a file it names counts (`sh_cat_writes_file`: not a descriptor,
+  a device, a process or command substitution), since the compound's own
+  output may be piped anywhere (`fi | sh`). A
   word is data only when nothing can run it: no `$` or backtick in it (an expansion is
   judged, and `echo $SECRET` prints it), the command alone at the top
   level for `echo`/`printf` (piped, in a group or a substitution it feeds
@@ -164,7 +168,43 @@
   presence and length forms (`${VAR:+set}`, `${#VAR}`), a redirection into a
   file and a pipe into `--password-stdin`/`--with-token`. It replaces the
   vendored `echo-secret`, which matched any name holding KEY, PASS or API
-  and only the unquoted form.
+  and only the unquoted form. The same names printed by interpreter code
+  (`print(os.environ["GITHUB_TOKEN"])`, `console.log(process.env.X_TOKEN)`,
+  `puts ENV[…]`, `$ENV{…}`, `getenv(…)`, awk's `ENVIRON[…]`, also inside an
+  f-string, a template literal or an interpolation) are refused as
+  `secret-print`; code that uses or tests one (`headers={…:
+  os.environ["X_TOKEN"]}`, `print(bool(…))`, `print(len(…))`) is not.
+- **A credential a program hands out stays with the program** [T-19].
+  `credential_cli_segment`: `gh auth token`, `gh auth status -t`, `gcloud
+  auth print-access-token`, `aws configure export-credentials`/`get
+  aws_secret_access_key`, `aws ecr get-login-password`, `az account
+  get-access-token`, `kubectl config view --raw`, `kubectl get secret -o
+  yaml|json|jsonpath`, `git credential fill`, `npm config get …authToken`,
+  `op read`, `bw get password`, `vault kv get`, `doppler secrets get`,
+  `docker-credential-* get`. Refused when printed (`credential-print`),
+  also through a print of its substitution (`echo "$(gh auth token)"`, `cat
+  <(gh auth token)`); allowed in a substitution a program consumes
+  (`GH_TOKEN=$(gh auth token) gh api …`, `curl -H "Authorization: Bearer
+  $(gcloud auth print-access-token)"`), into a file, or piped into a login
+  that reads it (`| docker login --password-stdin`).
+- **Bash searches the same roots the file hook does** [T-10].
+  `home_search_segment`: `grep -r`, `rg`, `ag`, `ack`, `find`, `fd`, `tree`
+  and `ls -R` over a home, a directory right inside one, a dot directory of
+  one, `/`, `/run/host`, `/run/user`, `/proc`, `/sys` (`search_root_broad`,
+  the file hook's `search_root_too_broad`). Only directories count (`grep
+  -r x ~/.bashrc` reads one file); the project and deeper directories
+  (another checkout) stay searchable; after a `cd` out of the project a
+  relative root is unknown and passes.
+- **The host and the desktop session are not the session's** [T-38].
+  `/run/host` (a toolbox's view of the host) and anything under
+  `/run/user/<uid>/` named by a command are refused (`run-host`,
+  `run-user`); listing `/run/user/<uid>` itself, `$XDG_RUNTIME_DIR` in a
+  program's own hands and the names as data pass. A container given the
+  home, a credential store, `/run/host` or `/run/user` as a volume (`-v
+  $HOME:/h`, `-v ~/.ssh:…`, `--mount source=~/.aws`) is refused
+  (`container-home`); the project, a cache or another checkout are not.
+  Copying or archiving the cloud and cluster stores (`rsync -a ~/.aws …`,
+  `tar … ~/.kube`, `cp -r ~/.config/gh …`) is refused like `~/.ssh`.
 - **Hidden code is refused, a download asks** [T-08]. Decoded data piped
   into a shell or an interpreter (`… | base64 -d | sh`, rule `decode-exec`)
   is refused; decoding alone is ordinary. Text piped into a shell is a
@@ -186,8 +226,13 @@
   values over 4096 characters are content; more than 64 paths are
   refused). A secret is refused, git metadata and a path outside the
   project that exists here (it, or its directory other than `/`) are asked
-  about. Any other tool name is judged as a file tool, so an unknown tool
-  with a `file_path` fails closed.
+  about. An absolute path whose first directory does not exist on this
+  machine (`/v1/users/42/credentials`, an API route) names no file here and
+  is not judged as a secret (nothing can be created in `/` without root);
+  `~/`, `$HOME`, relative paths and `file://` always are. Any other tool
+  name is judged as a file tool, so an unknown tool with a `file_path`
+  fails closed. Grep's `glob` is judged as a glob only (by the secrets it
+  can select: `.env.*example` selects templates, `.env.*` a `.env.local`).
 - **MCP servers and settings are asked about** [T-03, T-05]. A write to
   `.mcp.json` or `.claude/settings.json` (file tools and Bash) and `claude
   mcp add|add-json|add-from-claude-desktop|remove|reset-project-choices`
@@ -261,18 +306,27 @@
   skipping and naming what it refuses instead of failing: the file is the
   repository's, not the user's.
 - **One definition of a dotenv file.** `.env` alone or with a suffix after
-  `.`, `-` or `_`; not a template (a suffix part that says example, sample,
-  template, dist or defaults), a longer word (`.envrc`, `.envoy.yaml`) or a
-  directory (`.env/bin/activate`). `dotenv_name` in the launcher and the
-  file hook and `is_dotenv` in the bash hook must agree: a name only one of
-  them knows is either readable in the session or refused for nothing.
+  `.`, `-` or `_`, starting a path component (`notes-about-.env-files.md`
+  is a document), or a name that ends in `.env` (`prod.env`,
+  `config/staging.env`); not a template (a name part that says example,
+  sample, template, dist or defaults: `.env.local.example`, `example.env`),
+  a longer word (`.envrc`, `.envoy.yaml`) or a directory
+  (`.env/bin/activate`). `dotenv_name` in the launcher and the file hook and
+  `is_dotenv`/`is_named_env` in the bash hook must agree: a name only one
+  of them knows is either readable in the session or refused for nothing.
+  The `name.env` form is judged on whole words only (`process.env.X` in a
+  script is no file).
 - **A hidden directory stays hidden.** Nothing is bound inside a `hide=`
   directory of the project after its tmpfs (`hidden_in_project`): a nested
   repository's `.git` or a dotenv mask there would bring the tree back.
-- **Toolchain homes run outside too.** `mount.tool` homes are writable
-  (downloads, caches) with `bin/` read-only; the files a shell sources at
-  start-up or the tool reads as configuration (`TOOL_STARTUP`: `env`,
-  `nvm.sh`, `config.toml`…) are read-only as well.
+- **Toolchain homes run outside too.** `mount.tool` homes are read-only in
+  every policy mode (`TOOL_HOMES_MODE`), token files masked: a toolchain,
+  package or crate the session installs there would run later outside the
+  sandbox. `setting.tool_homes=rw` is the user's choice to let downloads
+  and build caches land there; then `bin/` (and any PATH directory inside)
+  stays read-only, and so do the files a shell sources at start-up or the
+  tool reads as configuration (`TOOL_STARTUP`: `env`, `nvm.sh`,
+  `config.toml`…).
 - **The host home is found, not assumed.** `host_home_detect`: the passwd
   home when it differs from `$HOME`, else the host's own passwd
   (`/run/host/etc/passwd`), `DISTROBOX_HOST_HOME` or the user's directory

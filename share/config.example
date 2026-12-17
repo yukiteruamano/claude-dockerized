@@ -139,20 +139,31 @@ setting.autoupdate=false
 # Toolchain homes (repeatable; `install.sh user` detects Cargo's, rustup's,
 # Go's, Bun's, uv's and the pnpm store; version managers that exist (pyenv,
 # nvm, volta, mise, asdf, sdkman) are mounted read-only and pipenv's
-# virtualenvs read-write): read-write, so downloads and builds persist in the
-# toolbox home. `claude-guarded --check` tells which compiler, interpreter,
-# language server, formatter or virtualenv of this project the session will
-# not find, and the line to add here. Their program directories (DIR/bin and PATH dirs inside) run
-# outside the sandbox too, so they are read-only: `go install`, `cargo
-# install` and `bun add -g` are done outside the session (inside, use the
-# project: GOBIN=$PWD/bin, cargo install --root .tools, pnpm add -D). Token
-# files (credentials, credentials.toml) are masked, and the files a shell
-# sources at start-up or the tool reads as configuration (env, nvm.sh,
-# config.toml) are read-only. One that does not exist
-# yet is created at the first session. Not accepted: ~/.local,
+# virtualenvs read-write). `claude-guarded --check` tells which compiler,
+# interpreter, language server, formatter or virtualenv of this project the
+# session will not find, and the line to add here. Token files
+# (credentials, credentials.toml) are masked. Not accepted: ~/.local,
 # ~/.config/..., ~/.ssh and other protected places.
 # mount.tool=~/.cargo
 # mount.tool=~/go
+#
+# How they are mounted, in every policy mode:
+#   ro  (default) read-only: the session runs the toolchains and reads what
+#       is already downloaded, but nothing it does there runs later outside
+#       the sandbox. A dependency not yet in the home cannot be downloaded
+#       into it: fetch it outside first (cargo fetch, go mod download), or
+#       keep the cache in the project (CARGO_TARGET_DIR is already there;
+#       GOMODCACHE=$PWD/.gomodcache) or in ~/.cache (writable).
+#   rw  writable, so downloads and builds persist in the toolbox home. Their
+#       program directories (DIR/bin and PATH dirs inside) stay read-only, so
+#       `go install`, `cargo install` and `bun add -g` are done outside the
+#       session (inside, use the project: GOBIN=$PWD/bin, cargo install
+#       --root .tools, pnpm add -D), and so do the files a shell sources at
+#       start-up or the tool reads as configuration (env, nvm.sh,
+#       config.toml). One that does not exist yet is created at the first
+#       session. What the session installs in the rest of the home (a
+#       toolchain, a package) runs outside the sandbox too.
+# setting.tool_homes=ro
 
 # ~/.claude entries the session may write besides projects/, plans/, todos/,
 # sessions/, shell-snapshots/, file-history/, history.jsonl, the login and

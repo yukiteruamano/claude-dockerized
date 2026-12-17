@@ -768,9 +768,9 @@ detect_auto_conf() {
             printf 'mount.ro=%s\n' "$(tilde "$d")"
         done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
     fi
-    printf '\n# Toolchain homes: read-write, so downloads and build caches stay in the\n'
-    printf '# toolbox. Their program directories (bin) are read-only: install tools\n'
-    printf '# there yourself, outside the session.\n'
+    printf '\n# Toolchain homes: read-only (setting.tool_homes=rw in config makes them\n'
+    printf '# writable for downloads and build caches; their program directories stay\n'
+    printf '# read-only). Install tools there yourself, outside the session.\n'
     for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
     if [ "${#rw[@]}" -gt 0 ]; then
         printf '\n# Virtualenvs kept in the home (pipenv): read-write.\n'

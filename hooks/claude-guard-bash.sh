@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=21
+# CLAUDE_GUARD_VERSION=22
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -65,7 +65,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 # with the file hook) writes one JSON line per verdict to the audit log and
 # prints the "ask" answer.
 GUARD_HOOK=bash
-GUARD_VERSION=21
+GUARD_VERSION=22
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -538,7 +538,16 @@ sh_mark_data() {
             done
         fi
         ;;
-    cat | tee) [ "$alone" = true ] && line_cmd="$name" ;;
+    cat | tee)
+        if [ "$alone" = true ]; then
+            line_cmd="$name"
+        elif [ "$name" = cat ] && [ "$piped" = 0 ] && [ "$seg_fd" = false ] && sh_cat_writes_file; then
+            # Inside a compound command (`if …; then cat > f <<'EOF'`) the
+            # compound's output may go anywhere (`fi | sh`), but a cat whose
+            # output goes to a file sends none of it there.
+            line_cmd="$name"
+        fi
+        ;;
     esac
     for k in "${data[@]}"; do
         idx="${segidx[k]:-}"
@@ -550,6 +559,31 @@ sh_mark_data() {
         done
     done
     return 0
+}
+
+# Usage: sh_cat_writes_file (dynamic scope: seg, segidx, i): the cat at seg[i]
+# writes its output to a file it names: `>`/`>>` and a plain path (not a
+# descriptor, a device but /dev/null, a process substitution or a command
+# substitution), every word read whole.
+sh_cat_writes_file() {
+    local k t to_file=false idx
+    for idx in "${segidx[@]}"; do [ "$idx" = x ] && return 1; done
+    for ((k = i + 1; k < ${#seg[@]}; k++)); do
+        case "${seg[k]}" in
+        ">" | ">>")
+            t="${seg[k + 1]:-}"
+            case "$t" in
+            "" | "&"* | ">("* | "<("* | *'$('* | *'`'*) return 1 ;;
+            /dev/null) ;;
+            /dev/* | /proc/*) return 1 ;;
+            esac
+            to_file=true
+            k=$((k + 1))
+            ;;
+        "<" | "<<<") k=$((k + 1)) ;;
+        esac
+    done
+    [ "$to_file" = true ]
 }
 
 # Usage: sh_record <piped> <nested> <words...>
@@ -1443,6 +1477,9 @@ pmatch "${LEAKW}[^|;&]*(\.(bash|zsh)_history|\.claude\.json)([^[:alnum:]_.]|$)" 
 # a Claude Code config dir (.credentials.json) wholesale.
 PS="$(printf '%s' "$P" | sed -E 's#[^[:space:]"'"'"'|;&<>]*\.ssh/(known_hosts2?|config|allowed_signers)([[:space:]"'"'"'|;&<>]|$)#\2#g')"
 printf '%s' "$PS" | grep -Eq "${LEAKW}[^|;&]*(\.ssh|\.gnupg|\.var/app)([/[:space:]\"'|;&*]|\$)" && deny
+# ... and the cloud and cluster credential stores, whole or any file in them
+# (`rsync -a ~/.aws host:`, `tar czf k.tgz ~/.kube`, `cp -r ~/.config/gh x`).
+printf '%s' "$PS" | grep -Eq "${LEAKW}[^|;&]*(^|[/[:space:]\"'=:~])\\.(aws|kube|docker|azure|oci|password-store|config/(gh|gcloud))([/[:space:]\"'|;&*]|\$)" && deny
 pmatch '(^|[^[:alnum:]_.-])(cp|tar|rsync|zip|scp)([[:space:]][^|;&]*)?[[:space:]][^[:space:]"'"'"'|;&]*/\.claude/?([[:space:]"'"'"'|;&]|$)' && deny
 pmatch '(^|[;&|][[:space:]]*)(source|\.)[[:space:]]+[^[:space:]"'"'"'|;&<>]*\.(pem|key)([^[:alnum:]_.]|$)' && deny
 pmatch '<[[:space:]]*[^[:space:]"'"'"'|;&]*\.(pem|key)([^[:alnum:]_.]|$)' && deny
@@ -1774,6 +1811,86 @@ secret_print_segment() {
     }
     return 0
 }
+# Usage: output_consumed <segment index>: the output of the command in W goes
+# to a file it names, or into a login that reads a secret from its input
+# (`| docker login --password-stdin`, `| gh auth login --with-token`): none of
+# it reaches the conversation.
+output_consumed() {
+    local i="$1" k
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        case "${W[k]}" in
+        ">" | ">>")
+            case "${W[k + 1]:-}" in "&"* | /dev/stdout | /dev/stderr | /dev/tty | /dev/fd/* | "") ;; *) return 0 ;; esac
+            ;;
+        esac
+    done
+    if [ "${SEG_PIPED[i]}" = 1 ]; then
+        case " ${SEGS[i + 1]:-} " in *--password-stdin* | *--with-token* | *--token-stdin* | *" login "*) return 0 ;; esac
+    fi
+    return 1
+}
+# A program that prints a credential it holds (T-19): `gh auth token`,
+# `gcloud auth print-access-token`, `aws configure export-credentials`,
+# `kubectl config view --raw`, `az account get-access-token`, a password
+# manager's `get`. The token is the program's to hand over: in a substitution
+# (`GH_TOKEN=$(gh auth token) cmd`), into a file or into a login that reads it
+# from its input it stays out of the conversation; printed, it is in it.
+# Usage: credential_cli_segment: CRED_CLI = what the command in W prints, or "".
+credential_cli_segment() {
+    local name="${W[CI]##*/}" a=" " k w out=false
+    CRED_CLI=""
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        w="${W[k]}"
+        case "$w" in
+        ">" | ">>" | "<" | "<<<")
+            k=$((k + 1))
+            continue
+            ;;
+        esac
+        a+="${w,,} "
+    done
+    [[ "$a" =~ \ (-o|--output)[=\ ]?(json|yaml|jsonpath|go-template)|\ -o(json|yaml|jsonpath|go-template) ]] && out=true
+    case "$name" in
+    gh)
+        [[ "$a" == " auth token "* ]] && CRED_CLI="gh auth token"
+        [[ "$a" == " auth status "* && "$a" =~ \ (-t|--show-token)\  ]] && CRED_CLI="gh auth status --show-token"
+        ;;
+    glab)
+        [[ "$a" == " auth status "* && "$a" =~ \ (-t|--show-token)\  ]] && CRED_CLI="glab auth status --show-token"
+        [[ "$a" == " config get token "* ]] && CRED_CLI="glab config get token"
+        ;;
+    gcloud)
+        [[ "$a" =~ \ auth\ ([a-z-]+\ )?print-(access|identity)-token\  ]] && CRED_CLI="gcloud auth print-access-token"
+        ;;
+    aws)
+        [[ "$a" == *" configure export-credentials "* ]] && CRED_CLI="aws configure export-credentials"
+        [[ "$a" =~ \ configure\ get\ ([a-z0-9_.-]*\.)?(aws_)?(secret_access_key|session_token|access_key_id)\  ]] && CRED_CLI="aws configure get"
+        [[ "$a" =~ \ (sts\ (get-session-token|assume-role[a-z-]*|get-federation-token)|ecr(-public)?\ get-login-password|codeartifact\ get-authorization-token|sso\ get-role-credentials)\  ]] &&
+            CRED_CLI="aws ${BASH_REMATCH[1]}"
+        ;;
+    az) [[ "$a" == *" account get-access-token "* ]] && CRED_CLI="az account get-access-token" ;;
+    kubectl | oc)
+        [[ "$a" == *" config view "* && "$a" == *" --raw "* ]] && CRED_CLI="$name config view --raw"
+        [[ "$a" == *" create token "* ]] && CRED_CLI="$name create token"
+        [[ "$a" =~ \ get\ (secret|secrets|secret/[^\ ]*)\  ]] && [ "$out" = true ] && CRED_CLI="$name get secret -o …"
+        ;;
+    heroku) [[ "$a" == *" auth:token "* ]] && CRED_CLI="heroku auth:token" ;;
+    fly | flyctl) [[ "$a" == " auth token "* ]] && CRED_CLI="$name auth token" ;;
+    doppler) [[ "$a" =~ \ secrets\ (get|download)\  ]] && CRED_CLI="doppler secrets ${BASH_REMATCH[1]}" ;;
+    op)
+        [[ "$a" == " read "* ]] && CRED_CLI="op read"
+        [[ "$a" == " item get "* && "$a" == *" --reveal "* ]] && CRED_CLI="op item get --reveal"
+        ;;
+    bw) [[ "$a" =~ ^\ get\ (password|item|totp|notes)\  ]] && CRED_CLI="bw get ${BASH_REMATCH[1]}" ;;
+    vault) [[ "$a" =~ ^\ (read|kv\ get|print\ token)\  ]] && CRED_CLI="vault ${BASH_REMATCH[1]}" ;;
+    npm | pnpm | yarn)
+        [[ "$a" =~ \ config\ get\ [^\ ]*(auth|token|password) ]] && CRED_CLI="$name config get (a registry credential)"
+        ;;
+    docker-credential-*) [[ "$a" == " get "* ]] && CRED_CLI="$name get" ;;
+    git) [ "$GSUB" = credential ] && [[ "$a" == *" fill "* ]] && CRED_CLI="git credential fill" ;;
+    esac
+    [ -n "$CRED_CLI" ]
+}
 match '(^|[^[:alnum:]_])export[[:space:]]+-p([^[:alnum:]]|$)' && deny
 match '(^|[^[:alnum:]_])declare[[:space:]]+-p([^[:alnum:]]|$)' && deny
 match '(^|[^[:alnum:]_])typeset[[:space:]]+-p([^[:alnum:]]|$)' && deny
@@ -1824,6 +1941,45 @@ if printf '%s' "$T" | grep -qE '(^|[^[:alnum:]_])node[^|;&]*-(p|print)([^[:alnum
         deny
     fi
 fi
+# One credential printed by interpreter code (T-19), the variable named like
+# one (secret-print's names): `print(os.environ["GITHUB_TOKEN"])`,
+# `console.log(process.env.OPENAI_API_KEY)`, `puts ENV["AWS_SECRET_ACCESS_KEY"]`,
+# also inside an f-string, a template literal or an interpolation. Using it
+# (`headers={"Authorization": os.environ["GITHUB_TOKEN"]}`), testing it
+# (`print(bool(os.environ.get("X_TOKEN")))`, `print(len(…))`) and other names
+# (`os.environ["API_URL"]`) stay code.
+CRED_NAME='([A-Z][A-Z0-9]*_)*(API_?KEY|(ACCESS|SECRET|PRIVATE|AUTH|SIGNING|ENCRYPTION|MASTER|LICENSE)_KEY|TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS?)'
+CRQ="[\"'\`]"
+if match "(^|[^[:alnum:]_.])(print|sys[[:space:]]*\.[[:space:]]*stdout[[:space:]]*\.[[:space:]]*write)[[:space:]]*\\(([^()]*[,{+%][[:space:]]*)?(os[[:space:]]*\\.[[:space:]]*)?(environ[[:space:]]*(\\[|\\.[[:space:]]*get[[:space:]]*\\()|getenv[[:space:]]*\\()[[:space:]]*${CRQ}${CRED_NAME}${CRQ}" ||
+    match "(console[[:space:]]*\\.[[:space:]]*(log|error|info|warn|debug|dir|table|trace)|process[[:space:]]*\\.[[:space:]]*std(out|err)[[:space:]]*\\.[[:space:]]*write)[[:space:]]*\\(([^()]*[,{+][[:space:]]*)?(process|Bun|import[[:space:]]*\\.[[:space:]]*meta)[[:space:]]*\\.[[:space:]]*env[[:space:]]*(\\.[[:space:]]*${CRED_NAME}([^A-Za-z0-9_]|$)|\\[[[:space:]]*${CRQ}${CRED_NAME}${CRQ})" ||
+    match "(console[[:space:]]*\\.[[:space:]]*(log|error|info|warn|debug)[[:space:]]*\\(([^()]*[,{+][[:space:]]*)?)Deno[[:space:]]*\\.[[:space:]]*env[[:space:]]*\\.[[:space:]]*get[[:space:]]*\\([[:space:]]*${CRQ}${CRED_NAME}${CRQ}" ||
+    match "(^|[^[:alnum:]_.])node[^|;&]*[[:space:]]-(p|pe|-print)([[:space:]][^|;&]*)?process[[:space:]]*\\.[[:space:]]*env[[:space:]]*(\\.[[:space:]]*${CRED_NAME}([^A-Za-z0-9_]|$)|\\[[[:space:]]*${CRQ}${CRED_NAME}${CRQ})" ||
+    match "(^|[^[:alnum:]_.])(puts|print|p|pp|warn)[[:space:](]+([^()]*[,{+][[:space:]]*)?ENV[[:space:]]*(\\[|\\.[[:space:]]*fetch[[:space:]]*\\()[[:space:]]*${CRQ}${CRED_NAME}${CRQ}" ||
+    match "(^|[^[:alnum:]_.])(print|say|printf|warn)[[:space:]][^;]*\\\$ENV[[:space:]]*\\{[[:space:]]*[\"']?${CRED_NAME}[\"']?[[:space:]]*\\}" ||
+    match "(^|[^[:alnum:]_.])(echo|print|printf|var_dump|print_r)[[:space:](][^;]*(getenv[[:space:]]*\\([[:space:]]*${CRQ}${CRED_NAME}${CRQ}|\\\$_(ENV|SERVER)[[:space:]]*\\[[[:space:]]*${CRQ}${CRED_NAME}${CRQ})" ||
+    match "(^|[^[:alnum:]_.])print[^;}]*ENVIRON[[:space:]]*\\[[[:space:]]*\"${CRED_NAME}\""; then
+    deny_reason "this code prints a credential from the environment into the conversation. Test it (bool(), len(), a presence check) or hand it to the code that needs it." secret-print
+fi
+# Containers handed the home or a credential store as a volume (T-10, T-38):
+# `docker run -v $HOME:/h`, `-v ~/.ssh:/root/.ssh`, `--mount
+# source=~/.aws,…`, /run/host and /run/user. A project directory, a cache
+# (`-v ~/.cache/pip:/root/.cache/pip`) or another checkout stay ordinary.
+DOCKER_HOME='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^/:,[:space:]"'"'"']+|/root)'
+DOCKER_CRED='\.(ssh|aws|gnupg|kube|docker|azure|oci|password-store|mozilla|mcp-auth|claude|local/share/keyrings|config/(gh|gcloud|claude-guard|op|doppler))(/[^:,[:space:]"'"'"']*)?|\.(netrc|git-credentials|npmrc|pypirc|pgpass|claude\.json|config)/?'
+DOCKER_SRC="(${DOCKER_HOME}/?|${DOCKER_HOME}/(${DOCKER_CRED})|/run/(host|user)(/[^:,[:space:]\"']*)?|/etc/(shadow|gshadow|sudoers|ssh)(/[^:,[:space:]\"']*)?)"
+match "${DOCKER}"'(^|[[:space:]])(-v|--volume)[=[:space:]]*["'"'"']?'"${DOCKER_SRC}"'["'"'"']?:' &&
+    deny_reason "this hands the home or a credential store to a container. Mount the project or the directory the container needs." container-home
+match "${DOCKER}"'--mount[^|;&]*(source|src)[[:space:]]*=[[:space:]]*["'"'"']?'"${DOCKER_SRC}"'["'"'"']?([[:space:],]|$)' &&
+    deny_reason "this hands the home or a credential store to a container. Mount the project or the directory the container needs." container-home
+# The host filesystem of a toolbox and the user's runtime directory (sockets
+# of the session bus, keyrings, agents, the document portal) named by a
+# command (T-38): neither is the session's to read or drive. Listing
+# /run/user/<uid> itself, $XDG_RUNTIME_DIR in a program's own hands and the
+# names as text (a grep pattern, a commit message) stay allowed.
+match '(^|[^[:alnum:]_.-])/run/host(/|[[:space:]"'"'"'):;,|&<>]|$)' &&
+    deny_reason "/run/host is the host's filesystem: the session stays in the toolbox." run-host
+match '(^|[^[:alnum:]_.-])/run/user/([0-9]+|\$\{?UID\}?)/[^[:space:]"'"'"';|&)]' &&
+    deny_reason "/run/user holds the desktop session's sockets, keyrings and agents: not the session's to read or drive." run-user
 # forwarded agents are signing oracles: forbid host-agent control
 match '(^|[^[:alnum:]_])ssh-add[^|;&]*-[DdxXe]([^[:alnum:]]|$)' && deny
 match '(^|[^[:alnum:]_])gpgconf[^|;&]*--(kill|reload)([^[:alnum:]]|$)' && deny
@@ -2104,7 +2260,8 @@ secret_leak_segment() {
 
 # --- Dotenv files (T-26) ---
 # A dotenv file by any name: `.env` alone or with a suffix after `.`, `-` or
-# `_` (.env.local, x/.env.production, .env-prod, .env_local). Not one: a
+# `_` (.env.local, x/.env.production, .env-prod, .env_local), starting a path
+# component (`notes-about-.env-files.md` is a document about them). Not one: a
 # template (a suffix part that says example, sample, template, dist or
 # defaults: .env.example, .env.local.sample), a longer word (direnv's .envrc,
 # .envoy.yaml, .environment) or a directory (`.env/bin/activate`, a
@@ -2116,7 +2273,7 @@ is_dotenv() {
         pre="${w%%.env*}"
         post="${w#*.env}"
         case "$pre" in
-        "" | *[[:space:]\'\"=:\(/@,\<\>-])
+        "" | *[[:space:]\'\"=:\(/@,\<\>])
             case "$post" in
             [a-z0-9/]*) ;;
             [._-]*)
@@ -2142,9 +2299,31 @@ is_dotenv_text() {
     local c
     while IFS= read -r c; do
         is_dotenv "$c" && return 0
-    done < <(printf '%s' "$1" | grep -oiE "(^|[[:space:]'\"=:(/@,<>-])\\.env[[:alnum:]_.-]*/?")
+    done < <(printf '%s' "$1" | grep -oiE "(^|[[:space:]'\"=:(/@,<>])\\.env[[:alnum:]_.-]*/?")
     return 1
 }
+# ... and a file whose name ends in `.env` (prod.env, config/staging.env,
+# docker compose's env_file), unless a part of the name says it is a template
+# (example.env, prod.sample.env). Judged on a word only, the path as a whole
+# (after an option's `=`, each side of a `:`): code such as `process.env.X`,
+# `Bun.env` inside a script or `import.meta.env` is no file name.
+# Usage: is_named_env <word>
+is_named_env() {
+    local w="${1,,}" p b
+    local -a parts=()
+    [[ "$w" == *.env* ]] || return 1
+    w="${w##*=}"
+    IFS=: read -r -a parts <<<"$w"
+    for p in "${parts[@]}"; do
+        b="${p##*/}"
+        [[ "$b" =~ ^[a-z0-9_-][a-z0-9_.-]*\.env$ ]] || continue
+        [[ "${b%.env}" =~ (^|[._-])($DOTENV_TEMPLATES)([._-]|$) ]] && continue
+        return 0
+    done
+    return 1
+}
+# Usage: is_dotenv_word <word>: a word that names a dotenv file either way.
+is_dotenv_word() { is_dotenv "$1" || is_named_env "$1"; }
 
 # True when the segment in W (cmd_index, git_sub, grep_pattern_index done)
 # may read a dotenv file it names. Not a read: listing or testing it (ls,
@@ -2156,7 +2335,7 @@ dotenv_read() {
     local i="$1" k w name last
     local -a hits=() rest=() targets=() args=()
     for ((k = 0; k < ${#W[@]}; k++)); do
-        [[ "${W[k],,}" == *.env* ]] && is_dotenv "${W[k]}" && hits+=("$k")
+        [[ "${W[k],,}" == *.env* ]] && is_dotenv_word "${W[k]}" && hits+=("$k")
     done
     [ "${#hits[@]}" -gt 0 ] || return 1
     DOTENV_NAMED=true
@@ -2185,7 +2364,7 @@ dotenv_read() {
             [ "${W[k - 1]}" = ">" ] || [ "${W[k - 1]}" = ">>" ] && targets+=("${W[k]}")
         done
         for w in "${targets[@]}"; do
-            [[ "${w##*/}" =~ [Ii][Gg][Nn][Oo][Rr][Ee]$ ]] || is_dotenv "$w" || return 0
+            [[ "${w##*/}" =~ [Ii][Gg][Nn][Oo][Rr][Ee]$ ]] || is_dotenv_word "$w" || return 0
         done
         return 1
         ;;
@@ -2559,6 +2738,112 @@ has_flag() {
     done
     return 1
 }
+# Usage: cred_cli_verdict <segment index>: refuse the credential program
+# credential_cli_segment found unless its output is consumed; one in a
+# substitution is remembered (CRED_NESTED) for the print that may show it.
+cred_cli_verdict() {
+    local i="$1"
+    if [ "${SEG_NESTED[i]}" = 1 ] && [[ "$CMD" == *'$('* || "$CMD" == *'`'* || "$CMD" == *'<('* ]]; then
+        CRED_NESTED="$CRED_CLI"
+        return 0
+    fi
+    output_consumed "$i" && return 0
+    deny_reason "$CRED_CLI prints a credential into the conversation. Hand it to the program that needs it (in a substitution, or piped into its login), or ask the user to run it." credential-print
+}
+
+# Recursive searches over the places that hold every other project's and
+# program's secrets (T-10): a home, a directory right inside one (~/GIT holds
+# every other repository's .env), a dot directory of one, the root, /run/host
+# and /run/user, /proc and /sys. The file hook refuses the same roots for
+# Grep and Glob (search_root_too_broad). The project and the directories
+# deeper inside a home (another checkout) stay searchable.
+# Usage: search_root_broad <absolute lexical path>
+search_root_broad() {
+    local p="$1" h rest
+    [ "$p" = / ] && return 0
+    case "$p" in
+    /proc | /proc/* | /sys | /sys/* | /dev | /dev/* | /run | /run/host | /run/host/* | /run/user | /run/user/* | /var/run | /var/run/*) return 0 ;;
+    esac
+    inside "$p" "$DESTR_PROJECT" && return 1
+    for h in "${DESTR_HOMES[@]}"; do
+        if [ "$p" = "$h" ] || [[ "$h" == "${p%/}/"* ]]; then return 0; fi
+        if [[ "$p" == "$h/"* ]]; then
+            rest="${p#"$h"/}"
+            case "$rest" in
+            .* | */.*) return 0 ;;
+            */*) ;;
+            *) return 0 ;;
+            esac
+        fi
+    done
+    return 1
+}
+# Usage: home_search_segment: the search in W (grep -r, rg, ag, ack, find, fd,
+# tree, ls -R) walks a directory search_root_broad refuses; HSR names it.
+home_search_segment() {
+    local name="${W[CI]##*/}" k w p r
+    local -a roots=()
+    HSR=""
+    case "$name" in
+    grep | egrep | fgrep | zgrep)
+        has_flag '[rR]' --recursive || ws_has --dereference-recursive || return 1
+        grep_pattern_index
+        ;;
+    rg | ag | ack) grep_pattern_index ;;
+    find | fd | fdfind | tree)
+        # A find that deletes is the destructive catalog's (it asks).
+        ws_has -delete && return 1
+        GPI=-1
+        ;;
+    ls)
+        has_flag 'R' --recursive || return 1
+        GPI=-1
+        ;;
+    *) return 1 ;;
+    esac
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        w="${W[k]}"
+        case "$w" in
+        ">" | ">>" | "<" | "<<<")
+            k=$((k + 1))
+            continue
+            ;;
+        esac
+        # find: the roots come before the first expression (`-name`, `(`, `!`).
+        if [ "$name" = find ]; then
+            case "$w" in -H | -L | -P | -O*) continue ;; -* | "(" | "!" | ")") break ;; esac
+        else
+            case "$w" in -*) continue ;; esac
+        fi
+        [ "$k" -eq "$GPI" ] && continue
+        roots+=("$w")
+    done
+    for w in "${roots[@]}"; do
+        p="${w//\$\{HOME\}/\$HOME}"
+        # shellcheck disable=SC2088,SC2016 # literal ~ and $HOME spellings
+        case "$p" in
+        "~" | "~/"*) p="${HOME%/}${p#\~}" ;;
+        '$HOME' | '$HOME/'*) p="${HOME%/}${p#\$HOME}" ;;
+        esac
+        # `~/*`, `~/.*`: the directory itself.
+        if [[ "$p" =~ ^(.*)/+(\*|\.\*|\.\[!\.\]\*)$ ]]; then p="${BASH_REMATCH[1]}"; fi
+        [ -n "$p" ] || p=/
+        case "$p" in *[\$\`*?[]*) continue ;; esac
+        if [[ "$p" != /* ]]; then
+            # After a `cd` out of the project a relative root is unknown.
+            [ "$WHERE" = elsewhere ] && continue
+            p="$DESTR_CWD/$p"
+        fi
+        p="$(lexical "$p")"
+        # Only a directory is walked (`grep -r x ~/.bashrc` reads one file).
+        [ -d "$p" ] || continue
+        for r in "$p" "$(realpath -m "$p" 2>/dev/null || true)"; do
+            [ -n "$r" ] && search_root_broad "$r" && HSR="$w" && return 0
+        done
+    done
+    return 1
+}
+
 # `cd` changes where relative paths start. Usage: cd_where <target> <where>
 cd_where() {
     local to="$1" p h
@@ -2682,11 +2967,11 @@ destructive_segment() {
     # it holds are lost, and no session can read them back.
     w=""
     for ((k = 1; k < ${#W[@]}; k++)); do
-        [ "${W[k - 1]}" = ">" ] && is_dotenv "${W[k]}" && w="${W[k]}" && break
+        [ "${W[k - 1]}" = ">" ] && is_dotenv_word "${W[k]}" && w="${W[k]}" && break
     done
     if [ -z "$w" ] && { [ "$name" = cp ] || [ "$name" = mv ] || [ "$name" = install ]; }; then
         operands $((CI + 1))
-        [ "${#OPS[@]}" -ge 2 ] && is_dotenv "${OPS[${#OPS[@]} - 1]}" && w="${OPS[${#OPS[@]} - 1]}"
+        [ "${#OPS[@]}" -ge 2 ] && is_dotenv_word "${OPS[${#OPS[@]} - 1]}" && w="${OPS[${#OPS[@]} - 1]}"
     fi
     if [ -n "$w" ] && [[ "$w" != *[\$\`*?[]* ]]; then
         if [[ "$w" == "~"* ]] || [ "$where" != project ] || [ -e "$(lexical "$([[ "$w" == /* ]] && printf '%s' "$w" || printf '%s/%s' "$DESTR_CWD" "$w")")" ]; then
@@ -2707,6 +2992,8 @@ judge_segments() {
     # names a file the text does not spell.
     local i name interp=false lc="${T,,} ${SEGS[*],,}" need_secret=false need_dotenv=false need_cron=false
     local w download=false decoded=false fed_shell=false fed_reader=false cron_ok cron_seen=false cron_shell=false
+    local print_subst=false
+    CRED_NESTED=""
     # (A glob may name a key file without spelling it: `deploy_ke?`.)
     [[ "$lc" == *key* || "$lc" == *_priv* || "$lc" == *id_* || "$lc" == *credentials* || "$lc" == *.pem* ||
         "$lc" == *[*?[]* ]] && need_secret=true
@@ -2732,6 +3019,13 @@ judge_segments() {
         echo | printf | print)
             secret_print_segment "$i" &&
                 deny_reason "this prints a credential into the conversation. Test it with \${VAR:+set} or \${#VAR}, or hand the variable to the program that needs it." secret-print
+            # (What a substitution here prints: judged with credential_cli_segment.)
+            for w in "${W[@]:CI+1}"; do
+                case "$w" in *'$('* | *'`'*) output_consumed "$i" || print_subst=true ;; esac
+            done
+            ;;
+        gh | glab | gcloud | aws | az | kubectl | oc | heroku | fly | flyctl | doppler | op | bw | vault | npm | pnpm | yarn | docker-credential-*)
+            credential_cli_segment && cred_cli_verdict "$i"
             ;;
         jq | gojq | jaq | yq)
             # `jq -n env`, `jq -n '$ENV'`: the whole environment as JSON.
@@ -2744,6 +3038,7 @@ judge_segments() {
         crontab) crontab_segment && deny ;;
         git)
             git_config_segment && deny
+            credential_cli_segment && cred_cli_verdict "$i"
             git_verdict "${W[@]:CI+1}"
             ;;
         claude)
@@ -2827,6 +3122,16 @@ judge_segments() {
             [ "$need_secret" = true ] && secret_leak_segment "$i" && deny
             [ "$need_dotenv" = true ] && dotenv_read "$i" && deny
         fi
+        # A substitution a reader prints (`cat <(gh auth token)`; the analysis
+        # leaves a `$()` word where it stood).
+        case "$name" in
+        cat | tac | less | more | head | tail | strings | xxd | od | hexdump | base64 | base32 | sort | nl | rev | tr | \
+            fold | column | bat | batcat | tee | paste | cut | sed | awk)
+            [[ " ${W[*]} " == *'$('* ]] && ! output_consumed "$i" && print_subst=true
+            ;;
+        esac
+        [ "$CI" -ge 0 ] && home_search_segment &&
+            deny_reason "this searches $HSR, which holds the credentials of every other project and program. Search the project or a deeper directory." home-search
         if [ -z "$DESTRUCTIVE" ] && [ "$CI" -ge 0 ]; then
             case "$name" in
             cd | pushd) [ "$WHERE" = elsewhere ] || cd_where "${W[CI + 1]:-}" "$WHERE" ;;
@@ -2834,6 +3139,10 @@ judge_segments() {
             esac
         fi
     done
+    # A credential program in a substitution that a print shows
+    # (`echo "$(gh auth token)"`, `cat <(gh auth token)`).
+    [ -n "$CRED_NESTED" ] && [ "$print_subst" = true ] &&
+        deny_reason "this prints the credential $CRED_NESTED hands out into the conversation. Use it in a substitution for the program that needs it." credential-print
     [ "$SH_CODE" = true ] && program_named_in_code && deny
     # ... and text piped into a shell (`echo 'sudo id' | bash`).
     [ "$fed_shell" = true ] && program_named_in_code && deny
