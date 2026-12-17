@@ -441,6 +441,70 @@ tzset="$(env -i HOME="$U" PATH=/usr/bin:/bin TZ=UTC bash -c "$DUMP_FN"'source "$
     ENV_PASS+=(TZ); launch_env 2>/dev/null; dump_env' _ "$LAUNCHER")"
 check "T-40 an exported TZ wins" has_line "TZ=UTC" "$tzset"
 
+# setting.cache: ~/.cache and ~/.npm are the toolbox's (persist, the default
+# below strict) or an empty directory of the session's, deleted when it ends
+# (session, the default under strict).
+SC="$U/.cache/claude-guard"
+session_dirs() { find "$SC" -maxdepth 1 -name 'session-cache.*' 2>/dev/null; }
+mkdir -p "$U/.npm"
+set_config ""
+out="$(out_l --check)"
+check "T-40 setting.cache: persist by default in balanced" has_text "Cache:    persist (by policy)" "$out"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 setting.cache=persist: ~/.cache is the toolbox's" has_args "--bind $U/.cache $U/.cache "
+check "T-40 setting.cache=persist: ~/.npm too" has_args "--bind $U/.npm $U/.npm "
+set_config "setting.security_policy=strict"
+out="$(out_l --check)"
+check "T-40 setting.cache: session by default in strict" has_text "Cache:    session (by policy)" "$out"
+check "T-40 ...--check lists the session caches" has_text "mount   session  $U/.cache" "$out"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 setting.cache=session: ~/.cache is a directory of the session's" \
+    grep -qE -- "--bind $SC/session-cache\.[A-Za-z0-9]+/\.cache $U/\.cache " <<<"$dry"
+check "T-40 setting.cache=session: ~/.npm too" \
+    grep -qE -- "--bind $SC/session-cache\.[A-Za-z0-9]+/\.npm $U/\.npm " <<<"$dry"
+check_not "T-40 setting.cache=session: not the toolbox's" has_args "--bind $U/.cache $U/.cache "
+check_not "T-40 setting.cache=session: nothing hidden inside the empty cache" has_args "--tmpfs $U/.cache/mozilla"
+assert_eq "$(session_dirs)" "" "T-40 setting.cache=session: the directory is deleted when the launcher ends"
+set_config "setting.security_policy=strict" "setting.cache=persist"
+out="$(out_l --check)"
+check "T-40 setting.cache=persist holds under strict" has_text "Cache:    persist (setting.cache)" "$out"
+set_config "setting.cache=session"
+out="$(out_l --check)"
+check "T-40 setting.cache=session in balanced" has_text "Cache:    session (setting.cache)" "$out"
+set_config "setting.cache=session" "mount.rw=~/.cache/uv" "hide=~/.npm"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 setting.cache=session: a mount.rw inside ~/.cache keeps the toolbox's" \
+    grep -qE -- "--bind $SC/session-cache\.[A-Za-z0-9]+/\.cache $U/\.cache .*--bind $U/\.cache/uv $U/\.cache/uv " <<<"$dry"
+check "T-40 setting.cache=session: hide= of the cache itself hides it" has_args "--tmpfs $U/.npm "
+set_config "setting.cache=yes"
+assert_eq "$(rc_l --check)" 2 "T-40 setting.cache takes session or persist only"
+# A directory left by a launcher that is gone (its pid, or a pid reused by
+# another process) is deleted by the next session cache, read-only
+# directories included; a running session's is kept.
+mkdir -p "$SC/session-cache.dead1/.cache/ro/x" "$SC/session-cache.live1/.cache" "$SC/session-cache.orphan"
+chmod 500 "$SC/session-cache.dead1/.cache/ro"
+chmod 000 "$SC/session-cache.dead1/.cache/ro/x"
+echo "999999999 1" >"$SC/session-cache.dead1.owner"
+echo "$$ 1" >"$SC/session-cache.orphan.owner"
+echo "$$ $(lib proc_start "$$")" >"$SC/session-cache.live1.owner"
+echo "$$ 1" >"$SC/session-cache.gone1.owner"
+set_config "setting.cache=session"
+run_l --dry-run >/dev/null 2>&1
+check_not "T-40 setting.cache=session: a dead session's cache is deleted" test -e "$SC/session-cache.dead1"
+check_not "T-40 ...with its owner file" test -e "$SC/session-cache.dead1.owner"
+check_not "T-40 ...also when its pid was reused" test -e "$SC/session-cache.orphan"
+check_not "T-40 ...and an owner file without its directory" test -e "$SC/session-cache.gone1.owner"
+check "T-40 a running session's cache is kept" test -d "$SC/session-cache.live1/.cache"
+rm -rf "$SC/session-cache.live1" "$SC/session-cache.live1.owner"
+# What the session finds in the cache: the mount point, not what the
+# toolbox keeps below it.
+vis="$(cd "$PROJ" && HOME="$U" bash -c 'source "$1"; CACHE_MODE=session PROJECT="$2"; build_bwrap_args >/dev/null 2>&1
+    sandbox_visible "$HOME/.cache" && echo cache; sandbox_visible "$HOME/.cache/uv" && echo uv
+    cache_session_cleanup' _ "$LAUNCHER" "$PROJ")"
+assert_eq "$vis" "cache" "T-40 setting.cache=session: the cache is visible, the toolbox's entries are not"
+assert_eq "$(session_dirs)" "" "T-40 cache_session_cleanup deletes the directory"
+set_config ""
+
 # install.sh user detects the toolchain homes.
 (cd "$TMP" && env HOME="$U" PATH="$U/.local/bin:$U/.cargo/bin:$PATH" CARGO_HOME="$U/.cargo" CLAUDE_GUARD_TEST_NO_SANDBOX=1 \
     "$INSTALLER" user --staging --root "$TREE" >/dev/null 2>&1)
@@ -891,6 +955,13 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     fi
     check "T-40 sandbox: ~/.cache persists" inside 'echo x >~/.cache/probe'
     check "T-40 sandbox: ...after the session" test -f "$U/.cache/probe"
+    set_config "setting.cache=session"
+    check_not "T-40 sandbox: setting.cache=session starts empty" inside 'test -e ~/.cache/probe'
+    check "T-40 sandbox: ...is writable" inside 'echo x >~/.cache/probe2 && echo x >~/.npm/probe2'
+    check_not "T-40 sandbox: ...and keeps nothing" test -e "$U/.cache/probe2"
+    inside 'mkdir -p ~/.cache/ro/x && chmod 000 ~/.cache/ro/x && chmod 500 ~/.cache/ro' || true
+    assert_eq "$(session_dirs)" "" "T-40 sandbox: the session cache is deleted, read-only directories included"
+    set_config ""
     set_config "mount.tool=~/.cargo"
     check_not "T-40 sandbox: a toolchain home is read-only by default" inside 'echo x >~/.cargo/registry/probe'
     check "T-40 sandbox: ...and readable" inside 'test -d ~/.cargo/registry'

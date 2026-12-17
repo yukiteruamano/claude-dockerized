@@ -245,7 +245,7 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
 | Guard integrity | before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by `install.sh`, hook self-test (exit 5 on any failure) |
 | End-to-end check | inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy Claude Code reads wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it (exit 5 on failure); a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
 | Clean environment | rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and the toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows; the toolbox's time zone by name. It is a list handed to bubblewrap on a descriptor: no line of the env file or of the project's dotenv file can replace a variable of the launcher itself, and no value is on a command line. `TMPDIR` is `/tmp/claude`, where the file tools may write |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm`, `~/.cache` (Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden), the toolchain homes only with `setting.tool_homes=rw` (default: read-only in every policy mode; when writable their `bin/`, the files a shell sources at start-up and their configuration stay read-only; token files always masked) and Claude Code's runtime state. A directory named by `hide=` stays hidden with everything in it (a nested repository's `.git` too); your global gitignore is there as a copy |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp` (a private one), `/var/mnt`, the host's journal and core dumps; writable: the project, `/tmp`, `~/.npm` and `~/.cache` (`setting.cache`: the toolbox's with `persist`, Claude Code's, claude-guard's, Emacs's and the browsers' caches hidden; empty at every start and deleted when the session ends with `session`, the default under strict), the toolchain homes only with `setting.tool_homes=rw` (default: read-only in every policy mode; when writable their `bin/`, the files a shell sources at start-up and their configuration stay read-only; token files always masked) and Claude Code's runtime state. A directory named by `hide=` stays hidden with everything in it (a nested repository's `.git` too); your global gitignore is there as a copy |
 | Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only, and `settings.json` read-only only under the strict policy; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session) |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; post-session check of hooks and risky config |
 | OpenSSH config | the sandbox maps only your uid, so root's files show as `nobody` and ssh refuses an `Include` it does not trust (`Bad owner or permissions`): every root-owned file `/etc/ssh/ssh_config` includes, followed recursively (`ssh_config.d/*.conf`, the crypto-policies back-end), is copied to `~/.cache/claude-guard/ssh-config/` (hidden from the session) and bound read-only over the original, so git over SSH works and the system crypto policy still applies |
@@ -263,7 +263,10 @@ claude-guarded                    # Claude Code, sandboxed (any claude arguments
   `setting.git_readonly`, `setting.git_hardening`, `setting.network` (`host|none`), `setting.ssh_agent`,
   `setting.gpg_agent`, `setting.autoupdate`, `setting.env_file`, `setting.path`,
   `setting.autodetect`, `setting.dotenv` (`mask|env|visible`),
-  `setting.tool_homes` (`ro|rw`, default `ro`); repeatable:
+  `setting.tool_homes` (`ro|rw`, default `ro`), `setting.cache`
+  (`session|persist`: `~/.cache` and `~/.npm` empty and deleted after each
+  session, or the toolbox's; default `session` under strict, `persist`
+  otherwise); repeatable:
   `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `agent.rw`, `agent.tmp`,
   `hide` (a directory, also inside a mount, or a file, which is masked).
 - `env` (0600): the session's secrets, one `KEY=VALUE` per line (`export
@@ -289,6 +292,7 @@ setting.security_policy=strict # stricter than the installed mode
 mount.ro=~/.local/share/uv
 mount.tool=~/go                # toolchain home: read-only
 setting.tool_homes=rw          # ...or writable (downloads), its bin/ read-only
+setting.cache=session          # ~/.cache, ~/.npm: empty, deleted after the session
 hide=~/.cache/private
 
 # ~/.config/claude-guard/env (chmod 600)

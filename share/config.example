@@ -94,6 +94,23 @@ setting.ssh_agent=false
 # `install.sh --no-autoupdate` keeps it off whatever this says.
 setting.autoupdate=false
 
+# The home's caches, ~/.cache and ~/.npm (pip, uv, Go's build cache,
+# Playwright's browsers, ccache, npm...):
+#   persist  the toolbox's own, kept between sessions and shared with what
+#            runs outside the sandbox: nothing is downloaded or compiled
+#            twice, but what a session leaves there (a wheel, a build
+#            artifact) is used by a later build of yours outside it too.
+#   session  empty at every start, deleted when the session ends: no
+#            session leaves anything a later build uses. Every session
+#            starts cold: uv, pip, Go, Playwright and ccache download and
+#            compile again each time (starting and closing stay instant).
+# Default: session under the strict policy, persist otherwise; set it here
+# to have it in every mode. A mount.rw entry is kept either way, also inside
+# ~/.cache (mount.rw=~/.cache/ms-playwright keeps the browsers with
+# session). Caches inside the project are files of your repository: they
+# stay.
+# setting.cache=persist
+
 # Ignore auto.conf entirely (then list PATH, mounts and variables here).
 # setting.autodetect=false
 
@@ -124,9 +141,10 @@ setting.autoupdate=false
 # env.pass=GITHUB_TOKEN
 
 # The home is an empty tmpfs inside the sandbox. Always there: ~/.local/bin
-# and ~/.local/share/claude (read-only), ~/.npm and ~/.cache (read-write;
-# claude-guard's, Claude Code's, other agents', Emacs's and the browsers'
-# cache dirs stay hidden), ~/.claude.json and the runtime state in ~/.claude
+# and ~/.local/share/claude (read-only), ~/.npm and ~/.cache (read-write,
+# see setting.cache; with persist claude-guard's, Claude Code's, other
+# agents', Emacs's and the browsers' cache dirs stay hidden), ~/.claude.json
+# and the runtime state in ~/.claude
 # (read-write), a synthesized ~/.gitconfig.
 # Read-only (repeatable; a missing path is reported and skipped; never a
 # protected place nor a directory that holds one: ~/.local holds the
@@ -153,7 +171,8 @@ setting.autoupdate=false
 #       the sandbox. A dependency not yet in the home cannot be downloaded
 #       into it: fetch it outside first (cargo fetch, go mod download), or
 #       keep the cache in the project (CARGO_TARGET_DIR is already there;
-#       GOMODCACHE=$PWD/.gomodcache) or in ~/.cache (writable).
+#       GOMODCACHE=$PWD/.gomodcache) or in ~/.cache (writable; see
+#       setting.cache).
 #   rw  writable, so downloads and builds persist in the toolbox home. Their
 #       program directories (DIR/bin and PATH dirs inside) stay read-only, so
 #       `go install`, `cargo install` and `bun add -g` are done outside the

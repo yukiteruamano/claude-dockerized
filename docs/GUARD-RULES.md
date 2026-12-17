@@ -327,6 +327,17 @@
   stays read-only, and so do the files a shell sources at start-up or the
   tool reads as configuration (`TOOL_STARTUP`: `env`, `nvm.sh`,
   `config.toml`…).
+- **A session cache starts empty and goes with the session.**
+  `setting.cache=session` (the default under strict, `resolve_cache_mode`)
+  binds a directory of the session's (`session_bind`, in the state dir, on
+  disk) over the default read-write mounts `~/.cache` and `~/.npm`; nothing
+  of the toolbox's is hidden inside it (it is empty), and `sandbox_visible`
+  shows the mount point but not what the toolbox keeps below it. main's
+  EXIT trap (also on HUP and TERM) deletes it with `remove_tree`, which
+  opens read-only directories first; one a killed launcher left behind is
+  deleted by the next one once its owner (pid and start time in
+  `DIR.owner`) is gone. A `mount.rw` inside `~/.cache` is bound on top and
+  persists.
 - **The host home is found, not assumed.** `host_home_detect`: the passwd
   home when it differs from `$HOME`, else the host's own passwd
   (`/run/host/etc/passwd`), `DISTROBOX_HOST_HOME` or the user's directory

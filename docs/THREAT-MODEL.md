@@ -92,12 +92,18 @@ guard was extracted from, so the numbering has holes.
   user's on the host: from outside both, `/opt/claude-guard` can be
   rewritten.
 - **`~/.cache` is writable in the sandbox, toolchain homes on request.**
+  With `setting.cache=persist` (the default below strict) `~/.cache` and
+  `~/.npm` are the toolbox's: a wheel, a ccache object or a Go build
+  artifact a session leaves there is used by a later build outside it.
+  `setting.cache=session` (the default under strict) gives each session an
+  empty directory of its own, deleted when it ends (left behind only by a
+  launcher killed with SIGKILL, and then deleted at the next start); the
+  cost is a cold cache every time. `mount.rw` entries persist in both modes.
   `mount.tool` homes are read-only by default in every policy mode. With
   `setting.tool_homes=rw` they keep their `bin/`, start-up files and
   configuration read-only, but a toolchain or a package the session
   installs there (a rustup toolchain, a Go module's binary) runs later
-  outside the sandbox too: that is what the setting means. A cache in
-  `~/.cache` (a wheel, a build artifact) is reused outside as well.
+  outside the sandbox too: that is what the setting means.
 - **Dotenv masking goes by name.** The launcher masks and the hooks refuse
   `.env` with any suffix after `.`, `-` or `_` and any name ending in
   `.env` (`prod.env`); a secret file under another name (`secrets.yaml`,

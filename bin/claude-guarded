@@ -36,6 +36,9 @@ set -e # Exit on first error
 #   no dotenv files        -> the project's .env files read as empty
 #                             (setting.dotenv); secrets come through the
 #                             environment (env file, env.pass)
+#   caches                 -> ~/.cache and ~/.npm: the toolbox's (persist) or
+#                             empty and deleted after the session (session,
+#                             the default under strict; setting.cache)
 #   no privileges          -> no_new_privs, all capabilities dropped
 
 E_CONFIG=2
@@ -388,6 +391,19 @@ DOTENV=mask
 # later outside the sandbox: no toolchain, package or crate it installs or
 # replaces, but no download into the home either (registry, module cache).
 TOOL_HOMES_MODE=ro
+# The home's caches (~/.cache and ~/.npm, the default MOUNT_RW entries):
+#   persist  the toolbox's own, shared with what runs outside the sandbox: a
+#            session does not download and compile everything again, but
+#            what it leaves there (a wheel, a ccache object, a Go build
+#            artifact) is used by a later build outside too
+#   session  an empty directory each, made for the session and deleted when
+#            it ends (CACHE_SESSION_DIR): every session starts cold
+# Empty: by policy (resolve_cache_mode), session under strict, persist
+# otherwise; an explicit setting.cache holds in every mode. mount.rw entries
+# (also inside ~/.cache) stay what they are: kept after the session.
+CACHE_MODE=""
+CACHE_MODE_FROM=policy
+CACHE_SESSION_DIR=""
 DOTENV_SCAN_DEPTH=4
 DOTENV_MAX=64
 DOTENV_FILES=()
@@ -470,6 +486,11 @@ load_config_file() {
         setting.tool_homes)
             case "$value" in ro | rw) TOOL_HOMES_MODE="$value" ;;
             *) die "$E_CONFIG" "$where: tool_homes must be ro or rw" ;;
+            esac
+            ;;
+        setting.cache)
+            case "$value" in session | persist) CACHE_MODE="$value" CACHE_MODE_FROM=config ;;
+            *) die "$E_CONFIG" "$where: cache must be session or persist" ;;
             esac
             ;;
         setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
@@ -556,6 +577,15 @@ apply_system_floors() {
         NETWORK=none
     fi
     return 0
+}
+
+# setting.cache unset: the session's policy decides (after the floors and
+# --policy). strict is for repositories you do not trust: nothing their
+# session leaves in a cache reaches a later build.
+resolve_cache_mode() {
+    [ -n "$CACHE_MODE" ] && return 0
+    if [ "$SECURITY_POLICY" = strict ]; then CACHE_MODE=session; else CACHE_MODE=persist; fi
+    CACHE_MODE_FROM=policy
 }
 
 # Keys that steer the runtime, Claude Code's shell, the guard, git or the
@@ -900,6 +930,92 @@ mask_bind() {
         fi
     fi
     BWRAP+=(--ro-bind "$MASK_FILE" "$1")
+}
+
+# --- session caches (setting.cache=session) --------------------------------------
+# Each session gets a directory of its own in the state dir (on disk: a cache
+# can hold gigabytes, too much for a tmpfs), bound over ~/.cache and ~/.npm
+# and deleted when the session ends (cache_session_cleanup, main's EXIT
+# trap). One left behind by a launcher that could not clean up (SIGKILL, a
+# crash of the machine) is deleted by the next one, once its owner (pid and
+# start time in DIR.owner) is gone.
+CACHE_SESSION_PREFIX=session-cache
+
+# Usage: proc_start <pid>: the process's start time (clock ticks since boot),
+# which tells a live owner from a reused pid.
+proc_start() {
+    local stat=""
+    local -a f=()
+    read -r stat <"/proc/$1/stat" 2>/dev/null || return 1
+    read -r -a f <<<"${stat##*) }"
+    [ -n "${f[19]:-}" ] && printf '%s' "${f[19]}"
+}
+
+# Deletes a tree a session wrote: directories it made read-only (Go's module
+# cache does) or unreadable are opened first; never through a link, never
+# across a mount.
+remove_tree() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 0
+    find "$1" -type d ! -perm -u=rwx -exec chmod u+rwx {} \; 2>/dev/null || true
+    rm -rf --one-file-system -- "$1" 2>/dev/null || true
+}
+
+cache_session_reap() {
+    local d pid start
+    for d in "$STATE_DIR/$CACHE_SESSION_PREFIX".*; do
+        case "$d" in *.owner) continue ;; esac
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        pid="" start=""
+        if [ -f "$d.owner" ]; then
+            read -r pid start <"$d.owner" 2>/dev/null || true
+        elif [ -n "$(find "$d" -maxdepth 0 -mmin -1 2>/dev/null)" ]; then
+            continue # just made by another launcher, which writes its owner next
+        fi
+        if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$(proc_start "$pid" || true)" = "$start" ]; then
+            continue # its session is still running
+        fi
+        remove_tree "$d"
+        rm -f -- "$d.owner"
+    done
+    for d in "$STATE_DIR/$CACHE_SESSION_PREFIX".*.owner; do
+        if [ -f "$d" ] && [ ! -e "${d%.owner}" ]; then rm -f -- "$d"; fi
+    done
+    return 0
+}
+
+# Makes this session's cache directory (CACHE_SESSION_DIR) on first use.
+cache_session_dir() {
+    [ -n "$CACHE_SESSION_DIR" ] && return 0
+    local dir
+    { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"; }; } 2>/dev/null || return 1
+    cache_session_reap
+    dir=$(mktemp -d "$STATE_DIR/$CACHE_SESSION_PREFIX.XXXXXX" 2>/dev/null) || return 1
+    CACHE_SESSION_DIR="$dir"
+    printf '%s %s\n' "$$" "$(proc_start "$$" || true)" >"$dir.owner" 2>/dev/null || true
+    return 0
+}
+
+# Usage: session_bind <canonical mount point>: an empty directory of this
+# session's in its place (an empty tmpfs when the state dir is not writable).
+session_bind() {
+    local dest="$1" src name
+    name="${dest#"$HOME_REAL"/}"
+    name="${name//\//_}"
+    if cache_session_dir && src="$CACHE_SESSION_DIR/$name" && mkdir -m 700 -- "$src" 2>/dev/null; then
+        BWRAP+=(--bind "$src" "$dest")
+    else
+        warn "cannot make a session cache in $STATE_DIR: $dest is an empty tmpfs (in memory) instead"
+        BWRAP+=(--tmpfs "$dest")
+    fi
+}
+
+# Deletes this session's cache directory (main's EXIT trap).
+cache_session_cleanup() {
+    [ -n "$CACHE_SESSION_DIR" ] || return 0
+    remove_tree "$CACHE_SESSION_DIR"
+    rm -f -- "$CACHE_SESSION_DIR.owner"
+    CACHE_SESSION_DIR=""
+    return 0
 }
 
 # --- project -------------------------------------------------------------------
@@ -1580,7 +1696,12 @@ add_home_mounts() {
             warn "default mount ${MOUNT_RW[$i]} skipped: the shell, desktop or PATH run what is there ($src)"
             continue
         fi
-        MOUNT_MODE[$src]=rw
+        # The defaults are the home's caches (setting.cache).
+        if [ "$i" -lt "$DEFAULT_RW_COUNT" ] && [ "$CACHE_MODE" = session ]; then
+            MOUNT_MODE[$src]=session
+        else
+            MOUNT_MODE[$src]=rw
+        fi
     done
 
     # The programs of a toolchain home, unless a mount above names the
@@ -1598,13 +1719,17 @@ add_home_mounts() {
     done
 
     # Hidden inside a mount: the entries of ~/.cache that stay out, and every
-    # `hide` the mounts above would otherwise bring back.
+    # `hide` the mounts above would otherwise bring back. Not inside a session
+    # cache: it starts empty, nothing of the toolbox's is there.
     local -a hides=("${HIDE[@]}")
     for p in "${CACHE_HIDDEN[@]}"; do hides+=("$HOME_REAL/.cache/$p"); done
     for p in "$HOME_REAL"/.cache/keyring-*; do [ -d "$p" ] && hides+=("$p"); done
     for p in "${hides[@]}"; do
         p=$(canonical "$(expand_tilde "$p")")
-        [ -d "$p" ] && mounted_mode "$p" >/dev/null && MOUNT_MODE[$p]=hide
+        [ -d "$p" ] && mode=$(mounted_mode "$p") || continue
+        # (hide=~/.cache itself still hides it.)
+        [ "$mode" = session ] && [ "${MOUNT_MODE[$p]}" != session ] && continue
+        MOUNT_MODE[$p]=hide
     done
 
     [ "${#MOUNT_MODE[@]}" -gt 0 ] || return 0
@@ -1613,6 +1738,7 @@ add_home_mounts() {
         case "$mode" in
         ro) ro_bind "$src" ;;
         rw) rw_bind "$src" ;;
+        session) session_bind "$src" ;;
         hide) BWRAP+=(--tmpfs "$src") ;;
         empty) BWRAP+=(--tmpfs "$src" --remount-ro "$src") ;;
         mask) mask_bind "$src" ;;
@@ -1661,7 +1787,13 @@ mounted_mode() {
 sandbox_visible() {
     local p="$1" d mode
     if mode=$(mounted_mode "$p"); then
-        [ "$mode" = ro ] || [ "$mode" = rw ]
+        case "$mode" in
+        ro | rw) return 0 ;;
+        # A session cache: the mount point is there, empty; what the toolbox
+        # keeps below it is not.
+        session) [ "${MOUNT_MODE[$p]:-}" = session ] ;;
+        *) return 1 ;;
+        esac
         return
     fi
     within "$p" "$PROJECT" && return 0
@@ -2060,6 +2192,13 @@ summary() {
     else
         info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-only; setting.tool_homes=rw lets the session download into them)"
     fi
+    local cache_from="by policy"
+    [ "$CACHE_MODE_FROM" = config ] && cache_from="setting.cache"
+    if [ "$CACHE_MODE" = session ]; then
+        info "Cache:    session ($cache_from): ~/.cache and ~/.npm start empty and are deleted when the session ends; setting.cache=persist keeps the toolbox's"
+    else
+        info "Cache:    persist ($cache_from): ~/.cache and ~/.npm are the toolbox's, and what the session leaves there is used outside too; setting.cache=session starts them empty"
+    fi
     # Names only: the values may be secrets.
     info "Env:      tz=${TZ:-${TZ_NAME:-unknown}} tmpdir=$SCRATCH_DIR passed: ${PASS_NAMES[*]:-none}"
     [ -z "$ro" ] || info "Read-only in ~/.claude: $ro"
@@ -2120,6 +2259,11 @@ mount_hint() {
             dir="$HOME_REAL/.local/share/${rest%%/*}" key=mount.ro
             ;;
         .local/bin/*) dir="$HOME_REAL/.local/bin" key=mount.ro ;;
+        # An entry of ~/.cache, kept apart from the session cache.
+        .cache/*)
+            rest="${rest#.cache/}"
+            dir="$HOME_REAL/.cache/${rest%%/*}" key=mount.rw
+            ;;
         */*) dir="$HOME_REAL/${rest%%/*}" key=mount.tool ;;
         *) dir="$p" key=mount.ro ;;
         esac
@@ -2135,6 +2279,7 @@ mount_hint() {
     # A directory the shell or the desktop runs from is shown, never handed
     # over read-write.
     [ "$key" = mount.tool ] && persistence_fixed "$dir" dir && key=mount.ro
+    [ "$key" = mount.rw ] && persistence_target "$dir" && key=mount.ro
     case "$dir" in
     "$HOME_REAL"/*) printf '%s=~/%s' "$key" "${dir#"$HOME_REAL"/}" ;;
     *) printf '%s=%s' "$key" "$dir" ;;
@@ -2251,7 +2396,10 @@ doctor_venv() {
     fi
     if [ -f "$PROJECT/poetry.lock" ] && [ ! -d "$PROJECT/.venv" ] && [ -d "$HOME_REAL/.cache/pypoetry" ] &&
         ! sandbox_visible "$HOME_REAL/.cache/pypoetry"; then
-        doctor_warn "poetry keeps this project's virtualenv in ~/.cache/pypoetry, hidden in the sandbox: mount.rw=~/.cache/pypoetry (or 'poetry config virtualenvs.in-project true')"
+        local where="hidden in the sandbox"
+        [ "$(mounted_mode "$HOME_REAL/.cache/pypoetry" || true)" = session ] &&
+            where="not in the session's cache (setting.cache=session)"
+        doctor_warn "poetry keeps this project's virtualenv in ~/.cache/pypoetry, $where: mount.rw=~/.cache/pypoetry (or 'poetry config virtualenvs.in-project true')"
     fi
     return 0
 }
@@ -2440,6 +2588,7 @@ main() {
     load_system_floors
     [ -n "$POLICY_OVERRIDE" ] && SECURITY_POLICY="$POLICY_OVERRIDE"
     apply_system_floors
+    resolve_cache_mode
     CURRENT_USER=$(id -un)
 
     resolve_project
@@ -2448,6 +2597,13 @@ main() {
     setup_ssh_agent
     setup_gpg_agent
     synth_gitconfig
+    # The session cache goes with the launcher, however it ends (a closed
+    # terminal included); a SIGKILL leaves it to the next launch.
+    if [ "$CACHE_MODE" = session ]; then
+        trap cache_session_cleanup EXIT
+        trap 'exit 129' HUP
+        trap 'exit 143' TERM
+    fi
     build_bwrap_args
     collect_env_pass
     [ "$MODE" = shell ] || resolve_claude
