@@ -378,4 +378,6 @@
 - [ ] `CLAUDE_GUARD_VERSION` bumped if a hook changed
 - [ ] Launcher changes: `CLAUDE_GUARD_TEST_SANDBOX=1 bash tests/claude-guarded.test.sh`
       run where unprivileged user namespaces work
-- [ ] Docs: README (user-visible), THREAT-MODEL (status)
+- [ ] Docs: docs/POLICY.md (user-visible behavior), docs/CLAUDE-GUARDED.md
+      (launcher), THREAT-MODEL (status), the blueprint and its parity table
+      (docs/blueprint/) for structural changes

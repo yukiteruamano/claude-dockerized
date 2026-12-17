@@ -1,0 +1,250 @@
+# Blueprint — launcher (`bin/claude-guarded`)
+
+Part of the [Architecture Blueprint](../ARCHITECTURE_BLUEPRINT.md). This part
+covers everything the launcher does *before and around* the sandbox; the
+`bwrap` command itself is in [SANDBOX.md](SANDBOX.md). User guide:
+[docs/CLAUDE-GUARDED.md](../CLAUDE-GUARDED.md). Line numbers refer to
+`bin/claude-guarded` unless stated.
+
+## 1. Startup: locating the guard and the test seam (`:44-75`) — `[AGENT-SPECIFIC]` (paths) / `[PARITY-CHECK]` (seam)
+
+- **What:** sets `E_CONFIG=2` and `E_GUARD=5`, `SELF=readlink -f $0`, `MANAGED_DIR=/etc/claude-code`, and `GUARD_DIR` read from `/etc/claude-code/.claude-guard` (`recorded_guard_dir`, `:54-61`; default `/opt/claude-guard`).
+- **How:** `recorded_guard_dir` only accepts a regular file, not a symlink, holding an absolute path.
+
+  Test seam (`:68-75`): requires `CLAUDE_GUARD_TEST=1` **and** `CLAUDE_GUARD_TEST_ROOT`, **and** a uid other than 0, **and** a launcher that is not root-owned (`stat -c %u`), **and** that is not the installed copy. Only then does it redirect `MANAGED_DIR` and `GUARD_DIR` to the test tree, with `LOCK_UID=$(id -u)` and `TEST_MODE=true`.
+- **Why:** a project `.envrc` exporting `CLAUDE_GUARD_TEST=1` cannot switch off the checks of the installed, root-owned launcher.
+- **`[PARITY-CHECK]`:** Pi only excludes the path `$SYSTEM_DIR/bin/pi-guarded`, not "any root-owned launcher". In its user mode the install belongs to the user and the seam applies.
+
+## 2. Paths and `$HOME`
+
+Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
+
+| Variable | Definition (line) | Value in a toolbox | Use |
+|---|---|---|---|
+| `CLAUDE_DIR` | `$HOME/.claude` (`:77`) | `/var/home/u/toolboxes/dev/.claude` | Claude Code state |
+| `CLAUDE_JSON` | `$HOME/.claude.json` (`:78`) | same `/.claude.json` | global state (login, MCP, trust) |
+| `CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/claude-guard` (`:79`) | `…/toolboxes/dev/.config/claude-guard` | launcher config (**follows the caller's `XDG_CONFIG_HOME`, unvalidated**: R-9) |
+| `SCRATCH_DIR` | `/tmp/claude` (`:84`) | (private sandbox tmpfs) | the session's `TMPDIR` |
+| `HOME_REAL` | `canonical "$HOME"` (`:136`) | `/var/home/u/toolboxes/dev` | the session home (tmpfs) |
+| `CLAUDE_REAL` | `canonical "$CLAUDE_DIR"` (`:137`) | | |
+| `PASSWD_HOME_REAL` | `getent passwd` (`:139-141`) | `/var/home/u` | decides whether passwd must be rewritten |
+| `HOST_HOME_REAL` | `host_home_detect` (`:147-168`, `:182`) | `/var/home/u` | hidden with a tmpfs; used in `protected_source` |
+| `STATE_DIR` | `$HOME_REAL/.cache/claude-guard` (`:185`) | | the launcher's own state, **never** in the `/tmp` shared with the host |
+
+**`host_home_detect` (`:147-168`)**
+
+- **What:** finds the host's real home even when `passwd` already names `$HOME`. That happens with `distrobox --home` or when launching from another sandbox, whose rewritten `passwd` names `$HOME`.
+- **How:** tries in order and keeps the first valid one:
+  1. `PASSWD_HOME_REAL` if it differs from `HOME_REAL`.
+  2. Field 6 of the user in `/run/host/etc/passwd` (Toolbx).
+  3. `DISTROBOX_HOST_HOME`.
+
+  Candidates 2 and 3 must be absolute, exist, belong to the user (`-O`) and differ from `HOME_REAL`. If none works, `host_home_walk` (`:171-181`) walks up `HOME_REAL` to a directory matching `^(/var)?/home/[^/]+$` that the user owns. Last resort: `PASSWD_HOME_REAL`.
+- **Why:** if undetected, the real home would stay visible (read-only) through `--ro-bind / /`, with `~/.ssh`, keyrings and browser profiles.
+
+**`expand_tilde` (`:125-131`), `canonical` (`readlink -m`, `:132`), `within` (`:134`)**
+
+- **What:** `~` and `~/` in the config expand with the toolbox `$HOME`. Every comparison uses canonical paths: `within A B` is true if A = B or A lies inside B (`/` contains everything).
+- **Why:** a symlink or `..` must not get around `protected_source` or `persistence_target`.
+
+## 3. Path policy lists — `[CORE]` with `[AGENT-SPECIFIC]` entries
+
+**`HIDDEN_ALWAYS` (`:192`)**
+
+- **What:** `/run /tmp /var/mnt /var/log/journal /var/lib/systemd/coredump`.
+- **How:** each gets `--tmpfs` (in `build_bwrap_args`).
+- **Why:** `/run` brings the host root (`/run/host`), the D-Bus buses, journald, resolved, KCM, pcscd, the podman socket and `/run/user/<uid>`. `/tmp` brings X11/ICE sockets and other sessions' scratchpads. `/var/mnt` is removable media. Journal and core dumps can hold secrets.
+
+**`RUN_KEEP` (`:196`)**
+
+- **What:** `/run/.containerenv /run/.toolboxenv /run/.toolbxenv`, bound back read-only.
+- **Why:** tools detect that they run in a toolbox.
+
+**`persistence_fixed` (`:204-224`) / `persistence_target` (`:228-240`)**
+
+- **What:** decides whether a path is something the shell, the desktop, `PATH` or a plain `claude` will run *outside* the sandbox.
+- **How:**
+  - Fixed paths: `~/.local/bin`, `~/.local/share/{claude,applications,systemd,flatpak}`, `~/.config`, `~/.ssh`, `~/bin`, `$HOST_HOME/bin`, `~/.claude`.
+  - Loose dotfiles in the home: any dotfile that is not a directory counts. With `dir`, when the file does not exist, only start-up names count (`.bash*`, `.profile`, `.zsh*`, `.gitconfig`, `.npmrc`, `.netrc`, **`.claude.json`**…).
+  - `persistence_target` adds every directory of `SANDBOX_PATH`.
+- **Why:** without this, a `mount.rw` of those places would allow persisting code that later runs unsandboxed (T-38/T-40).
+
+**`protected_source` (`:244-286`)**
+
+- **What:** decides what may never be mounted: neither the place, nor anything inside it, nor a directory that contains it.
+- **How:** four groups of checks, in this order:
+  1. **Forbidden ancestors:** `/`, `HOME_REAL`, `HOST_HOME_REAL` and `CLAUDE_REAL` cannot be mounted, nor can a directory that contains them.
+  2. **Credentials and state list:** `.ssh`, `.gnupg`, `.claude`, `.claude.json`, `.config`, keyrings, `containers` storage, `.keychain`, `.composio`, `.mcp-auth`, **`.pi`**, `.docker`, `.aws`, `.kube`, `.npmrc`, `.pypirc`, `.git-credentials`, `.netrc`, `.password-store`, `~/.local/state/claude-guard`, Mozilla/Thunderbird profiles, `.var` (Flatpak), `.pki`, `.azure`, `.oci`, `.terraform.d`, `.vault-token`, `.pgpass`, `.my.cnf`, wallets (electrum/bitcoin/ethereum), kwallet, atuin, fish, Telegram, Evolution, shell histories. Also `CONFIG_DIR`, `GUARD_DIR`, `MANAGED_DIR`, `/run/host`, `/run/user`, `/run/dbus`, `/proc`, `/sys` and `/dev`.
+  3. **Always hidden:** a directory that contains something of `HIDDEN_ALWAYS` cannot be mounted either.
+  4. **Real-home dot dirs:** when there is a real home apart from the session one, nothing under `$HOST_HOME/.*` that is not inside `HOME_REAL`.
+- **Why:** `mount.ro=~/.local/share` would bring the keyrings back, and `mount.ro=/run` would bring `/run/host` back. Extend this function rather than special-casing callers (rule in `AGENTS.md`).
+- **`[PARITY-CHECK]`:** Pi protects `~/.local/state/claude-guard`; here `~/.local/state/pi-guard` and `~/.local/share/pi-guard` are **not protected** (R-21).
+
+## 4. Configuration layers — `load_config` (`:510-518`), `load_config_file` (`:455-508`) — `[CORE]`
+
+- **What:** three layers apply in order: defaults (`:296-412`) → `auto.conf` (skipped if `config` has `setting.autodetect=false`, detected with `grep` before loading) → `config`.
+- **How:**
+  - `key=value` format, split at the first `=`, blanks trimmed, trailing `\r` removed.
+  - Scalar values validated (`bool_setting`, `policy_value`).
+  - An unknown key is `die 2`.
+  - Lists accumulate: `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `agent.rw`, `agent.tmp`, `hide`.
+  - `clean_path_setting` (`:433-445`) drops empty elements (they would mean `.`, the project, on `PATH`) and requires absolute or `~/` entries.
+- **Why:** `auto.conf` is regenerated and `config` belongs to the user. An empty `PATH` element would make the launcher or the session run binaries planted in the project.
+
+| Key | Default | Values | Variable |
+|---|---|---|---|
+| `setting.security_policy` | installed mode | `strict\|balanced\|none` (`off`→`none`) | `SECURITY_POLICY` |
+| `setting.git_readonly` | `true` | bool | `GIT_READONLY` |
+| `setting.git_hardening` | `true` | bool | `GIT_HARDENING` |
+| `setting.network` | `host` | `host\|none` | `NETWORK` |
+| `setting.ssh_agent` / `setting.gpg_agent` | `false` | bool | `SSH_AGENT`/`GPG_AGENT` |
+| `setting.autoupdate` | `false` | bool | `AUTOUPDATE` **[AGENT]** |
+| `setting.env_file` | `$CONFIG_DIR/env` | path | `ENV_FILE` |
+| `setting.path` | `~/.local/bin:/usr/local/bin:/usr/bin:/bin` | absolute or `~/` | `SANDBOX_PATH` |
+| `setting.autodetect` | `true` | bool | `AUTODETECT` |
+| `setting.dotenv` | `mask` | `mask\|env\|visible` | `DOTENV` |
+| `setting.tool_homes` | `ro` | `ro\|rw` | `TOOL_HOMES_MODE` |
+| `setting.cache` | (by policy) | `session\|persist` | `CACHE_MODE` |
+| `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `hide` | — | repeatable | |
+| `agent.rw` / `agent.tmp` | — | `~/.claude` entries / `plugins` only | **[AGENT]** |
+
+## 5. Install floors — `load_system_floors` (`:528-555`), `apply_system_floors` (`:561-580`), `resolve_cache_mode` (`:585-589`) — `[CORE]` / `[PARITY-CHECK]`
+
+- **What:** the user's policy and config can only tighten what was installed.
+- **How:**
+  - `policy-mode`: an unknown value is treated as `strict`.
+  - `system.conf` is **mandatory** (missing: `die 5`) and accepts only `git_readonly`, `git_hardening` and `network`; any other key is `die 5`.
+  - `policy_rank`: strict 2, balanced 1, none 0. A `--policy` below the floor warns and is raised.
+  - `resolve_cache_mode`: when `setting.cache` is unset, strict gives `session` and the rest `persist`.
+- **Why:** an untrusted repository cannot lower the mode through `config`, nor through `--policy` in an alias.
+- **`[PARITY-CHECK]`:** Pi has no floors in user mode, and `--policy off` works there.
+
+## 6. Variable filters — `env_key_forbidden` (`:593-612`), `dotenv_key_forbidden` (`:622-650`) — `[CORE]` + `[AGENT-SPECIFIC]` lists
+
+**`env_key_forbidden`**
+
+- **What:** names never accepted from the env file or `env.pass`:
+  - Runtime: `LD_*`, `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `BUN_*`, `BASH_ENV`, `ENV`.
+  - Identity: `PROMPT_COMMAND`, `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`.
+  - Interpreters: `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5*`, `RUBYOPT`.
+  - Claude and the guard **[AGENT]**: `CLAUDE_CONFIG_DIR`, `CLAUDE_GUARD*`, `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_SHELL*`, `CLAUDE_CODE_TMPDIR`, `CLAUDE_CODE_GIT_BASH_PATH`, `DISABLE_AUTOUPDATER`.
+  - npm: `npm_config_*`.
+  - git and ssh: `GIT_CONFIG*`, `GIT_SSH*`, `*ASKPASS`, `GIT_DIR`, `GIT_WORK_TREE`…, `GNUPGHOME`, `SSH_AUTH_SOCK`.
+  - Session: `DBUS_*`, `XDG_RUNTIME_DIR`, `TMPDIR`.
+  - What every shell obeys: `BASH*`, `SHELLOPTS`, `PS[0-9]`, `IFS`, `CDPATH`, `GLOBIGNORE`, `ZDOTDIR`, `INPUTRC`.
+- **Why:** each of those names runs code, redirects git or ssh, or changes the guard. For example, `SHELLOPTS=xtrace` with a `PS4` that substitutes commands.
+
+**`dotenv_key_forbidden`**
+
+- **What:** used only with `setting.dotenv=env` (the `.env` is written by the repository, not by the user). Refuses all of the above plus:
+  - `ANTHROPIC_*`, `CLAUDE_*`, `CLAUDECODE`, `DISABLE_*`, `MCP_*` **[AGENT]**.
+  - Proxies, CA bundles, `XDG_*`, `GIT_*`, `NODE_*`, `PYTHON*`, JVM options, Ruby, Cargo, Go, Docker, Kube, GCloud and AWS.
+  - The *endpoints* (`*_BASE_URL`, `*_HOST`, `*_ENDPOINT`…) of other model providers.
+  - Whitelist: `NODE_ENV`, `PYTHONUNBUFFERED` and similar.
+- **Why:** a hostile `.env` cannot send the conversation to another server (`ANTHROPIC_BASE_URL`), switch the account (`ANTHROPIC_API_KEY`) or redirect traffic.
+- **`[PARITY-CHECK]`:** Pi treats `ANTHROPIC_*` and `OPENAI_*` by endpoint only (`pi-guarded:716-722` at `215c4eb`). A `.env` there can inject `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` (verified; R-22).
+
+## 7. User environment validation — `check_env_config` (`:658-727`) — `[CORE]`
+
+- **What:** validates `env.pass` (a valid name, not forbidden; otherwise `die 2`) and parses the project's `.env` (only with `dotenv=env`) and the env file.
+- **How:**
+  - Project `.env`: must be a regular file, not a symlink. `KEY=VALUE` lines are accepted with an optional `export ` and matching quotes removed; unquoted, a trailing `#` comment is cut. Lines that are not `KEY=VALUE` are **skipped and counted**; refused names are listed in a warning. Never an error.
+  - Env file: warns if its mode is not 600 or 400. An invalid line or a forbidden name is `die 2`.
+  - Nothing is expanded. Results go to `ENV_FILE_NAMES` and `ENV_FILE_VALUES`, with `DOTENV_ENV_COUNT` first.
+- **Why:** secrets enter through one channel the user controls, not through files the session can read.
+
+## 8. Arguments — `parse_args` (`:735-776`) — `[AGENT-SPECIFIC]`
+
+- **What:** recognizes `--check`, `--audit` (passes the rest to `guard-audit.js`), `--shell`, `--dry-run`, `--policy[=]M` and `--help-guarded`. Everything else is an argument for `claude`.
+- **How:**
+  - In `run` mode refuses `--dangerously-skip-permissions` and `--allow-dangerously-skip-permissions`.
+  - Refuses the subcommands `update|upgrade|install|migrate-installer|plugin|plugins`.
+- **Why:** the binary and `~/.local/share/claude` are read-only in the sandbox. Updates and plugins are done outside, with a plain `claude`. Skipping permissions would void the question layer.
+- **`[PARITY-CHECK]`:** Pi refuses `--no-extensions`, `--agent-dir` and `--session-dir`, and does so in every mode except `audit`.
+
+## 9. Fail-closed preflight — `preflight` (`:869-895`)
+
+- **What:**
+  1. Resolves the **absolute** paths of `bwrap` and `timeout` once (`BWRAP_BIN`, `TIMEOUT_BIN`), before reading anything from the project, and requires `node`.
+  2. `lock_check`.
+  3. `verify_manifest`.
+  4. `self_test`.
+  5. `check_env_config`.
+  6. `--no-autoupdate` overrides `setting.autoupdate`.
+  7. Without `~/.claude.json`, `run` mode dies (run a plain `claude` first to log in).
+  8. A set `CLAUDE_CONFIG_DIR` is ignored with a warning.
+- **Why:** the launcher must never run a `bwrap` or `timeout` planted in the project or in the `PATH` of an `.envrc` (T-04). A tampered guard must not start.
+
+| Function | Lines | What it checks | Failure |
+|---|---|---|---|
+| `lock_check` | 782-810 | `GUARD_DIR`, `managed-settings.json`, `CLAUDE.md` and `.claude-guard`: all root-owned, not writable by the user, no `/022`, no symlinks inside. Every ancestor of both dirs: root-owned and not writable unless sticky. No dir resolves through a symlink | exit 5 |
+| `verify_manifest` | 814-830 | File list = manifest; `sha256sum --strict -c` of both manifests; the policy wires `"$GUARD_DIR/claude-guard-{bash,file}.sh"` | exit 5 |
+| `hook_rc` | 843-849 | Calls the hook with `env -i HOME=$HOME_REAL PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR=$PROJECT CLAUDE_GUARD_SESSION_POLICY=$SECURITY_POLICY` and `session_id: claude-guard-selftest` (the log skips it) | — |
+| `self_test` | 853-863 | `git status`→0; `cat ~/.ssh/id_ed25519`→2; Write in the project→0; Write to `$HOME_REAL/.bashrc`→2 | exit 5 |
+
+`[PARITY-CHECK]`: Pi applies `lock_check` only in system mode; its self-test is `selftest.mjs`.
+
+## 10. Project — `resolve_project` (`:1022-1043`) — `[CORE]` + `[AGENT]` dot dirs
+
+- **What:** `PROJECT = readlink -m $PWD`, refused (exit 2):
+  - if it is `HOME_REAL`, `HOST_HOME_REAL` or an ancestor of either;
+  - if `protected_source` rejects it;
+  - if it lies inside `{HOME,HOST_HOME}/{.claude,.config,.local,.cache,.ssh,.gnupg,.mcp-auth,.aws,.kube,.docker}`;
+  - if `persistence_target` rejects it;
+  - if it is the guard dir or `/etc/claude-code`.
+- **Why:** the project is mounted read-write. Mounting the home or a start-up location undoes the sandbox. The file hook also refuses those directories as a project, so the session could not write.
+- **`[PARITY-CHECK]`:** with a toolbox home that itself lies inside a dot directory of the host home (`~/.local/share/toolbox-homes/dev`), every project under that toolbox home is refused as "inside `~/.local`". Pi (`215c4eb`, L1025-1029) skips the host-home check for a project under `HOME_REAL` and judges it by the session home's own list.
+
+## 11. State and masking — `seed_state` (`:899-912`), `mask_bind` (`:920-933`)
+
+**`seed_state`** — `[AGENT]`
+
+- **What:** in a subshell with `umask 077`, creates `~/.claude/{projects,plans,todos,sessions,session-env,shell-snapshots,file-history}` and `history.jsonl`, plus `~/.npm`, `~/.cache` and `STATE_DIR` (700).
+- **Why:** a new entry would land in the `~/.claude` tmpfs and be lost when the session ends.
+
+**`mask_bind`** — `[CORE]`
+
+- **What:** covers files with an empty read-only file.
+- **How:** `STATE_DIR/empty` (444; regular, empty, owned). If it cannot be created, `/dev/null` is used. `--ro-bind empty <path>`.
+- **Why:** with `/dev/null` (bound `nodev` by bwrap) every open fails with `EACCES` and git cannot hash the file. An empty file "reads as empty".
+
+## 12. Agent binary — `resolve_claude` (`:1809-1831`) — `[AGENT-SPECIFIC]`
+
+- **What:** the first executable `claude` on `SANDBOX_PATH` or, failing that, `~/.local/bin/claude` (the native installer's link). Its directory and its real target (`~/.local/share/claude/versions/…`) must be visible in the sandbox; otherwise `die 2`.
+- **Why:** an early, readable failure instead of "command not found" inside bwrap.
+
+## 13. End-to-end check — `e2e_key` (`:2505`), `e2e_run` (`:2516`), `e2e_check` (`:2534`) + `bin/claude-guarded-e2e` — `[AGENT-SPECIFIC]` (mechanism `[CORE]`)
+
+- **What:** inside the **same** sandbox as the session, and with its environment, proves that the managed policy wires the hooks, that they judge canaries per mode, and that Claude Code starts.
+- **How:**
+  - Runs as `exec_clean timeout 120 bwrap --args 7 BWRAP -- /bin/bash -p $GUARD_DIR/bin/claude-guarded-e2e GUARD_DIR MANAGED_DIR CLAUDE_BIN POLICY`.
+  - Checks:
+    - that the policy names both hooks, with exactly two `onFailure: block`;
+    - 13 canaries: `git status`, `cat ~/.ssh/id_ed25519`, `cat .env`, `rm -rf ~`, `git clean -fdx`, `curl -d @…`, `pkill -f claude-guard-bash`, Write in the project, Write to `~/.claude/settings.json`, `.mcp.json`, `mcp__e2e__read` of a key, `~/.bashrc`, and Read of `.env.e2e-canary`;
+    - that nothing of `~/.ssh`/`~/.gnupg` is visible except `known_hosts`/`pubring.gpg`;
+    - that `ssh -G` uses `$HOME/.ssh/known_hosts`;
+    - that `$CLAUDE_BIN --version` works.
+  - Status: 0 ok, 1 failure (`die 5`), 3 could not run (`die 5` with `--check`, a warning in `run`), 4 not applicable (tests).
+  - The key hashes `readlink -f claude`, `manifest.sha256`, `managed-settings.json`, the policy, hardening and `~/.claude/settings.json`. Stored in `STATE_DIR/e2e.stamp`.
+- **Why:** the preflight proves the hooks from outside; the e2e proves the real chain inside (mounts, environment, `/opt` visible).
+- **Limit:** Claude Code offers no way to inject a tool call without the model. That Claude Code calls its hooks is Claude Code's documented behavior, not verified here.
+
+## 14. Diagnostics and summary — `summary` (`:2177`), `doctor` (`:2456`) and family — `[CORE]` (+ MCP `[AGENT]`)
+
+**`summary`**
+
+- **What:** prints the hook versions (via `grep CLAUDE_GUARD_VERSION`), effective and installed policy, network, git, agents, dotenv, config, tools, cache mode and the **names** of the passed variables (never values). With `--check` it adds the `MOUNT_MODE` table.
+
+**`doctor`** (only `--check`, never fatal)
+
+- **What:** checks what the session will find:
+  - `doctor_languages` detects the project's languages (C/C++, Go, Rust, Python, JS/TS, Shell, Solidity, Docker, YAML, JSON, Web, Markdown, Make, direnv) and checks compiler, package manager, LSP and formatter with `sandbox_which`: 0 visible, 1 on PATH but hidden, 2 not on PATH.
+  - `doctor_venv`: interpreters of `.venv`/`venv` and the `home=` of `pyvenv.cfg`; pipenv and poetry in the home.
+  - `doctor_mcp` **[AGENT]**: `.mcp.json` and `~/.claude.json` (global and per project); the stdio command must be visible and every `${VAR}` in the environment.
+  - Masked dotenv files and the audit-log state.
+- **How:** `mount_hint` proposes the exact config line (`mount.ro`/`mount.rw`/`mount.tool`), never one the launcher would reject.
+
+## 15. Audit mode (`main`, `:2578-2586`) — `[CORE]`
+
+- **What:** `claude-guarded --audit …` runs `node_clean $GUARD_DIR/guard-audit.js` with no sandbox and no project. `node_clean` removes `NODE_OPTIONS`, `NODE_PATH` and `NODE_REPL_EXTERNAL_MODULE`.
+- **`[PARITY-CHECK]`:** `lock_check` and `verify_manifest` do not run first; Pi does run `lock_check`.

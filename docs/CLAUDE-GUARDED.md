@@ -1,0 +1,199 @@
+# Sandboxed sessions (`claude-guarded`)
+
+The hooks match command text. `claude-guarded` adds an OS boundary: it
+starts Claude Code inside a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox (`bwrap`, unprivileged) after checking the guard. It is installed
+root-owned with the guard (`/opt/claude-guard/bin/claude-guarded`); the
+user side is one command, run as yourself from the shell you start Claude
+Code from. How it is built inside is described in
+[ARCHITECTURE_BLUEPRINT.md](ARCHITECTURE_BLUEPRINT.md).
+
+```bash
+./install.sh user --dry-run       # what would be detected; writes nothing
+./install.sh user                 # link, config, env file, auto.conf; then verifies
+cd ~/GIT/my-project
+claude-guarded --check            # preflight, the sandbox, what this project's tools will find
+claude-guarded                    # Claude Code, sandboxed (any claude arguments)
+```
+
+Log in with a plain `claude` once before the first sandboxed session.
+
+## What the sandbox adds
+
+| Protection | How |
+|---|---|
+| Guard integrity | Before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by `install.sh`, hook self-test (exit 5 on any failure) |
+| End-to-end check | Inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it; a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
+| Clean environment | Rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows. Handed to bubblewrap on a descriptor: no value is on a command line. `TMPDIR` is `/tmp/claude` |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, `/var/mnt`, the host's journal and core dumps. Writable: the project, `/tmp`, `~/.npm` and `~/.cache` (see `setting.cache`), the toolchain homes only with `setting.tool_homes=rw`, and Claude Code's runtime state. `hide=` hides a directory or masks a file |
+| Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only; `settings.json` read-only under strict; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session) |
+| Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; a post-session check of hooks and risky config |
+| OpenSSH config | Root's files show as `nobody` in the sandbox and ssh refuses an `Include` it does not trust, so every root-owned file `/etc/ssh/ssh_config` includes is copied to `~/.cache/claude-guard/ssh-config/` and bound read-only over the original: git over SSH works and the system crypto policy still applies |
+| No privileges | `no_new_privs`, all capabilities dropped, own PID/IPC/UTS namespaces |
+| Dotenv files | The project's dotenv files read as empty (an empty read-only file, so `cat`, a dotenv loader and `git status` work). Secrets reach programs through the environment (the env file, `env.pass`) |
+| Policy | The hooks run in the session's mode: `setting.security_policy`/`--policy` may be stricter than the installed mode, never weaker |
+| Audit log | `~/.local/state/claude-guard/` is the only part of `~/.local/state` the session writes |
+
+## Configuration and secrets
+
+`install.sh user` writes `~/.config/claude-guard/` (0700):
+
+- **`config`** (from [share/config.example](../share/config.example); yours,
+  never rewritten): `key=value` lines.
+- **`env`** (0600): the session's secrets, one `KEY=VALUE` per line
+  (`export KEY=VALUE` and one pair of surrounding quotes accepted, nothing
+  expanded). They are exported only into the sandbox, never on a command
+  line.
+- **`auto.conf`** (rewritten by every `install.sh user`): what was detected.
+  - The PATH directories under the home (read-only) and the tool roots
+    their links point into.
+  - The toolchain homes (`mount.tool`: Cargo's, rustup's, Go's, Bun's, uv's,
+    the pnpm store).
+  - The version managers that exist (pyenv, nvm, volta, mise, asdf, sdkman:
+    read-only) and pipenv's virtualenvs (read-write).
+  - The variables `~/.claude.json` references and the exported
+    `*_API_KEY`/`*_API_TOKEN`, `ANTHROPIC_*`, `CLAUDE_CODE_*` ones, passed
+    **by name**: values are read from the starting shell, never stored.
+
+  `setting.autodetect=false` in `config` skips it.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `setting.security_policy` | `strict\|balanced\|none` | the session's mode; never below the installed one |
+| `setting.git_readonly` | `true\|false` | `.git` read-only (`false` only on an install with `--git-writable`) |
+| `setting.git_hardening` | `true\|false` | refuse `git clean -f`, `reset --hard`, forced pushes (`false` only with `--git-hardening-optional`) |
+| `setting.network` | `host\|none` | `none` unshares the network (no API access either) |
+| `setting.ssh_agent`, `setting.gpg_agent` | `true\|false` | forward the agent sockets (see below) |
+| `setting.autoupdate` | `true\|false` | keep the updater's version check on (default off in the sandbox) |
+| `setting.env_file` | path | default `~/.config/claude-guard/env` |
+| `setting.path` | `PATH` | absolute or `~/` entries only |
+| `setting.dotenv` | `mask\|env\|visible` | `mask` (default): read as empty; `env`: also hand `.env`'s `KEY=VALUE` lines to the session, except the names that control the runtime or say where Claude Code connects; `visible`: leave the files to the hooks |
+| `setting.tool_homes` | `ro\|rw` | toolchain homes read-only (default) or writable, with their `bin/`, start-up files and config read-only and token files masked |
+| `setting.cache` | `session\|persist` | `~/.cache` and `~/.npm` empty and deleted after each session, or the toolbox's (default `session` under strict, `persist` otherwise) |
+| `setting.autodetect` | `true\|false` | read `auto.conf` |
+| `env.pass` | NAME | pass a variable of the starting shell (repeatable) |
+| `mount.ro`, `mount.rw`, `mount.tool` | path | extra mounts (repeatable); protected places are refused |
+| `agent.rw` | entry | a `~/.claude` entry the session may write |
+| `agent.tmp` | `plugins` | writable in the session, discarded afterwards |
+| `hide` | path | a directory (tmpfs) or a file (masked) |
+
+```ini
+# ~/.config/claude-guard/config
+env.pass=GITHUB_TOKEN          # from the starting shell, by name
+setting.security_policy=strict # stricter than the installed mode
+mount.ro=~/.local/share/uv
+mount.tool=~/go                # toolchain home: read-only
+setting.tool_homes=rw          # ...or writable (downloads), its bin/ read-only
+setting.cache=session          # ~/.cache, ~/.npm: empty, deleted after the session
+hide=~/.cache/private
+
+# ~/.config/claude-guard/env (chmod 600)
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+Names that steer the runtime, the shell, git or the sandbox (`LD_*`,
+`NODE_OPTIONS`, `PATH`, `HOME`, `GIT_CONFIG*`, `GIT_SSH_COMMAND`,
+`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_SHELL_PREFIX`, `CLAUDE_ENV_FILE`,
+`DISABLE_AUTOUPDATER`, …) are refused in both. Install-wide floors live in
+`/opt/claude-guard/system.conf`.
+
+## Git identity, SSH and GnuPG
+
+`~/.gitconfig` is not mounted: the session gets a synthesized one with
+`user.name`, `user.email` and a few harmless keys, never credential helpers,
+url rewrites or includes.
+
+- **`setting.ssh_agent=true`** forwards the socket `SSH_AUTH_SOCK` names,
+  plus `$HOME/.ssh/known_hosts` read-only. In a toolbox that is the toolbox
+  home's, since the session's passwd entry names `$HOME`.
+- **`setting.gpg_agent=true`** forwards the GnuPG agent's restricted *extra*
+  socket and the public part of the signing key.
+
+Only sockets, never key files. While your keys are loaded, the session can
+sign and authenticate with them.
+
+## Use
+
+```bash
+claude-guarded [CLAUDE ARGS]      # Claude Code in the current directory (the project)
+claude-guarded --policy strict    # one run in a stricter mode
+claude-guarded --shell            # bash in the same sandbox, to see what Claude Code sees
+claude-guarded --dry-run          # print the bwrap command
+claude-guarded --audit            # what the hooks refused or asked about, by rule
+```
+
+- `claude update`, `claude install` and `claude plugin` change Claude Code
+  itself: run them with a plain `claude` outside the sandbox (the launcher
+  refuses them; the binaries are read-only inside).
+- The project may not be the home, an ancestor of it, a home dot directory,
+  a PATH directory or the guard's install.
+- Exit codes: `2` configuration error, `5` guard integrity problem.
+
+## Diagnostics (`--check`)
+
+The sandbox shows only what is mounted, so a tool in a hidden home fails
+there without a word. `claude-guarded --check` ends with what the session
+will find of the tools the project uses, read from the files it holds
+(`go.mod`, `Cargo.toml`, `pyproject.toml`, `package.json`, `*.sh`,
+`foundry.toml`, `Dockerfile`, …).
+
+It checks the compiler or interpreter, the package manager, the language
+server, and linters and formatters. For each tool that is on your `PATH`
+but hidden it prints the config line that shows it (`mount.tool=~/.cargo`,
+`mount.ro=~/.local/share/uv`).
+
+It also reports:
+
+- a virtualenv whose interpreter lies outside the mounts;
+- an MCP server (`.mcp.json`, `~/.claude.json`) whose command or
+  `${VARIABLES}` the session will not have;
+- the dotenv files that are masked.
+
+It never fails the check and never mounts anything by itself.
+
+## Audit log
+
+Every refusal and every question of the hooks is one JSON line in
+`~/.local/state/claude-guard/audit.jsonl` (plain and sandboxed sessions;
+rotated at 5 MiB). Each line holds:
+
+- the time, the hook and its version, the policy mode and the verdict;
+- the rule that decided: `L<line>` of the hook, a rule name, or
+  `policy/<id>` of the vendored set;
+- the reason and the session;
+- the command with credentials redacted or, for file tools, the tool and
+  its paths (never content).
+
+The same rule id is in the message Claude gets (`[bash-v22:L1311]`).
+
+```bash
+claude-guarded --audit                      # summary: verdicts, hooks, top rules with their source line
+claude-guarded --audit --since 24h --verdict deny
+claude-guarded --audit --rule policy/nmap   # every call behind one rule
+claude-guarded --audit --export-corpus > fp.json   # cases in everyday-corpus.json format, to review
+```
+
+A rule that keeps refusing ordinary work is a false positive to report (or
+to fix: `--export-corpus` gives the failing test first). The log is your
+file: the hooks keep the session's tools away from it, but code the session
+runs can still change it.
+
+## Limits
+
+- The network is the toolbox's. Host services on localhost and abstract
+  sockets stay reachable; `setting.network=none` closes it, without API
+  access.
+- No Wayland, X11 or D-Bus: clipboard image paste and opening a browser do
+  not work; terminal paste does.
+- `~/.claude.json` must stay writable, so MCP servers added in the session
+  persist (they are reported at exit).
+- A new `.gitmodules` or nested `.git` cannot be bound read-only beforehand
+  (reported at exit).
+- `hide=` of a directory inside `~/.claude` does not take effect: the
+  launcher binds the entries of `~/.claude` afterwards. Hiding a file there
+  works.
+- If the start fails with "Can't bind mount /run/host/etc/resolv.conf", the
+  host replaced that file after the toolbox started (systemd-resolved does
+  so after a network change or a resume). Restart the toolbox: from the
+  host, `podman stop <toolbox>`, then `toolbox enter <toolbox>`.
+- Remove the user side with `./install.sh user --remove`.

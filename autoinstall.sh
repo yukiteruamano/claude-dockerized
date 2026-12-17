@@ -23,7 +23,7 @@ set -e # Exit on first error
 #                      they differ and both are reachable)
 #   --no-autoupdate    keep DISABLE_AUTOUPDATER=1 (default: native updates on)
 #   --allow-user-hooks let user, project and plugin hooks run too (default:
-#                      only the guard's managed hooks; see README.md)
+#                      only the guard's managed hooks; see docs/INSTALL.md)
 #   --allow-dbus       let session commands reach the D-Bus session bus
 #                      (default: cut; in a toolbox it is the host's bus and
 #                      Flatpak's HostCommand runs commands on the host)

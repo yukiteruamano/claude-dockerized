@@ -1,0 +1,145 @@
+# Install, update and remove
+
+How to install claude-guard, what it writes, how it behaves next to Claude
+Code's own features, and its limits. The sandbox launcher's user guide is
+[CLAUDE-GUARDED.md](CLAUDE-GUARDED.md).
+
+## Requirements
+
+- On the system path (`/usr/bin:/bin`, never nvm or `~/.local/bin`): `bash`,
+  `node`, `timeout` (coreutils) and a JSON parser (`jq` or `python3`; `node`
+  also works).
+- Root to install (inside a toolbox, its own privilege tool).
+- For `claude-guarded`: `bwrap` (bubblewrap; present in every Fedora
+  toolbox).
+
+```bash
+sudo dnf install -y nodejs jq        # Fedora / toolbox, if missing
+```
+
+## Install
+
+```bash
+git clone -b solo-guard https://github.com/yukiteruamano/claude-dockerized.git claude-guard
+cd claude-guard
+sudo --preserve-env=HOME ./install.sh install
+./install.sh check                   # no root needed
+./install.sh user                    # the claude-guarded side, as yourself
+```
+
+`./autoinstall.sh [OPTIONS]` runs the same three steps and then
+`claude-guarded --check`.
+
+`--preserve-env=HOME` keeps the toolbox home, so both it and the real home
+(`/var/home/<user>`) land in `homes`; or pass homes with `--home DIR`.
+Restart running Claude Code sessions afterwards; `/hooks` shows the two
+guard hooks.
+
+| Option | Effect |
+|--------|--------|
+| `--policy strict\|balanced\|none` | `balanced` (default) drops vendored rules that fire on ordinary development; `strict` (for repositories you do not trust) also refuses uploads of local data and destructive actions, asks about everything else and lets only managed permission rules apply; `none` keeps only the built-in backstops (see [POLICY.md](POLICY.md#policy-modes)) |
+| `--home DIR` | another home the file hook protects (repeatable) |
+| `--no-autoupdate` | set `DISABLE_AUTOUPDATER=1` (default: native updates stay on) |
+| `--allow-user-hooks` | let user, project and plugin hooks run (see [Compatibility](#compatibility-with-claude-code-features)) |
+| `--allow-dbus` | let Bash commands reach the D-Bus session bus (default: cut) |
+| `--git-writable` | `claude-guarded`: let the user config make `.git` writable (default: read-only in every sandboxed session) |
+| `--network-none` | `claude-guarded`: no network in any sandboxed session |
+| `--git-hardening-optional` | drop the git hardening floor: `claude-guarded` with `setting.git_hardening=false` then asks before `git clean -f`, `reset --hard` and forced pushes instead of refusing them (default: refused in every session) |
+| `--force` | replace a `managed-settings.json`/`CLAUDE.md` not written by this script (kept as `.bak`) |
+| `--prefix DIR` | guard directory (default `/opt/claude-guard`) |
+| `--root DIR --staging` | install into a scratch tree (`DIR/opt/…`, `DIR/etc/…`) to inspect the result, without root (Claude Code never reads it) |
+
+## What gets installed
+
+| Path | Content |
+|------|---------|
+| `/opt/claude-guard/` | `claude-guard-bash.sh`, `claude-guard-file.sh`, `guard-log.sh` (verdicts and the audit log), `guard-eval.js`, `guard-audit.js` (the log's reader), `policies/` (byte-identical to the repo) |
+| `/opt/claude-guard/hook-path` | `/usr/bin:/bin`: the only PATH the hooks use |
+| `/opt/claude-guard/policy-mode` | the policy mode |
+| `/opt/claude-guard/homes` | the homes the file hook protects |
+| `/opt/claude-guard/bin/claude-guarded`, `claude-guarded-e2e` | the sandbox launcher and its end-to-end check |
+| `/opt/claude-guard/system.conf`, `config.example` | the launcher's install-wide floors and the user config template |
+| `/opt/claude-guard/manifest.sha256`, `managed.sha256` | hashes of the install, checked by the launcher before every start |
+| `/etc/claude-code/managed-settings.json` | managed policy rendered from `config/managed-settings.json` by `lib/render-managed-settings.js`; wires the hooks in `/opt/claude-guard` |
+| `/etc/claude-code/CLAUDE.md` | session rules (`config/session-rules.md`) |
+| `/etc/claude-code/.claude-guard` | where the guard is installed (`check` and `uninstall` read it) |
+
+Everything is root-owned (`0755`/`0644`) so the session cannot rewrite its
+own guard. The managed policy and the rules have to live in
+`/etc/claude-code`: it is the only place Claude Code reads them from on
+Linux. `--prefix DIR` moves the guard directory elsewhere (the previous one
+is removed); an install from before `/opt` (`/etc/claude-code/hooks-guard`)
+is upgraded in place by `install`.
+
+## Update and remove
+
+```bash
+git pull && sudo --preserve-env=HOME ./install.sh install
+./install.sh check            # exit 1 and a list when anything differs from the repo
+./install.sh user             # refresh auto.conf after installing new tools
+./install.sh user --remove    # remove the user side (link, auto.conf)
+sudo ./install.sh uninstall   # remove the guard, restoring --force backups
+```
+
+## Compatibility with Claude Code features
+
+Checked against Claude Code 2.1.346 in a toolbox:
+
+| Feature | With the guard |
+|---------|----------------|
+| Editing project files, diffs (`git diff`, `gh pr diff`), checkpoints and `/rewind` | works |
+| Session scratchpad (`/tmp/claude-<uid>/…`): artifact HTML, screenshots, task outputs | works |
+| Plan mode (`~/.claude/plans/*.md`) and auto memory (`~/.claude/projects/<project>/memory/*.md`) | works |
+| MCP tools (artifacts, connectors), `WebFetch` and the LSP tool | work; the file hook judges the local paths in their input: a secret is refused, a path outside the project is asked about. An MCP server started by a sandboxed session needs its command and variables there (`claude-guarded --check` tells) |
+| Compilers, package managers and virtualenvs (`uv`, `pipenv`, `poetry`, `cargo`, `go`, `pnpm`, …) | work; in a sandboxed session the toolchain homes must be mounted (`install.sh user` detects them, `--check` lists what is missing) |
+| `.env` files | never readable by the session (hooks); under `claude-guarded` they read as empty and their values come through the environment (`setting.dotenv`) |
+| `git commit` with a heredoc message, `gh pr create` | works; a plain `git push` asks for confirmation |
+| `git clean -f`, `git reset --hard`, `git push --force` (and `--force-with-lease`, `--mirror`, `--delete`, `--prune`, `+ref`, `:ref`) | refused (git hardening): run them yourself; `--dry-run`/`-n` works |
+| Writing user-scope settings, skills, agents, commands or `~/.claude/CLAUDE.md` from a session | `settings.json` (user and project scope) and `.mcp.json` are asked about (refused in strict); skills, agents, commands, hooks, rules and `~/.claude/CLAUDE.md` are refused on purpose (they change later sessions): edit them yourself |
+| Plugin, user and project hooks (output styles, `hookify`, …) | off by default (`allowManagedHooksOnly`); `--allow-user-hooks` turns them on, and then a hook written into a project's `.claude/settings.json` runs unchecked in the next session |
+| A Bash command that names a secret, `.env` or the root privilege tool only as text (a commit message, a heredoc body written to a file, a grep pattern, `echo`) | allowed (the program that runs is judged); asked about in strict like every command |
+| `rm -rf ~`, `rm -rf .`, `git checkout -- .`, `git stash clear`, `git branch -D`, overwriting an existing `.env` | asked about (destructive actions); refused in strict |
+| A whole session under `strict` | every command and write is confirmed by you: slow on purpose, meant for looking at a repository you do not trust, not for a day's work |
+| D-Bus from Bash (`notify-send`, `gdbus`, `xdg-open` through the portal, keyring-backed `gh`/git credential helpers) | off by default: in a toolbox the session bus is the host's, and Flatpak's `HostCommand` on it runs any command on the host. `--allow-dbus` turns it back on (the hook still refuses the Flatpak, systemd and secret-service interfaces by name) |
+| Grep/Glob over a home | the project and deeper directories (`~/GIT/<repo>`) work; the home itself, its direct children (`~/GIT`, `~/Documents`), its dot dirs, `/run/host` and `/run/user` are refused (a recursive search reads every `.env` below them) |
+| Plan files and auto memory | only in the session's own `$HOME` (the toolbox home) and only for the current project: the real home's `~/.claude` is loaded by unguarded host sessions |
+
+The bash hook adds about 0.2 s per Bash call; the file hook about 15 ms.
+
+## Limits
+
+- **The hooks are no OS boundary.** An interpreter (`python -c`, `node -e`)
+  writing a startup file or reading a secret through a computed path can
+  get past text patterns. Start sessions with `claude-guarded` for an
+  OS-level limit, or enable Claude Code's native sandbox
+  (`sandbox.enabled` in `~/.claude/settings.json`; needs `bubblewrap` and
+  `socat`) to limit where Bash writes and what it connects to.
+- **Passwordless privilege escalation.** Toolbox images grant it. The guard
+  denies running the privilege tool, but a script that builds the name at
+  runtime is not text the guard sees. Require a password for it (from the
+  host: `podman exec -u root <toolbox> …` to edit `/etc/sudoers.d/`).
+- **MCP tools, artifacts and `WebFetch`** are judged by the local paths in
+  their input only: what an MCP server does with a query, a remote path or
+  an id is its own business (strict asks about every such call).
+- **Write now, run later.** A script written in one call and run in the
+  next is judged as a path and as `bash script.sh`, not by its content. The
+  upload and destructive catalogs are lists of known tools; strict covers
+  the rest by asking.
+- **`onFailure: block`** (a hook that is killed or times out refuses the
+  call) needs a Claude Code that knows the field (2.1.348 does). It was read
+  from that version's settings schema, not exercised by killing a live
+  hook. After installing, open `/hooks` in a session and check that both
+  guard hooks are listed.
+- **GnuPG.** The guard refuses any Bash command that names `~/.gnupg`,
+  secret exports and agent control (`gpg-connect-agent` beyond
+  `updatestartuptty`/`getinfo`), but signing and decrypting through the
+  agent stay allowed. In a toolbox the agent socket in
+  `/run/user/<uid>/gnupg` is shared with the host. Set `GNUPGHOME` to the
+  toolbox's GnuPG home spelled through `/home`
+  (`/home/<user>/toolboxes/<name>/.gnupg`) to give it its own socket.
+- **Inherited environment.** A plain `claude` inherits your shell
+  environment: start it without unrelated tokens in it, or use
+  `claude-guarded`, which passes only the env file and the `env.pass` names.
+
+The full list of accepted residual risks is in
+[THREAT-MODEL.md](THREAT-MODEL.md#5-residual-risk-accepted).

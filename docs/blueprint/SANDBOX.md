@@ -1,0 +1,280 @@
+# Blueprint — the sandbox (`build_bwrap_args` and around it)
+
+Part of the [Architecture Blueprint](../ARCHITECTURE_BLUEPRINT.md). The
+launcher steps before the sandbox are in [LAUNCHER.md](LAUNCHER.md); the
+SSH/GnuPG/passwd workarounds, read-only git and dotenv masking are in
+[SANDBOX-EXTRAS.md](SANDBOX-EXTRAS.md). Line numbers refer to
+`bin/claude-guarded` unless stated.
+
+## 1. Building the `bwrap` command — `build_bwrap_args` (`:1459-1561`) — `[CORE]`
+
+Exact emission order. bwrap applies mounts in that order and the last one wins:
+
+| # | `bwrap` flags | Source → destination | What / why |
+|---|---|---|---|
+| 1 | `--ro-bind / /` | toolbox root | The whole system read-only: binaries, `/usr`, `/etc`, `/opt/claude-guard` |
+| 2 | `--dev /dev` | bwrap's minimal devtmpfs | No block devices or GPU. Created by bwrap, not by the repo |
+| 3 | `--proc /proc` | new procfs of the pid ns | Only sandbox processes are visible, and no foreign `/proc/<pid>/environ` |
+| 4 | `--unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try` | namespaces | PID, SysV IPC and POSIX mq, hostname and cgroup isolated |
+| 5 | `--hostname claude-guarded` | uts | Identifies the session |
+| 6 | `--die-with-parent` | | `PR_SET_PDEATHSIG`: if the launcher dies, the sandbox dies |
+| 7 | `--cap-drop ALL` | | No capabilities inside the userns. bwrap always sets `no_new_privs` |
+| 8 | `--unshare-net` | only with `NETWORK=none` (`:1470`) | No network. By default the network is the toolbox's, which is the host's |
+| 9 | `--new-session` | only if `/proc/sys/dev/tty/legacy_tiocsti` ≠ 0 (`:1473-1475`) | Prevents keystroke injection through `TIOCSTI`. On kernels with `legacy_tiocsti=0` it is not needed and the TUI keeps job control |
+| 10 | `--tmpfs` × (`HIDDEN_ALWAYS` + `HOST_HOME_REAL` + `HOME_REAL` + `hide=` dirs) | (`:1477-1496`) | Hide host, home, `/run` and `/tmp`. Recorded in `HIDDEN_DIRS`. `hide=` entries that are files go to `HIDE_FILES` (masked at the end). A `hide=` directory inside `~/.claude` is undone by step 18 (R-29) |
+| 11 | `--ro-bind GUARD_DIR`, `--ro-bind MANAGED_DIR` | `TEST_MODE` only (`:1499-1502`) | The test tree usually lives under the hidden `/tmp` |
+| 12 | `--dir /tmp/claude --perms 0700 --dir /run/user/<uid>` | (`:1505`) | File-tool scratch; `XDG_RUNTIME_DIR` with 0700 (GnuPG refuses a looser one) |
+| 13 | `--symlink /usr/share/zoneinfo/<TZ> <target of /etc/localtime>` or `--ro-bind <target>` for each `/etc/*` pointing to `/run/host/*` (`:1510-1528`) | Toolbx `/etc/resolv.conf`, `hosts`, `localtime`… | Since `/run` is a tmpfs, those targets are recreated. DNS, hosts and the time zone keep working. The zone name is used because Node and ICU read the name from the link and fall back to UTC with a plain file. A target the host replaced (0 links) cannot be bound and stops the start (R-30; Pi binds a copy) |
+| 14 | `--ro-bind` × `RUN_KEEP` | (`:1529-1531`) | Toolbox markers |
+| 15 | `add_ssh_config_binds` | copies in `STATE_DIR/ssh-config/` → files included by `/etc/ssh/ssh_config` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 16 | `add_passwd_bind` | `STATE_DIR/passwd` → the real target of `/etc/passwd` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 17 | `add_agent_binds` | SSH and GPG sockets, `known_hosts`, `~/.gnupg` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 18 | `add_claude_dir` | `--tmpfs ~/.claude` + per-entry binds; `--bind ~/.claude.json` | [§2](#2-claude-code-state--add_claude_dir-1282-1328--agent-specific) |
+| 19 | `--ro-bind-data 9 $HOME/.gitconfig` | fd 9 (synthesized gitconfig) | [§5](#5-environment-exec_clean-and-file-descriptors) |
+| 20 | `add_git_ignore` | `STATE_DIR/gitignore` → `$HOME/.config/git/ignore` | Copy of the global gitignore (max 256 KiB) |
+| 21 | `add_home_mounts` | `MOUNT_MODE` sorted (parent before child) | [§3](#3-home-mounts--add_home_mounts-1623-1747-mounted_mode-1777-sandbox_visible-1787--core--parity-check) |
+| 22 | `--bind ~/.local/state/claude-guard` | (`:1546-1552`) only if it is an owned dir, not a symlink, canonical | The hooks' audit log: the only writable part of `~/.local/state` |
+| 23 | `--bind $PROJECT $PROJECT` | (`:1556`) | The project, read-write |
+| 24 | `reapply_inside_project` | (`:1752-1773`) | Mounts and `hide` *inside* the project, emitted again after the project bind (which would undo them) |
+| 25 | `add_git_readonly` | `--ro-bind` of `.git`, `.gitmodules`, gitdirs and the worktree common dir | [SANDBOX-EXTRAS.md §2](SANDBOX-EXTRAS.md) |
+| 26 | `add_file_masks` | `mask_bind` of visible `HIDE_FILES` and the dotenv files | Last of all: nothing brings them back |
+| 27 | `--chdir $PROJECT` | | |
+
+What is **not** used (verified in `:1459-1561`):
+
+- `--clearenv`: `exec -c` plus `--setenv` from fd 7 instead.
+- An explicit `--unshare-user`: non-setuid bwrap creates the user namespace anyway.
+- `--unshare-all`, `--as-pid-1`, `--seccomp`.
+- `--uid`/`--gid`: only the user's own uid is mapped, and root's files show as 65534.
+- `--sync-fd`, `--block-fd`, `--json-status-fd`.
+
+`seccomp` and `--as-pid-1`: **`[Not implemented]`**.
+
+## 2. Claude Code state — `add_claude_dir` (`:1282-1328`) — `[AGENT-SPECIFIC]`
+
+- **What:** `~/.claude` is mounted as an empty tmpfs and every existing entry is bound on top according to its mode:
+
+  | List | Line | Mode | Entries |
+  |---|---|---|---|
+  | `AGENT_RW_DEFAULT` + `agent.rw` | 88-92 | `--bind` RW | `projects plans todos tasks sessions session-env shell-snapshots file-history history.jsonl .credentials.json statsig stats-cache.json telemetry paste-cache backups cache debug ide state downloads mcp-needs-auth-cache.json .last-cleanup policy-limits.json{,.signature.json,.stamp.json} remote-settings.json{,.signature.json,.synced-at}` |
+  | `AGENT_RO_FORCED` | 98-99 | always RO (an `agent.rw` on them is `die 2`) | `settings.local.json CLAUDE.md skills agents commands hooks plugins output-styles rules workflows keybindings.json` |
+  | `AGENT_RO_STRICT` | 102 | RO only in strict; **RW in balanced/none** (`:1286-1291`) | `settings.json` |
+  | `AGENT_TMP` / `AGENT_TMP_ALLOWED` | 375-376 | `--overlay-src X --tmp-overlay X` if `overlay_works` (bwrap ≥0.10 and overlayfs in a userns); otherwise RO | `plugins` (Claude Code refreshes marketplaces at start) |
+  | the rest | — | `--ro-bind` (listed in `AGENT_RO_LIST`) | |
+  | symlinks | — | `--symlink $(readlink)` | |
+  | `*.lock` | — | skipped | stale locks |
+
+- **How (`~/.claude.json`):** `--bind "$(canonical ~/.claude.json)" "$HOME_REAL/.claude.json"`. It is a file bind: Claude Code cannot rename atomically over it and falls back to rewriting it in place.
+- **Why:** everything a later session (even an unsandboxed `claude`) loads as instructions or code is read-only (T-05). Runtime state persists. What Claude Code creates next to it (temp files of atomic writes, locks) lands in the tmpfs and disappears.
+- **Risks** ([RISKS.md](RISKS.md)): `.credentials.json` is readable and writable by **any process** in the sandbox (R-1). `settings.json` is writable in balanced (R-2). `~/.claude.json` is writable and its changes are only reported (R-3).
+
+## 3. Home mounts — `add_home_mounts` (`:1623-1747`), `mounted_mode` (`:1777`), `sandbox_visible` (`:1787`) — `[CORE]` / `[PARITY-CHECK]`
+
+- **What:** collects every home mount in `MOUNT_MODE[src]=ro|rw|session|hide|empty|mask` and emits them sorted with `LC_ALL=C sort -z`, so a parent goes before its child and the child keeps its mode.
+- **How:**
+  1. **`mount.tool`** (toolchain homes): `protected_source` or `persistence_fixed … dir` is `die 2`.
+     - With `TOOL_HOMES_MODE=ro` (default): the home is `ro` and its `credentials`/`credentials.toml` are `mask`.
+     - With `rw`: created if missing (only under `HOME_REAL`) and `rw`. `bin/` and any PATH directory inside it go `ro`, or `empty` (tmpfs + `--remount-ro`) if they do not exist. `TOOL_STARTUP` (`env`, `env.sh`, `nvm.sh`, `config`, `config.toml`…), when not a symlink, goes `ro`; token files go `mask`.
+  2. **`MOUNT_RO`** (default `~/.local/bin`, `~/.local/share/claude` **[AGENT]**): ignored if missing (with a warning when the user set it). If protected: a default warns and is skipped; a user entry is `die 2`.
+  3. **`MOUNT_RW`** (default `~/.npm`, `~/.cache`): the same. Additionally `persistence_target` is `die 2`, or a warning for a default. A default with `CACHE_MODE=session` becomes `session`.
+  4. **Hidden inside mounts:** `hide=`, `~/.cache/{claude-guard,claude,claude-cli-nodejs,pi-guard,emacs,mozilla,chromium,google-chrome,BraveSoftware,microsoft-edge,vivaldi,thumbnails}` (`CACHE_HIDDEN`, `:345-346`) and `~/.cache/keyring-*`. They become `hide` (tmpfs) only when inside a visible mount and not inside a `session` cache.
+- **Why:**
+  - A writable toolchain home would allow replacing programs the shell runs outside the sandbox.
+  - Desktop caches hold native code (Emacs eln) or private data (browsers).
+  - The launcher's own `STATE_DIR` (e2e.stamp, passwd, ssh-config) must not be writable by the session.
+
+**Session cache** (`:942-1019`), active with `setting.cache=session` (the default under strict):
+
+- **`cache_session_dir`:**
+  - Creates `mktemp -d $STATE_DIR/session-cache.XXXXXX`, on disk rather than in a tmpfs, because a cache can take gigabytes.
+  - Writes `DIR.owner` with `pid` and `starttime` (`proc_start` reads field 22 of `/proc/<pid>/stat`).
+- **`session_bind`:** binds a subdirectory per `~/.cache` or `~/.npm` (flattened name) with `--bind`. On failure, `--tmpfs`.
+- **`cache_session_reap`:** deletes the caches of dead launchers whose `pid`+`starttime` no longer match; leaves ownerless ones younger than one minute.
+- **`remove_tree`:** runs `chmod u+rwx` on directories (Go's module cache leaves them read-only) and `rm -rf --one-file-system`, never following symlinks.
+- **Why:** under strict, nothing a session leaves in a cache (a wheel, a ccache object, a Go build artifact) reaches a later build outside the sandbox.
+- **`[PARITY-CHECK]`:** Pi (`215c4eb`) has the same feature and defaults, laid out as `~/.cache/pi-guard/session-cache/<random>/{cache,npm}` with an `owner` file inside holding `PID STARTTIME PIDNS`. It reaps stale caches on every start, and waits a day before deleting one owned from another PID namespace. Claude reaps only when it makes a new session cache, and does not record the namespace (R-31).
+
+**Tool homes `[PARITY-CHECK]`:** both launchers now default to read-only
+toolchain homes in every policy mode (`setting.tool_homes=ro`); Pi changed
+from always read-write in `215c4eb`. Pi's `CACHE_HIDDEN` still lacks
+`claude-guard` (R-21).
+
+**`sandbox_visible`:**
+
+- **What:** decides whether the session will see a path.
+- **How:** the mode of the innermost mount that contains it; if none, whether it is in the project; if not, whether it is outside `HIDDEN_DIRS`.
+- **Used by:** `resolve_claude`, `collect_env_pass`, `doctor` and `add_file_masks`.
+
+## 4. Filesystem surface inside the sandbox
+
+Toolbox example: `HOME_REAL=/var/home/u/toolboxes/dev`,
+`HOST_HOME_REAL=/var/home/u`, project `/var/home/u/toolboxes/dev/GIT/p`.
+"Source" tells which side the content comes from: the **Toolbx** root, the
+**custom home** (the toolbox's), the **real home** (the host's) or a file
+the launcher generates.
+
+| Path in the sandbox | Mode | Source | Justification | Line |
+|---|---|---|---|---|
+| `/` (everything not listed: `/usr`, `/etc`, `/opt`, `/var`, `/srv`, `/sys`…) | RO | Toolbx root | system binaries and configuration; `/opt/claude-guard` and `/etc/claude-code` visible and immutable | 1462 |
+| `/dev` | minimal devtmpfs | bwrap | no real devices | 1463 |
+| `/proc` | procfs of the pid ns | bwrap | sandbox processes only | 1464 |
+| `/run` | tmpfs | — | hides `/run/host`, the buses, the host's `/run/user/<uid>` and the podman socket | 192, 1494 |
+| `/run/.containerenv`, `/run/.toolboxenv`, `/run/.toolbxenv` | RO | Toolbx | toolbox detection | 196, 1529 |
+| `/run/host/etc/{resolv.conf,hosts,…}` (targets of the `/etc` links) | RO | host via Toolbx | DNS and hosts inside a tmpfs `/run` | 1519-1528 |
+| target of `/etc/localtime` | symlink → `/usr/share/zoneinfo/<TZ>` | toolbox | keeps the zone name | 1523-1524 |
+| `/run/user/<uid>` | 0700 dir (in the tmpfs) | — | empty `XDG_RUNTIME_DIR` | 1505 |
+| `/run/user/<uid>/ssh-agent.socket` | RO socket bind | toolbox or host agent | opt-in `ssh_agent` | 1148 |
+| `/run/user/<uid>/gnupg/S.gpg-agent` | RO bind (*extra* socket) | gpg-agent | opt-in `gpg_agent` | 1152 |
+| `/tmp` | private tmpfs | — | no X11 sockets or foreign scratchpads | 192 |
+| `/tmp/claude` | dir in the tmpfs | — | `TMPDIR`; Claude Code's `/tmp/claude-<uid>` scratchpads also land here | 1505 |
+| `/var/mnt`, `/var/log/journal`, `/var/lib/systemd/coredump` | tmpfs | — | media, journal and core dumps | 192 |
+| `/var/home/u` (real home) | tmpfs | real home | fully hidden (incl. `~/.ssh`, keyrings, browsers) | 1479 |
+| `/var/home/u/toolboxes/dev` (custom home) | tmpfs | custom home | empty home; only what is mounted on top exists | 1480 |
+| `~/.claude` | tmpfs + per-entry binds | custom home | [§2](#2-claude-code-state--add_claude_dir-1282-1328--agent-specific) | 1306 |
+| `~/.claude/{projects,sessions,todos,…,.credentials.json,history.jsonl,…}` | RW | custom home | Claude Code runtime state | 88-92 |
+| `~/.claude/{settings.local.json,CLAUDE.md,skills,agents,commands,hooks,plugins,output-styles,rules,workflows,keybindings.json}` | RO | custom home | what later sessions load | 98 |
+| `~/.claude/settings.json` | **RW** (balanced/none) / RO (strict) | custom home | the hooks ask; R-2 | 102, 1286 |
+| `~/.claude/plugins` | temporary overlay (or RO) | custom home | marketplace refresh without persistence | 375, 1316 |
+| `~/.claude.json` | **RW** (file bind) | custom home | login, onboarding, trust, MCP; changes reported at exit | 1325-1327 |
+| `~/.gitconfig` | RO (`--ro-bind-data 9`) | generated | identity and harmless keys | 1539 |
+| `~/.config/git/ignore` | RO (copy) | the toolbox's `core.excludesFile` | consistent `git status` | 1880 |
+| `~/.local/bin` | RO | custom home | `claude` link and tools; never writable | 330 |
+| `~/.local/share/claude` | RO | custom home | Claude Code's versioned binaries **[AGENT]** | 330 |
+| `~/.cache` | RW (`persist`) / session dir or tmpfs (`session`) | custom home | build caches | 335, 1700 |
+| `~/.cache/{claude-guard,claude,claude-cli-nodejs,pi-guard,emacs,mozilla,…,thumbnails}`, `~/.cache/keyring-*` | tmpfs | — | own state, other agents' state, desktop programs | 345, 1724-1733 |
+| `~/.npm` | RW / session | custom home | npm cache | 335 |
+| `mount.tool` (e.g. `~/.cargo`, `~/go`, `~/.rustup`, `~/.local/share/uv`) | RO (default) / RW with `bin/` and start-up files RO | custom home | toolchains | 1633-1664 |
+| `mount.tool/{credentials,credentials.toml}` | empty RO mask | — | registry tokens | 357, 1643 |
+| user or `auto.conf` `mount.ro` / `mount.rw` | RO / RW | wherever the user says (validated) | version managers, pipenv venvs… | 1665-1705 |
+| `~/.local/state/claude-guard` | RW | custom home | audit log (R-5) | 1546-1552 |
+| `~/.ssh/known_hosts` | RO | custom home (never the real one) | SSH host verification | 1141 |
+| `~/.gnupg` | 0700 dir + `pubring.gpg` RO (fd 8) | generated | only the public signing key | 1153-1155 |
+| real target of `/etc/passwd` | RO (copy) | `STATE_DIR/passwd` | home = `$HOME` for ssh and `getpwuid` | 1369 |
+| `Include` files of `/etc/ssh/ssh_config` | RO (copies) | `STATE_DIR/ssh-config/` | correct owner for OpenSSH | 1450 |
+| `$PROJECT` | RW | custom home (or wherever it is) | the work | 1556 |
+| `$PROJECT/**/.git`, `.gitmodules`, inner gitdirs | RO (`GIT_READONLY`) | project | T-01 | 1193-1255 |
+| common repo of a linked worktree | RO | outside the project | T-01 | 1259-1275 |
+| `$PROJECT/**/.env*`, `*.env` (not templates) | empty RO mask | — | T-26 / T-40 | 1604-1617 |
+| `hide=` (dir / file) | tmpfs / mask | — | secrets under other names | 1482-1490, 1606 |
+| test `GUARD_DIR`, `MANAGED_DIR` | RO | staging tree | `TEST_MODE` only | 1499-1502 |
+
+What stays **visible read-only** through `--ro-bind / /` and is worth knowing (R-7):
+
+- `/sys`.
+- The toolbox's `/etc` (files readable by the user).
+- Other directories of `/var/home/*` (other users' homes, if their permissions allow).
+- Any mount Toolbx brings from the host outside the hidden list.
+
+## 5. Environment, exec_clean and file descriptors
+
+**`read_caller_env` (`:1973-1983`)**
+
+- **What:** reads `/proc/self/environ` (NUL-separated) into `CALLER_ENV`.
+- **Why:** it is read from the kernel, not from the shell's variables, so a launcher-internal variable (`PROJECT`, `TZ_NAME`…) never stands in for one of the caller. If `/proc/self/environ` is missing: `die 2`.
+
+**`collect_env_pass` (`:1990-2014`)**
+
+- **What:** passes `ENV_PASS` (the terminal, locale and editor defaults, plus `env.pass`) when the caller has them.
+- **How:** `ENV_PASS_PATHS` (`GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`, `PYENV_ROOT`, `NVM_DIR`, `XDG_*_HOME`, `UV_*`…) pass only if **every** directory they name is absolute and `sandbox_visible`.
+- **Why:** a tool must not be pointed at a hidden or empty place.
+
+**`launch_env` (`:2018-2076`)**
+
+- **What:** builds `LAUNCH_ENV`, the session's whole environment.
+- **How:** precedence (each step overrides the previous one):
+  1. The project's `.env` (with `dotenv=env`).
+  2. The pass-through variables.
+  3. The env file.
+  4. The guard's fixed variables (table below).
+
+| Variable | Value | Source |
+|---|---|---|
+| `HOME` | `HOME_REAL` (the toolbox home) | launcher |
+| `USER`, `LOGNAME` | `id -un` | launcher |
+| `SHELL` | `/bin/bash` | launcher |
+| `PATH` | `SANDBOX_PATH` with `~` expanded and no empty elements | launcher |
+| `TMPDIR` | `/tmp/claude` | launcher: what `mktemp` creates is editable with the file tools |
+| `XDG_RUNTIME_DIR` | `/run/user/<uid>` (empty tmpfs) | launcher |
+| `TZ` | zone name unless the user passes one | launcher |
+| `SSH_AUTH_SOCK` | `/run/user/<uid>/ssh-agent.socket` | with `ssh_agent` |
+| `GPG_TTY` | the caller's, or `tty` | with `gpg_agent` |
+| `DISABLE_AUTOUPDATER` | `1` unless `setting.autoupdate=true` | **[AGENT]** |
+| `CLAUDE_GUARDED` | `1` | **[AGENT]** (read by the e2e, `autoinstall.sh` and the session rules) |
+| `CLAUDE_GUARD_SESSION_POLICY` | `SECURITY_POLICY` | the hooks honor it **only when stricter** (`hooks/claude-guard-bash.sh:98-104`) |
+| `CLAUDE_GUARD_GIT_HARDENING` | `1`/`0` | the hook honors `0` only if `system.conf` lacks the floor |
+| `ENV_PASS` defaults (`:311-317`) | `TERM COLORTERM TERM_PROGRAM… LANG LC_* TZ NO_COLOR FORCE_COLOR … EDITOR VISUAL PAGER LESS LS_COLORS` | caller, if set |
+| `ENV_PASS_PATHS` (`:322-325`) | only if visible | caller |
+| `env.pass=` | by name | caller |
+| env file | `KEY=VALUE` | `~/.config/claude-guard/env` (0600) |
+
+`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_*` and `SSH_ASKPASS`
+never pass: the sandbox has none of those sockets. Inside, Claude Code also
+applies the managed policy's `env`: `LD_PRELOAD=""`, the dead D-Bus address,
+etc.
+
+**`exec_clean` (`:2085-2094`)**
+
+- **What:** starts bwrap with the session environment without any value appearing on a command line.
+- **How:**
+  1. Builds `--setenv NAME VALUE` per variable.
+  2. `exec 7< <(printf '%s\0' "${args[@]}")`.
+  3. `exec -c "$@"`, with an empty environment.
+  4. bwrap gets `--args 7` and reads the `--setenv` arguments from the descriptor.
+- **Why:** `/proc/<pid>/cmdline` is readable by every user of the machine. And what bash cannot unset by name (exported functions `BASH_FUNC_x%%`, `odd.name=` entries) never reaches the session.
+- **`[PARITY-CHECK]`:** `pi-guarded` still uses `exec /usr/bin/env -i "${vars[@]}" "$@"` (verified at `215c4eb`, L2233-2241). The env-file values sit on `env`'s argv until it execs (R-20).
+
+**Descriptors:**
+
+| fd | Opened in | Content | Consumed by |
+|---|---|---|---|
+| 7 | `exec_clean` | NUL-separated `--setenv` arguments | `bwrap --args 7` |
+| 8 | `main` subshell (`:2644`) / `e2e_run` (`:2524`) | decoded GPG public key | `--ro-bind-data 8 ~/.gnupg/pubring.gpg` |
+| 9 | `main` subshell (`:2643`) / `e2e_run` (`:2523`) | `GITCONFIG_DATA` | `--ro-bind-data 9 ~/.gitconfig` |
+
+The gitconfig and the key travel through a pipe, never a file.
+
+## 6. Lifecycle, signals and cleanup (`main`, `:2600-2651`) — `[CORE]` / `[PARITY-CHECK]`
+
+| Mechanism | Where | What / why |
+|---|---|---|
+| `trap cache_session_cleanup EXIT`, `trap 'exit 129' HUP`, `trap 'exit 143' TERM` | `:2602-2606`, **only with `CACHE_MODE=session`** | Closing the terminal (HUP) or a TERM go through `exit`, which fires the EXIT trap and deletes the session cache |
+| `trap ':' INT` during the session, `trap - INT` afterwards | `:2639`, `:2648` | A handler, not an ignore: children (Claude Code) get `SIGINT` with its default action, and the launcher survives Ctrl-C to emit the reports |
+| `--die-with-parent` | bwrap | If the launcher dies, bwrap and the whole pid ns die (PID 1 of the ns takes the others with it) |
+| `GIT_MARK` | `:2631-2636` | `mktemp STATE_DIR/git-mark.*`; marks older than 1440 min are deleted at start (killed sessions) |
+| `git_watch_report` | `:2114-2134` | `find -cnewer GIT_MARK` over `.git/hooks/*` (not `.sample`), `.git/config` (with the `GIT_RISKY_CONFIG_RE` regex: `include`, `hookspath`, `fsmonitor`, `sshcommand`, `askpass`, `pager`, `editor`, `helper`, `program`, `external`, `clean`, `smudge`, `process`, `templatedir`), `commondir`, gitfiles, `.gitmodules`. Warns the user, undoes nothing |
+| `claude_json_digest` / `claude_json_report` | `:2140-2175` | sha256 (16 hex) per key of `mcpServers`, `enabledMcpjsonServers`, `disabledMcpjsonServers`, `enableAllProjectMcpServers` and `allowedTools`, global and per project, before and after; reports those that changed **[AGENT]** |
+| `cache_session_reap` | `:963-984` | Deferred cleanup of orphan caches after a `SIGKILL` |
+| `seed_state` with `umask 077` in a subshell | `:899` | The session keeps the user's umask |
+
+**Gaps in the lifecycle (R-19):**
+
+- In `persist` mode (the default outside strict) there is **no HUP or TERM trap**. When the terminal closes, the launcher dies with the default action, bwrap dies with it and `git_watch_report` and `claude_json_report` are **not emitted**. The `GIT_MARK` stays until it expires.
+- In `session` mode, a `SIGKILL` leaves the cache for the next start.
+
+**`[PARITY-CHECK]` against Pi (`215c4eb`):**
+
+- Pi sets `trap remove_session_cache EXIT` inside `prepare_session_cache`
+  (`pi-guarded:1507`), with no `HUP`/`TERM` trap in any mode. A cache a
+  killed launcher leaves is deleted by the next start
+  (`clean_stale_session_caches`, called on every start).
+- Pi has no `~/.claude.json` report; its post-session report is only
+  `git_watch_report`, and `GIT_MARK` exists only with git hardening.
+- Neither launcher reports after a closed terminal in `persist` mode (R-19).
+
+## 7. Network, IPC and namespaces
+
+| Resource | State | Mechanism | Toolbox note |
+|---|---|---|---|
+| User ns | new (implicit) | non-setuid bwrap | only the user's own uid is mapped; root shows as 65534 |
+| PID ns | isolated | `--unshare-pid` | new `/proc`; `kill` cannot reach host processes |
+| IPC ns | isolated | `--unshare-ipc` | own SysV shm/sem and mqueue |
+| UTS ns | isolated | `--unshare-uts --hostname claude-guarded` | |
+| Cgroup ns | isolated if the kernel allows | `--unshare-cgroup-try` | |
+| Mount ns | new | bwrap | every bind of [§4](#4-filesystem-surface-inside-the-sandbox) |
+| **Net ns** | **shared** by default; isolated with `setting.network=none` or `--network-none` | `--unshare-net` (`:1470`) | Toolbx uses the host network. Services on `localhost` and **abstract UNIX sockets** (e.g. `@/tmp/.X11-unix/X0`) stay reachable (R-4) |
+| Capabilities | none | `--cap-drop ALL` | |
+| `no_new_privs` | on | bwrap | setuid/file caps inert |
+| Session / TTY | new session if `legacy_tiocsti≠0` | `--new-session` | mitigates `TIOCSTI` |
+| D-Bus session bus | unreachable | `/run` tmpfs + dead `DBUS_SESSION_BUS_ADDRESS` (managed policy) + `DBUS_*` filter | double barrier |
+| The user's podman / docker socket | hidden | `/run` tmpfs | the bash hook also refuses `CONTAINER_HOST=`/`DOCKER_HOST=` and `/run/user/N/podman` |
+| seccomp | **`[Not implemented]`** | — | |

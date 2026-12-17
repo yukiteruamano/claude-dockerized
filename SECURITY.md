@@ -12,6 +12,9 @@ session changes).
 | Document | Contents |
 | --- | --- |
 | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) | scope, assets, adversaries, the threat matrix with status and tests, residual risk |
+| [docs/POLICY.md](docs/POLICY.md) | what the hooks refuse and ask about, policy modes |
+| [docs/CLAUDE-GUARDED.md](docs/CLAUDE-GUARDED.md) | the sandbox launcher: what it hides, configuration, secrets |
+| [docs/blueprint/RISKS.md](docs/blueprint/RISKS.md) | blind spots and open review items found by the architecture review |
 | [docs/GUARD-RULES.md](docs/GUARD-RULES.md) | rules for changing the guard, adding an attack, PR checklist |
 | [policies/README.md](policies/README.md) | vendored pattern data, local changes, license |
 

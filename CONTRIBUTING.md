@@ -1,7 +1,10 @@
 # Contributing
 
 Thanks for helping improve claude-guard: two Bash hooks, one Node.js policy
-evaluator, vendored JSON policy data, an installer and their tests.
+evaluator, vendored JSON policy data, an installer, a sandbox launcher and
+their tests. AI coding agents: start with [AGENTS.md](AGENTS.md) (Claude
+Code also reads [CLAUDE.md](CLAUDE.md)). How the pieces fit together is in
+[docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md).
 
 ## Checks (run before opening a PR)
 
@@ -48,6 +51,8 @@ cd /some/project && HOME=/tmp/cg-home CLAUDE_GUARD_TEST=1 \
   every failure path.
 - Security first: never weaken a deny rule without a documented reason and a
   test.
+- Everything in English (code comments, messages, docs), and every Markdown
+  file under 500 lines: split into `docs/` and link instead of growing one.
 
 ## Guard changes
 
