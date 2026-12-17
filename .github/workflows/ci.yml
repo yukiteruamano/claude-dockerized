@@ -57,7 +57,7 @@ jobs:
           node --check hooks/guard-eval.js
           node --check hooks/guard-audit.js
           node --check lib/render-managed-settings.js
-          for f in tests/*.mjs tests/lib/*.mjs; do node --check "$f"; done
+          for f in tests/*.mjs tests/lib/*.mjs scripts/*.mjs; do node --check "$f"; done
 
       - name: All suites (guard, corpus, evaluator, installer, threat matrix)
         run: bash tests/run-all.sh --verbose

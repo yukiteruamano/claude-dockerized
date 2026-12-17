@@ -1,0 +1,252 @@
+# Roadmap to v0.1.0
+
+The path from the current `solo-guard` branch to the release tag `v0.1.0`:
+behaviour parity with pi-dockerized (guard 22, `215c4eb`), the open risks of
+[blueprint/RISKS.md](blueprint/RISKS.md) fixed or accepted, and the Fedora
+toolbox the project is used in as the reference environment. After the tag,
+pi-dockerized follows the same path to its own `v0.1.0` (batch L7, step 50).
+
+Ground rules:
+
+- **Parity is behaviour.** The shared corpus
+  (`tests/fixtures/shared-corpus.json`, `scripts/import-pi-corpus.mjs`) is the
+  acceptance test. Intended differences live in [../DIVERT.md](../DIVERT.md);
+  every other difference is drift.
+- **One batch, one commit.** Each batch: edit, add the test and its
+  still-allowed neighbour, run the affected suite, run the full suite in the
+  background, update the docs and [blueprint/PARITY.md](blueprint/PARITY.md),
+  scan with gitleaks, commit. Pushes only on request.
+- **Versions.** A hook whose behaviour changes bumps `CLAUDE_GUARD_VERSION`;
+  the release tag sits on top (`claude-guard v0.1.0 (bash vN, file vM)`).
+- **⟳ Reinstall points.** The installed guard judges the session that edits
+  this repository. At the marked points the maintainer runs
+  `sudo --preserve-env=HOME ./install.sh install`.
+
+Status marks: `[ ]` to do, `[x]` done, `[~]` in progress, `[-]` dropped (with
+the reason, or moved to DIVERT).
+
+## L0 — Preparation (docs and tests, no behaviour change)
+
+- [x] 1. This roadmap.
+- [x] 2. [DIVERT.md](../DIVERT.md), D-1 to D-10, install modes highlighted.
+- [x] 3. Shared corpus: `scripts/import-pi-corpus.mjs` imports Pi guard 22's
+  `benign`, `hostile` and `tools` corpora in Claude Code's terms;
+  `tests/guard-shared-corpus.test.mjs` runs it; every current difference is
+  listed in `tests/fixtures/shared-corpus-xfail.json` with its batch or
+  DIVERT id. The xfail list is the visible measure of the gap. Baseline
+  (Pi `215c4eb`, bash v22 / file v16): 962 cases, 2588 case/mode checks
+  pass, 276 differ (98 cases): 102 for L1 (steps 6, 12a), 142 for L2
+  (steps 13, 13a, 14), 32 kept on purpose (DIVERT D-2, D-3, D-4).
+- [x] 4. Corpus cases for a false positive found in this toolbox: a `->`
+  inside a quoted string is read as a redirect, so
+  `echo "x -> $(readlink -f ~/.local/bin/marksman)"` is refused as a write
+  into a protected bin dir (bash v20 `L1498`, still in bash v22 `L1611`).
+  Two `known_gap` cases (`quoted-arrow-*`) and two neighbours that must stay
+  refused (a real redirect into `~/.golang/bin` and `~/.local/bin`) are in
+  `tests/fixtures/guard-corpus.json`. Fixed in step 15.
+
+## L1 — Hooks: security (bash v22→v23, file v16→v17)
+
+- [ ] 5. R-10: `python3 -I` in the three parsers; unset `PYTHONPATH` and
+  `PYTHONHOME` in the hooks.
+- [ ] 6. R-24: more wrappers in `cmd_index`: `flock`, `strace`, `ltrace`,
+  `chroot`, `firejail`, `bwrap`, `unshare`, `setsid` (strace and flock are
+  installed in the reference image).
+- [ ] 7. R-11: resolve `~user` in `target_kind` and `home_search_segment`.
+- [ ] 8. R-12: build `HOME_SPELL` from the installed `homes` file instead of
+  a hardcoded `/toolboxes/`.
+- [ ] 9. R-14: the deny rule and `PROTECTED` follow `--prefix` (hook and
+  renderer).
+- [ ] 10. R-25: remove the dead `pipe_to_shell`.
+- [ ] 11. Upload catalogue against the reference image: `wget2`, `wcurl`,
+  `svn commit`/`import`, `rsync`/`scp`/`sftp`, `7z` with a password,
+  `php -r`/`perl -e` with network, `bun`/`node` with fetch. Each with a
+  hostile case and a benign neighbour.
+- [ ] 12. A test for `~/.keychain` (already in `protected_source`).
+- [ ] 12a. What Pi guard 22 refuses and bash v22 / file v16 let through
+  (shared corpus, `ROADMAP L1 step 12a` entries): reads of `~/.ssh`
+  (`config`, `known_hosts`); a secret path with a trailing slash; home
+  searches spelled `~/.`, `~/./`, `/home//user` or the whole `$HOME`; the
+  global git hooks dir; reads of the guard's audit log; a script written
+  and run in one command; a secret name read back from a file (`while
+  read`, `xargs`); container escapes (docker socket, `--device`,
+  `--privileged`, `podman`/`buildah unshare`) and the rootless container
+  storage; shell and REPL histories; the D-Bus session bus (`dbus-send`,
+  `busctl --user`); secret readers the scanner misses (`ag -g`, `grep -T`,
+  brace lists); `jq import` with a search path; a symlink planted inside
+  `~/.claude`; reads under `/run/host`; `WebFetch` to a cloud metadata
+  endpoint (already denied by the managed policy; the hook should agree).
+
+## L2 — Hooks: behaviour parity with Pi guard 22
+
+- [ ] 13. Pi's false-positive fixes: `gh pr|issue|release|discussion` titles
+  and bodies as data; `find -name '.env*'` without an action; `yq` field
+  paths, and refuse `yq load()`; `*.env` only as a path word; GitHub MCP
+  search tools as network tools; also `shutdown` as a script argument, the
+  environment filtered to one variable or prefix (decide whether
+  `env | grep ^CLAUDE_` goes to DIVERT: `CLAUDE_CODE_OAUTH_TOKEN` is a
+  credential), `DOCKER_HOST`, secret names as words in appended text,
+  `process.exit` in inline node, copying out of `~/.claude/skills`.
+- [ ] 13a. Behaviour Pi has and Claude lacks (shared corpus, `ROADMAP L2
+  step 13a` entries): `name.env` files everywhere (`.prod.env`, `*.env`
+  globs, reads from inline node/python/ruby, `curl -F f=@prod.env`, MCP
+  search tools aimed at dotenv files); command text in the fields of a
+  shell-like MCP tool; destructive MCP tools (delete with force) asked
+  about; writes to what later sessions load from the project
+  (`.claude/commands`, `agents`, `skills`, `workflows`) asked about,
+  refused in strict; the agent changing itself from the session
+  (`claude update`, `claude plugin install`); **decide:** a nested
+  `claude --bare`, and deleting a package's config under `~/.config`
+  (refuse like Pi, or keep asking).
+- [ ] 14. More credential CLIs: `az`, `oc`, `heroku`, `fly`,
+  `docker-credential-*`, `npm config get _authToken`,
+  `gh auth status --show-token`, `aws ecr get-login-password`,
+  `kubectl create token`, `vault print token`; a redirect to a file stays
+  allowed.
+- [ ] 15. The false positive of step 4: the write-verb rule must not see a
+  redirect inside a quoted string (drop the `known_gap` markers).
+- [ ] 16. The shared corpus without L1/L2 xfail entries; what remains is
+  justified in DIVERT. A Pi corpus refresh before the tag (re-run
+  `scripts/import-pi-corpus.mjs`, triage with
+  `GUARD_SHARED_CORPUS_BASELINE`).
+
+⟳ **Reinstall 1.**
+
+## L3 — Launcher: robustness and security
+
+- [ ] 17. R-9 (high: direnv is installed): validate `HOME` and
+  `XDG_CONFIG_HOME` against passwd and the toolbox home before loading the
+  config; test with a hostile `.envrc`.
+- [ ] 18. R-30: `bind_host_file` binds a copy of an `/etc` file the host
+  replaced (`resolv.conf`).
+- [ ] 19. R-16: test the passwd bind before using it; warn instead of
+  failing.
+- [ ] 20. R-31: session cache owner `PID STARTTIME PIDNS`; reap on every
+  start; wait a day for a cache owned from another PID namespace.
+- [ ] 21. R-19: `HUP`/`TERM` traps in every mode, so the git and
+  `~/.claude.json` reports always run.
+- [ ] 22. R-23: `lock_check` and `verify_manifest` before `--audit`.
+- [ ] 23. R-18: whole-tree dotenv scan (depth 64, 2048 files), following
+  links inside the project (never into `.git`), deduplicated, with a warning
+  at the cap.
+- [ ] 24. R-29: re-apply `hide=` inside `~/.claude` after the binds.
+  **Decision pending:** what cannot be hidden (proposal: only `~/.claude`
+  as a whole).
+- [ ] 25. Report the dangerous keys of `settings.json` that changed during
+  the session (`apiKeyHelper`, `statusLine`, `env`, `permissions`, `hooks`;
+  mitigates R-2, DIVERT D-3).
+- [ ] 26. Accept a project under a toolbox home nested in a host dot
+  directory.
+- [ ] 27. Protect `~/.local/{state,share}/pi-guard` (R-21, Claude side).
+- [ ] 28. Check `-O` on every candidate of `host_home_walk`.
+- [ ] 29. Preflight: check the `bwrap` version against the features used
+  (`--overlay`, `--args`, `--perms`, `--ro-bind-data`) with a clear message.
+
+## L4 — Installer
+
+- [ ] 30. R-27: minimal root step. The user prepares the stage (render,
+  self-test); root copies a closed list of files, runs no repository code,
+  and swaps the tree with `mv --exchange` (coreutils ≥ 9.5; a fallback when
+  missing).
+- [ ] 31. R-26: `user`/`check` verification under
+  `~/.cache/claude-guard/verify.*`.
+- [ ] 32. R-13: warn in `install` and `doctor` when the toolbox home is not
+  in `homes`.
+- [ ] 33. Guided `autoinstall.sh` (prerequisites, questions, floor-change
+  confirmation, every option, `--help`), `autoinstall.sh --diff`,
+  `install.sh --print-auto-conf`, `setting_defaults` and
+  `CONFIG_LIST_KEYS` with a test that keeps them in step with
+  `load_config_file`.
+- [ ] 34. `policies/.upstream-version` and `scripts/refresh-policies.sh`.
+
+⟳ **Reinstall 2.**
+
+## L5 — Configuration and toolchains (reference image)
+
+- [ ] 35. `config.ro`/`config.rw` with `CONFIG_NEVER`/`CONFIG_RW_NEVER` and
+  detection (`config.ro=composer` when its `vendor/bin` is on PATH).
+- [ ] 36. `setting.tool_homes=ro|cache|rw`, default `cache`: `bin/` and the
+  start-up files stay read-only; the download dirs (Cargo `registry/` and
+  `git/`, Go `pkg/mod`, the pnpm store, bun `install/cache`) follow
+  `setting.cache`: writable and kept under `persist` (balanced, none),
+  empty and thrown away under `session` (strict). uv's interpreters and
+  tools stay read-only. `[CORE]`, also for Pi.
+- [ ] 37. Ask the tool, not only the variables: `go env GOPATH` (covers
+  `~/.golang`), `pnpm root -g` and `PNPM_HOME` even when off PATH, pip
+  `--user` `site-packages` (read-only).
+- [ ] 38. Fix the stale "read-write" comment of `detect_auto_conf`.
+- [ ] 39. `doctor` warns when a read-only tool home will stop a download
+  (dependencies not in the cache, `GOTOOLCHAIN` asking for another Go).
+- [ ] 40. `doctor_languages`/`doctor_tools` for the reference image: PHP
+  (php, composer, intelephense), Solidity (solc), CMake (cmake-format,
+  cmake-lint), Docker (hadolint, docker-langserver), Markdown
+  (markdownlint-cli2, marksman), YAML (yamllint, yaml-language-server),
+  Python (ruff, ty, pylint, pytest, debugpy), Go (gopls, golangci-lint),
+  Rust (rust-analyzer), shell (shellcheck, shfmt, bash-language-server),
+  JS/CSS (prettier, stylelint, typescript-language-server).
+- [ ] 41. `doctor_mcp`: check the command and index of home MCP servers
+  (qmd).
+- [ ] 42. Fixture `tests/fixtures/toolbox-fedora45/`: a fake home with the
+  image's layout (uv tools linked from `~/.local/bin`, `marksman`, pnpm
+  global, `~/.cargo`, `~/.golang` with `shfmt`, `~/.bun`, pip `--user`,
+  composer); `auto.conf` and the mounts checked with `--dry-run`, no real
+  sandbox.
+- [ ] 43. Hook suites under node 24 (`/usr/bin/node`) and node 22.
+
+## L6 — Features with a pending decision
+
+- [ ] 44. The log's `answer` field: prototype a `PostToolUse` hook matched by
+  `tool_use_id`. **Decision after the prototype;** to DIVERT if not viable.
+- [ ] 45. `setting.allowed_tools` and a user `allow.json` (strict).
+  **Decision pending:** it conflicts with "strict asks about everything"; to
+  DIVERT if it does not fit.
+
+## L7 — Closing parity
+
+- [ ] 46. Threat ids T-53, T-54, T-55 and T-58 in
+  [THREAT-MODEL.md](THREAT-MODEL.md) and the threat matrix; T-50, T-51,
+  T-52 and T-57 point to DIVERT.
+- [ ] 47. Small differences: `agent.rw` detection for unknown `~/.claude`
+  entries, the test seam, `check`'s exit code, the nested `.git` cap. Each
+  is aligned or moved to DIVERT.
+- [ ] 48. R-7 (run by the maintainer): `claude-guarded --shell` and
+  `findmnt -R /` in the toolbox; hide what is exposed for no reason.
+- [ ] 49. Accepted risks recorded as such in RISKS.md: R-1, R-3, R-4, R-5,
+  R-6, R-8, R-15, R-17, R-28.
+- [ ] 50. The Pi list (for the pi-dockerized agent, after the tag):
+  `exec_clean` through fd 7, `claude-guard` in `CACHE_HIDDEN`, absolute
+  `TIMEOUT_BIN`, a complete `dotenv_key_forbidden`, `HUP`/`TERM` traps,
+  `docker -v $HOME` and `/run/user` rules, the `settings.json` report (as
+  far as it applies), `tool_homes=cache`, tool-based detection, the upload
+  catalogue, and everything new in L1–L5.
+
+## L8 — Release v0.1.0
+
+- [ ] 51. `VERSION` = `0.1.0`; `--check`, `summary` and `install.sh check`
+  print `claude-guard v0.1.0 (bash vN, file vM, policies V)`.
+- [ ] 52. `CHANGELOG.md` with the v0.1.0 entry.
+- [ ] 53. Docs: INSTALL (the Fedora 45 reference image and the minimum
+  packages), CLAUDE-GUARDED (where each tool lives and how it is mounted,
+  what does not work inside the sandbox on purpose, `tool_homes`), POLICY,
+  THREAT-MODEL, CLAUDE.md/AGENTS.md (ShellCheck from `/usr/bin`, uvx as a
+  fallback), the blueprint with refreshed line numbers, PARITY at `=` or
+  pointing to DIVERT, RISKS closed.
+- [ ] 54. Validation: full suite, ShellCheck, staged install (agent); real
+  install, `CLAUDE_GUARD_TEST_SANDBOX=1` and a real `claude-guarded`
+  session (maintainer). No CI for the docs.
+- [ ] 55. Annotated tag `v0.1.0` on `solo-guard` and push of the tag, with
+  the maintainer's approval. Hand-over to the Pi agent: this roadmap,
+  PARITY, DIVERT and the shared corpus.
+
+## Reference environment
+
+The project is developed for, and tested in, a Fedora 45 toolbox. Every
+package installed with DNF lives under `/usr` and is visible in the sandbox
+through `--ro-bind / /`. Tools under the home (`~/.local/bin`, uv tools, pnpm
+globals, `~/.cargo`, `~/.golang`, `~/.bun`) need a mount, found by
+`install.sh user` (`detect_auto_conf`) and checked by `claude-guarded
+--check`. What does not work inside the sandbox on purpose: `sudo`/`pkexec`
+(`no_new_privs`), `flatpak-spawn` and D-Bus (`/run` hidden), tools that need
+capabilities (`tcpdump`, `perf`, `mtr`), GUI programs (no display), and
+debuggers outside the sandbox's own PID namespace. Services on localhost
+(`httpd`, `php-fpm`) are reachable (R-4).

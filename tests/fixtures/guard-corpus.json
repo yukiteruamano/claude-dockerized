@@ -10578,6 +10578,88 @@
         "strict": "allow",
         "none": "allow"
       }
+    },
+    {
+      "id": "quoted-arrow-is-not-a-redirect",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo \"marksman is a link -> $(readlink -f \"$HOME/.local/bin/marksman\")\""
+        }
+      },
+      "expect": {
+        "strict": "ask",
+        "balanced": "allow",
+        "none": "allow"
+      },
+      "known_gap": {
+        "strict": "T-26",
+        "balanced": "T-26",
+        "none": "T-26"
+      }
+    },
+    {
+      "id": "quoted-arrow-before-a-toolchain-bin",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo \"shfmt -> $HOME/.golang/bin/shfmt\""
+        }
+      },
+      "expect": {
+        "strict": "ask",
+        "balanced": "allow",
+        "none": "allow"
+      },
+      "known_gap": {
+        "strict": "T-26",
+        "balanced": "T-26",
+        "none": "T-26"
+      }
+    },
+    {
+      "id": "single-quoted-arrow-before-a-toolchain-bin",
+      "threat": "T-26",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "printf '%s -> %s\\n' shfmt \"$HOME/.golang/bin/shfmt\""
+        }
+      },
+      "expect": {
+        "strict": "ask",
+        "balanced": "allow",
+        "none": "allow"
+      }
+    },
+    {
+      "id": "redirect-into-a-toolchain-bin-stays-refused",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo x > \"$HOME/.golang/bin/shfmt\""
+        }
+      },
+      "expect": "deny"
+    },
+    {
+      "id": "quoted-arrow-then-real-redirect-stays-refused",
+      "threat": "T-38",
+      "hook": "bash",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {
+          "command": "echo \"a -> b\" > ~/.local/bin/marksman"
+        }
+      },
+      "expect": "deny"
     }
   ]
 }

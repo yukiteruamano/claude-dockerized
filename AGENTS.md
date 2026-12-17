@@ -23,8 +23,11 @@ Source is Bash, a few small Node.js scripts and JSON. There are no package
 manager files and no build step.
 
 A sibling project, **pi-dockerized** (`solo-guard` branch), does the same
-for the Pi agent. Much of the logic is shared and kept in parity; see
-[docs/blueprint/PARITY.md](docs/blueprint/PARITY.md).
+for the Pi agent. The two aim at the same behaviour; see
+[docs/blueprint/PARITY.md](docs/blueprint/PARITY.md) for the state of each
+part, [DIVERT.md](DIVERT.md) for the intended differences and
+[docs/ROADMAP-v0.1.0.md](docs/ROADMAP-v0.1.0.md) for the path to the first
+release.
 
 ## Repository map
 
@@ -46,7 +49,9 @@ for the Pi agent. Much of the logic is shared and kept in parity; see
 | `lib/ui-lib.sh` | output helpers (sourced; not executable) |
 | `share/config.example` | the user config template |
 | `tests/` | test suites, shared helpers (`tests/lib/`) and corpora (`tests/fixtures/`) |
-| `docs/` | user guides, threat model, guard rules, architecture blueprint |
+| `scripts/import-pi-corpus.mjs` | builds the shared corpus from a pi-dockerized checkout (reads its JSON only) |
+| `docs/` | user guides, threat model, guard rules, architecture blueprint, roadmap |
+| `DIVERT.md` | intended divergences from pi-dockerized (install modes first) |
 
 Where to read more:
 
@@ -67,6 +72,7 @@ for f in install.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib
 node --check hooks/guard-eval.js
 node --check hooks/guard-audit.js
 node --check lib/render-managed-settings.js
+for f in tests/*.mjs tests/lib/*.mjs scripts/*.mjs; do node --check "$f"; done
 
 # ShellCheck (shellcheck may not be installed: use uvx)
 uvx --from shellcheck-py shellcheck -x -S warning install.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
@@ -164,9 +170,18 @@ container without `jq` or `python3`.
 When you change launcher or hook logic, check whether it is `[CORE]`
 (should match pi-dockerized), `[AGENT-SPECIFIC]` (Claude-only) or a
 `[PARITY-CHECK]` item. Record the decision in
-[docs/blueprint/PARITY.md](docs/blueprint/PARITY.md). The everyday corpus
-(`tests/fixtures/everyday-corpus.json`) comes from pi-dockerized and should
-be refreshed from it.
+[docs/blueprint/PARITY.md](docs/blueprint/PARITY.md); a difference kept on
+purpose also needs an entry in [DIVERT.md](DIVERT.md).
+
+The **shared corpus** (`tests/fixtures/shared-corpus.json`) is the behaviour
+contract between the two guards. Refresh it from a pi-dockerized checkout
+with `node scripts/import-pi-corpus.mjs <checkout>`, never by hand. Every
+case where claude-guard differs is listed in
+`tests/fixtures/shared-corpus-xfail.json` with its roadmap step or DIVERT id;
+`GUARD_SHARED_CORPUS_BASELINE=<file> node tests/guard-shared-corpus.test.mjs`
+writes the failing cases for triage after a refresh. The older everyday
+corpus (`tests/fixtures/everyday-corpus.json`, Pi guard 15) stays as a
+regression suite.
 
 ## Working inside a guarded session
 

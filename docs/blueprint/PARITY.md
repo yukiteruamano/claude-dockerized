@@ -3,6 +3,12 @@
 Part of the [Architecture Blueprint](../ARCHITECTURE_BLUEPRINT.md). Tags are
 defined in the index (§0.2).
 
+A **≠** row kept on purpose has an entry in [DIVERT.md](../../DIVERT.md)
+(install modes, guard mechanism, writable `settings.json`, …); the others
+are drift, scheduled in [ROADMAP-v0.1.0.md](../ROADMAP-v0.1.0.md). The
+behaviour of the two guards is compared by the shared corpus
+(`tests/fixtures/shared-corpus.json`).
+
 ## 1. Classification for synchronization
 
 Legend of the "State vs pi" column:
@@ -96,7 +102,7 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | Audit log (format, redaction, 5 MiB rotation, 2000 characters) | CORE | ≈ | Location `…/claude-guard/` vs `…/pi-guard/`; override by file (Claude) vs environment variable (Pi) |
 | `HOME_SPELL` with `/toolboxes/` hardcoded | PARITY-CHECK | ? | Check whether Pi makes the same assumption `[To be verified]` |
 | Threat ids | PARITY-CHECK | ≠ | Only Claude: T-03, T-04, T-08, T-17. Only Pi: T-50…T-58 (T-53 dotenv, T-54 wrong home, T-55 log, T-58 writes outside the project also apply to Claude). Pi's T-10 and T-53 now name the `*.env` spelling and the whole-tree mask |
-| Everyday corpus | PARITY-CHECK | ≠ | Claude has guard 15's; Pi is at guard 22 (`tests/corpus/benign.json`, `hostile.json`, `tools.json`) |
+| Everyday corpus | PARITY-CHECK | ≈ | Claude keeps guard 15's as a regression suite and imports guard 22's (`benign`, `hostile`, `tools`) as the shared corpus (`scripts/import-pi-corpus.mjs`); the differences are listed in `shared-corpus-xfail.json` |
 | `CHANGELOG.md` | — | B | Pi keeps one per guard version; Claude relies on commit messages |
 
 ### 1.3 Pending drift in each direction

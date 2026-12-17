@@ -35,6 +35,8 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 | [blueprint/HOOKS.md](blueprint/HOOKS.md) | The hook layer (bash, file, log, evaluator, audit reader) and tests/CI |
 | [blueprint/PARITY.md](blueprint/PARITY.md) | `[CORE]` / `[AGENT-SPECIFIC]` / `[PARITY-CHECK]` classification against `pi-guarded`, drift in both directions, Toolbx vs bare host |
 | [blueprint/RISKS.md](blueprint/RISKS.md) | Blind spots and risks R-1…R-31, how this was verified, what is pending |
+| [../DIVERT.md](../DIVERT.md) | Intended divergences from pi-dockerized (D-1 install modes, …) |
+| [ROADMAP-v0.1.0.md](ROADMAP-v0.1.0.md) | The steps to the `v0.1.0` release |
 
 ---
 
@@ -99,7 +101,7 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 | `lib/render-managed-settings.js` (82) | Renders the template per mode/flags | AGENT |
 | `lib/ui-lib.sh` (65) | `print_info/success/warning/error`, color only on a TTY | CORE |
 | `share/config.example` (216) | User config template (`~/.config/claude-guard/config`) | CORE + AGENT |
-| `tests/*.test.{mjs,sh}`, `tests/lib/*`, `tests/fixtures/*` | Regression suites, bypass and everyday corpora, installer, launcher, threat matrix | CORE |
+| `tests/*.test.{mjs,sh}`, `tests/lib/*`, `tests/fixtures/*` | Regression suites, bypass, everyday and shared corpora, installer, launcher, threat matrix | CORE |
 | `.github/workflows/ci.yml` | Syntax, ShellCheck, suites, a real sandbox in CI, hooks without jq/python3 | CORE |
 | `docs/*.md`, `SECURITY.md`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` | Documentation | — |
 

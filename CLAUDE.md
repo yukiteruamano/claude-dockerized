@@ -61,6 +61,8 @@ usually active, and sessions often run inside `claude-guarded`
 | the installer and the managed policy | [docs/blueprint/INSTALL-LAYER.md](docs/blueprint/INSTALL-LAYER.md) |
 | the hooks, phase by phase | [docs/blueprint/HOOKS.md](docs/blueprint/HOOKS.md), then [docs/GUARD-RULES.md](docs/GUARD-RULES.md) |
 | what to keep in sync with pi-dockerized | [docs/blueprint/PARITY.md](docs/blueprint/PARITY.md) |
+| what differs from pi-dockerized on purpose | [DIVERT.md](DIVERT.md) |
+| the work left before v0.1.0 | [docs/ROADMAP-v0.1.0.md](docs/ROADMAP-v0.1.0.md) |
 | known blind spots and open items | [docs/blueprint/RISKS.md](docs/blueprint/RISKS.md) |
 | threats and their tests | [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) |
 
