@@ -92,7 +92,9 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | `autoinstall.sh` | CORE | ≠ | Claude: 133 lines, install + user + `--check`. Pi: 1037 lines, a guided front end (prerequisites, questions, floor-change confirmation, every `install.sh` option, `--help`) and `--diff`, a read-only report of the user config against the defaults |
 | `managed-settings.json`, renderer, `/etc/claude-code`, `CLAUDE.md` | AGENT-SPECIFIC | — | Pi uses an extension + `site.json` + `AGENTS.md` |
 | Env pins (`LD_PRELOAD`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `NODE_PATH`, D-Bus) | PARITY-CHECK | — | Check the equivalent in Pi's process |
-| Bash engine (`NORM`, `sh_scan`, `sh_mark_data`, `normalize_path_words`, secrets word by word, `absolute_forms`) | CORE | ≈ | The comments cite Pi as the origin. Pi is at **guard 22** (`policy.mjs:83`); Claude at bash 22 / file 16 |
+| Bash engine (`NORM`, `sh_scan`, `sh_mark_data`, `normalize_path_words`, secrets word by word, `absolute_forms`) | CORE | ≈ | The comments cite Pi as the origin. Pi is at **guard 22** (`policy.mjs:83`); Claude at bash 23 / file 17 |
+| L1 of the v0.1.0 roadmap (bash 23 / file 17): wrappers that run their arguments, text written to a file and run or read back, `~/.ssh/config`/`known_hosts`, D-Bus clients, container escapes (socket, `--device`, `nerdctl`, `unshare`, storage), REPL histories, the audit log, the global git hooks dir, a link in `~/.claude`, `jq import`, `grep -T`/`ag -g`/brace lists, `/run/host` reads, WebFetch metadata, trailing slashes | CORE | ≈ | Matched against Pi guard 22's corpus (the `ROADMAP L1` entries of `shared-corpus-xfail.json` are gone). Claude does it by command position where Pi matches raw text: `echo 'auth.json' > notes` alone stays text in Claude, refused in Pi ([DIVERT D-2](../../DIVERT.md)) |
+| Uploads under strict: `wget2`, `wcurl`, `svn commit`/`import`, interpreter code that sends a body | CORE | A | Claude only (step 11). Pi's `uploadReason` has the curl/wget/nc/scp/cloud list; port these to Pi |
 | Printing a stored credential: `credential_cli_segment` / `secret-print` (Claude) vs `backstop/credential-print` (Pi, `backstops.mjs:830`) | CORE | ≈ | Both since guard 22 / bash 22. Pi's list is longer (`az account get-access-token`, `oc whoami -t`, `heroku auth:token`, `fly auth token`, `docker-credential-* get`, `npm config get …_authToken`, `gh auth status --show-token`, `aws ecr get-login-password`) and allows a redirect to a file |
 | `name.env` dotenv files | CORE | ≈ | Both. Pi judges the word only as a path (`config.env` in inline code, `--set app.env=prod` and `{.data.env}` pass) and refuses `yq load(".env")` |
 | `home_search_segment`, `container-home` (`docker -v $HOME`, `/run/host`, `/run/user`) | CORE | ≈ / A | Pi refuses recursive readers aimed at the home or root because they reach its agent dir (`backstops.mjs:1532`); a `docker -v $HOME` rule was not found there `[To be verified]` |
@@ -100,7 +102,8 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | Process hook for subagents, the log's `answer` field, `backstop/agent-dir` | AGENT / CORE | B | Pi T-50/T-51 |
 | `guard-eval.js` + `policies/` (VERSION 3) | CORE | ≈ | Pi: VERSION 2 + `.upstream-version` + `scripts/refresh-policies.sh` |
 | Audit log (format, redaction, 5 MiB rotation, 2000 characters) | CORE | ≈ | Location `…/claude-guard/` vs `…/pi-guard/`; override by file (Claude) vs environment variable (Pi) |
-| `HOME_SPELL` with `/toolboxes/` hardcoded | PARITY-CHECK | ? | Check whether Pi makes the same assumption `[To be verified]` |
+| `HOME_SPELL` with `/toolboxes/` hardcoded | PARITY-CHECK | A | Claude (bash 23) adds `$HOME` and every home of `./homes`; check whether Pi makes the same assumption `[To be verified]` |
+| Guard dir under `install.sh --prefix` | AGENT-SPECIFIC | — | Claude (bash 23): the renderer adds the `Edit(…)` deny rule and `PROTECTED` names the hook's own dir (R-14); Pi installs to its own fixed places |
 | Threat ids | PARITY-CHECK | ≠ | Only Claude: T-03, T-04, T-08, T-17. Only Pi: T-50…T-58 (T-53 dotenv, T-54 wrong home, T-55 log, T-58 writes outside the project also apply to Claude). Pi's T-10 and T-53 now name the `*.env` spelling and the whole-tree mask |
 | Everyday corpus | PARITY-CHECK | ≈ | Claude keeps guard 15's as a regression suite and imports guard 22's (`benign`, `hostile`, `tools`) as the shared corpus (`scripts/import-pi-corpus.mjs`); the differences are listed in `shared-corpus-xfail.json` |
 | `CHANGELOG.md` | — | B | Pi keeps one per guard version; Claude relies on commit messages |
@@ -120,6 +123,8 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
    signals its own shell (`policy/kill-ppid-2`) `[To be verified]`.
 6. `docker -v $HOME`/`/run/user` rules of bash v22, if Pi lacks them
    `[To be verified]`.
+7. The upload catalogue of bash v23 (`wget2`, `wcurl`, `svn`, interpreter
+   code that sends a body) and the wrapper arity tables (`wrapper_skip`).
 
 Done in Pi since `c6e3165`: `setting.cache=session|persist`, read-only
 toolchain homes, `name.env` files, printing a stored credential.

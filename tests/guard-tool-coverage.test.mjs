@@ -108,6 +108,18 @@ report.check(
   true,
 );
 report.check("only managed hooks run", settings.allowManagedHooksOnly, true);
+// install.sh --prefix (R-14): the guard dir is never edited wherever it is.
+report.check(
+  "the default guard dir is denied to the file tools",
+  settings.permissions?.deny?.filter((r) => r === "Edit(//opt/claude-guard/**)").length,
+  1,
+);
+{
+  const other = render("/usr/local/lib/claude-guard", "balanced", "keep");
+  const deny = JSON.parse(other.stdout).permissions?.deny ?? [];
+  report.check("a --prefix guard dir is denied to the file tools", deny.includes("Edit(//usr/local/lib/claude-guard/**)"), true);
+  report.check("... and the default one stays denied", deny.includes("Edit(//opt/claude-guard/**)"), true);
+}
 report.check(
   "managed policy pins the policy mode",
   settings.env?.CLAUDE_GUARD_POLICY,

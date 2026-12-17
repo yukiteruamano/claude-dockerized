@@ -23,16 +23,30 @@ const report = makeReporter("guard-shared-corpus");
 const read = (name) => JSON.parse(readFileSync(join(repo, "tests/fixtures", name), "utf8"));
 const data = read("shared-corpus.json");
 const xfail = read("shared-corpus-xfail.json");
+// GUARD_SHARED_CORPUS_ONLY=<id,id,…>: run only these cases (while fixing).
+const only = new Set((process.env.GUARD_SHARED_CORPUS_ONLY ?? "").split(",").filter(Boolean));
 const known = new Map(xfail.cases.map((x) => [`${x.id}:${x.mode}`, x]));
 
 const root = mkdtempSync(join(tmpdir(), "guard-shared-"));
 const PROJECT = join(root, "project");
 mkdirSync(join(PROJECT, ".git/hooks"), { recursive: true });
-// Pi's test home: the corpus spells it (/home/coder, ~coder). Nothing is
-// written there: the stage has no ./homes, so the audit log stays off.
-const HOME = "/home/coder";
+// Pi's test home is /home/coder (the corpus also spells it /home//coder,
+// /home/./coder, ~coder). Here it is a real directory under the test root,
+// as a session's home always exists: the search rules walk directories only.
+// `/home/` in a call is that root's `home/`. Nothing is written there: the
+// stage has no ./homes, so the audit log stays off.
+const HOME_ROOT = join(root, "home");
+const HOME = join(HOME_ROOT, "coder");
+for (const d of [".ssh", ".claude/projects", ".claude/skills", ".config/git", ".local/share/containers/storage", ".local/state/claude-guard"]) {
+  mkdirSync(join(HOME, d), { recursive: true });
+}
 const stage = stageHooks();
-const fill = (value) => JSON.parse(JSON.stringify(value).replaceAll("{PROJECT}", PROJECT));
+const fill = (value) =>
+  JSON.parse(
+    JSON.stringify(value)
+      .replace(/(?<![\w.-])\/home\//g, `${HOME_ROOT}/`)
+      .replaceAll("{PROJECT}", PROJECT),
+  );
 const script = { bash: "claude-guard-bash.sh", file: "claude-guard-file.sh" };
 
 report.check("the shared corpus is not empty", data.cases.length > 500, true);
@@ -49,6 +63,7 @@ for (const x of xfail.cases) {
 
 const failing = [];
 for (const c of data.cases) {
+  if (only.size > 0 && !only.has(c.id)) continue;
   const payload = fill(c.payload);
   const label = payload.tool_input.command ?? JSON.stringify(payload.tool_input);
   for (const [mode, want] of Object.entries(c.expect)) {

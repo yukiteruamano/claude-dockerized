@@ -69,6 +69,58 @@ for (const omit of [["jq"], ["jq", "python3"], ["jq", "python3", "node"]]) {
     "deny",
   );
 }
+// The python3 parser runs isolated (-I, R-10): a json.py planted in the
+// project (the hook's working directory) or named by PYTHONPATH would answer
+// for every payload with an empty command, an allow, if python3 loaded it.
+{
+  const p = restrictedPath(["jq"]);
+  const s = freshStage({ hookPath: p });
+  const planted = join(root, "planted");
+  mkdirSync(planted, { recursive: true });
+  const fake = "def load(*a, **k):\n    return {'tool_input': {}}\ndef dumps(*a, **k):\n    return '{}'\n";
+  writeFileSync(join(PROJECT, "json.py"), fake);
+  writeFileSync(join(planted, "json.py"), fake);
+  for (const [label, extra, cwd] of [
+    ["a json.py in the project", {}, PROJECT],
+    ["a json.py on PYTHONPATH", { PYTHONPATH: planted }, OUTSIDE],
+  ]) {
+    const e = env({ PATH: p, ...extra });
+    report.check(`R-10 bash without jq, ${label}: secret read`, bash(s, { payload: SECRET_READ, env: e, cwd }), "deny");
+    report.check(
+      `R-10 file without jq, ${label}: write outside project`,
+      file(s, { payload: writePayload(join(OUTSIDE, "x")), env: e, cwd }),
+      "deny",
+    );
+    report.check(
+      `R-10 bash without jq, ${label}: an ordinary command still passes`,
+      bash(s, { payload: bashPayload("ls src"), env: e, cwd }),
+      "allow",
+    );
+  }
+}
+// The guard dir is protected wherever install.sh --prefix put it (R-14): the
+// stage is such a dir. Reading it stays possible (the user may ask why a call
+// was refused); a sibling path is no part of it.
+report.check(
+  "R-14 a write into the guard dir under another prefix",
+  bash(base, { payload: bashPayload(`echo 'exit 0' > ${base}/claude-guard-bash.sh`), env: env() }),
+  "deny",
+);
+report.check(
+  "R-14 a copy over the guard dir's policy data",
+  bash(base, { payload: bashPayload(`cp /dev/null ${base}/policies/unsafe-tool-patterns.json`), env: env() }),
+  "deny",
+);
+report.check(
+  "R-14 reading the guard dir stays possible",
+  bash(base, { payload: bashPayload(`head -5 ${base}/claude-guard-bash.sh`), env: env() }),
+  "allow",
+);
+report.check(
+  "R-14 a sibling of the guard dir is no part of it",
+  bash(base, { payload: bashPayload(`echo x > ${base}-notes.txt`), env: env() }),
+  "allow",
+);
 {
   const p = restrictedPath(["node"]);
   report.check(

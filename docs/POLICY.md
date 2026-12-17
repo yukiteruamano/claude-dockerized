@@ -107,8 +107,8 @@ of everyday and hostile calls is `tests/fixtures/everyday-corpus.json`.
 
 ## Hook version notes
 
-The hooks carry `CLAUDE_GUARD_VERSION` (bash hook 22, file hook 16 today).
-The message Claude gets names it with the rule (`[bash-v22:L1311]`).
+The hooks carry `CLAUDE_GUARD_VERSION` (bash hook 23, file hook 17 today).
+The message Claude gets names it with the rule (`[bash-v23:L1311]`).
 
 **Bash v17** (from pi-dockerized's guard 15): judged by command position
 after a quote-aware analysis, as described above.
@@ -183,3 +183,36 @@ after a quote-aware analysis, as described above.
 - An MCP tool's absolute path whose first directory does not exist here
   (`/v1/users/42/credentials`) is an API route, not a file.
 - Grep's glob `.env.*example` selects only templates.
+
+**Bash v23, file v17** (L1 of [the v0.1.0 roadmap](ROADMAP-v0.1.0.md)):
+
+- Wrappers that run their arguments are seen through: `flock`, `strace`,
+  `ltrace`, `chroot`, `unshare`, `taskset`, `chrt`, `setpriv`, `fakeroot`,
+  `firejail`, `bwrap`, `busybox`, `screen`, and the command strings of
+  `tmux`, `screen`, `flock -c` and `script -c`.
+- Under strict, more uploads are refused: `wget2 --post-file`, `wcurl` with
+  curl options that send, `svn commit`/`import`, and inline Python, Node,
+  Bun, Deno, PHP, Perl or Ruby code that sends a request body to a remote
+  host (a GET, or a request to localhost, is not an upload).
+- Text written to a file is judged when the same command runs that file
+  (`echo '…' > x.sh; sh x.sh`, `cat > x.sh <<'EOF'` then `./x.sh`) or reads
+  names from it (`xargs cat < l`, `while read f; … done < l`, `cat l |
+  xargs cat`).
+- `~/.ssh/config` and `known_hosts` are refused like the rest of `~/.ssh`
+  (the file hook already refused them); public keys stay readable.
+- Refused in every mode: the D-Bus clients (`dbus-send`, `busctl`, `gdbus`,
+  `qdbus`, `dbus-monitor`), `podman`/`buildah unshare`, a container given
+  the engine's socket or a host device (`/dev/fuse`, `/dev/kvm`, `/dev/dri`
+  and `/dev/net/tun` pass), `nerdctl` like `docker`, the rootless container
+  storage, the guard's audit log (bash and file tools), the global git hooks
+  dir, the fish, Python and other REPL histories, a link planted inside
+  `~/.claude`, and a jq module loaded from outside the project.
+- `grep -T`, `ag -g` and brace lists (`grep x {a,auth.json}`) no longer
+  hide the file they read.
+- The guard dir is protected wherever `install.sh --prefix` put it, also in
+  the managed `Edit(…)` deny rule.
+- The file hook refuses reads under `/run/host` and `/run/user` (`/etc/hosts`
+  and the other files a toolbox links there stay readable), a trailing slash
+  no longer hides a secret name (`~/.npmrc/`), and WebFetch refuses the
+  cloud metadata services in their other spellings too.
+- The hooks' `python3` fallback parser runs isolated (`-I`).

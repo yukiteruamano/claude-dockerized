@@ -47,23 +47,31 @@ the reason, or moved to DIVERT).
 
 ## L1 — Hooks: security (bash v22→v23, file v16→v17)
 
-- [ ] 5. R-10: `python3 -I` in the three parsers; unset `PYTHONPATH` and
+- [x] 5. R-10: `python3 -I` in the three parsers; unset `PYTHONPATH` and
   `PYTHONHOME` in the hooks.
-- [ ] 6. R-24: more wrappers in `cmd_index`: `flock`, `strace`, `ltrace`,
+- [x] 6. R-24: more wrappers in `cmd_index`: `flock`, `strace`, `ltrace`,
   `chroot`, `firejail`, `bwrap`, `unshare`, `setsid` (strace and flock are
-  installed in the reference image).
-- [ ] 7. R-11: resolve `~user` in `target_kind` and `home_search_segment`.
-- [ ] 8. R-12: build `HOME_SPELL` from the installed `homes` file instead of
+  installed in the reference image). Also `taskset`, `chrt`, `setpriv`,
+  `fakeroot`, `busybox`, `screen`, and the command strings of `tmux`,
+  `screen`, `flock -c` and `script -c` (`setsid` was already one).
+- [x] 7. R-11: resolve `~user` in `target_kind` and `home_search_segment`.
+- [x] 8. R-12: build `HOME_SPELL` from the installed `homes` file instead of
   a hardcoded `/toolboxes/`.
-- [ ] 9. R-14: the deny rule and `PROTECTED` follow `--prefix` (hook and
+- [x] 9. R-14: the deny rule and `PROTECTED` follow `--prefix` (hook and
   renderer).
-- [ ] 10. R-25: remove the dead `pipe_to_shell`.
-- [ ] 11. Upload catalogue against the reference image: `wget2`, `wcurl`,
+- [x] 10. R-25: remove the dead `pipe_to_shell`.
+- [x] 11. Upload catalogue against the reference image: `wget2`, `wcurl`,
   `svn commit`/`import`, `rsync`/`scp`/`sftp`, `7z` with a password,
   `php -r`/`perl -e` with network, `bun`/`node` with fetch. Each with a
-  hostile case and a benign neighbour.
-- [ ] 12. A test for `~/.keychain` (already in `protected_source`).
-- [ ] 12a. What Pi guard 22 refuses and bash v22 / file v16 let through
+  hostile case and a benign neighbour. (`rsync`/`scp`/`sftp` were already
+  judged. `7z -p` makes no upload by itself: the command that sends the
+  archive is refused, so it gets no rule of its own.)
+- [x] 12. A test for `~/.keychain` (already in `protected_source`).
+- [x] 12a. (Done: the shared-corpus xfail list went from 276 to 174
+  entries, none of them `ROADMAP L1`. The test home is now a real
+  directory, which also showed that a home under `/tmp` counted as a
+  scratch dir for the destructive rules; fixed.)
+  What Pi guard 22 refuses and bash v22 / file v16 let through
   (shared corpus, `ROADMAP L1 step 12a` entries): reads of `~/.ssh`
   (`config`, `known_hosts`); a secret path with a trailing slash; home
   searches spelled `~/.`, `~/./`, `/home//user` or the whole `$HOME`; the

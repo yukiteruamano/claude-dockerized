@@ -703,6 +703,10 @@ check_not "T-40 plain host: ~/.cache is mountable" plain_host "$U/.cache"
 check "T-40 plain host: ~/.ssh stays protected" plain_host "$U/.ssh"
 check "T-40 plain host: browser profiles stay protected" plain_host "$U/.mozilla/firefox"
 check "T-40 plain host: shell history stays protected" plain_host "$U/.bash_history"
+# keychain keeps the ssh-agent and gpg-agent environment (socket paths, the
+# agent's pid) in ~/.keychain: never mounted, in a toolbox or on a host.
+check "T-40 plain host: ~/.keychain stays protected" plain_host "$U/.keychain"
+check "T-40 plain host: a file in ~/.keychain stays protected" plain_host "$U/.keychain/host-sh"
 box_host() { env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$2"; protected_source "$3"' _ "$LAUNCHER" "$TMP/hosthome" "$1"; }
 check "T-40 toolbox: the host's dot-directories stay protected" box_host "$TMP/hosthome/.cargo"
 # --check only proposes mounts the launcher accepts.

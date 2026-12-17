@@ -100,7 +100,7 @@ audit_meta() {
     if command -v jq >/dev/null 2>&1; then
         out="$(jq -r '[.session_id, .permission_mode, .agent_type, .tool_name] | map(if type == "string" then .[0:120] else "" end) | join("\u001f")' 2>/dev/null <<<"$INPUT")" || out=""
     elif command -v python3 >/dev/null 2>&1; then
-        out="$(python3 -c 'import json,sys
+        out="$(python3 -I -c 'import json,sys
 d=json.load(sys.stdin)
 print(chr(31).join((d.get(k) if isinstance(d.get(k),str) else "")[:120] for k in ("session_id","permission_mode","agent_type","tool_name")))' 2>/dev/null <<<"$INPUT")" || out=""
     elif command -v node >/dev/null 2>&1; then

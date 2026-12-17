@@ -7,8 +7,8 @@
 | Item | Value |
 |---|---|
 | Branch / commit analysed | `solo-guard` @ `2a72ae3` (feat(claude-guarded): setting.cache) |
-| Bash hook | `hooks/claude-guard-bash.sh`, `CLAUDE_GUARD_VERSION=22` (L19) |
-| File hook | `hooks/claude-guard-file.sh`, `CLAUDE_GUARD_VERSION=16` (L25) |
+| Bash hook | `hooks/claude-guard-bash.sh`, `CLAUDE_GUARD_VERSION=23` (L19) |
+| File hook | `hooks/claude-guard-file.sh`, `CLAUDE_GUARD_VERSION=17` (L25) |
 | Policy data | `policies/VERSION` = `3` (vendored opencode-policy 0.1.4 + local `allow-patterns.json`) |
 | Launcher | `bin/claude-guarded`, 2658 lines, 95 functions |
 | Sibling compared | `pi-dockerized` `solo-guard` @ `215c4eb` ("guard 22, read-only toolchain homes, session caches, autoinstall.sh"); first compared at `c6e3165` (guard 21) |

@@ -22,7 +22,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=16
+# CLAUDE_GUARD_VERSION=17
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -41,13 +41,15 @@ if [ -r "$HOOK_DIR/hook-path" ]; then
     IFS= read -r TRUSTED_PATH <"$HOOK_DIR/hook-path" || true
 fi
 export PATH="$TRUSTED_PATH"
-# Nothing injected through settings `env` may reach the tools this hook spawns.
-unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
+# Nothing injected through settings `env` may reach the tools this hook spawns;
+# python3 runs isolated (-I), never with the project on sys.path.
+unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
+    PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONSAFEPATH PYTHONUSERBASE
 
 # Verdicts and the audit log (see guard-log.sh): the message names the rule,
 # this hook's version and the line that refused (`file-v14:L412`).
 GUARD_HOOK="file"
-GUARD_VERSION=16
+GUARD_VERSION=17
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -133,6 +135,7 @@ if type != "object" then error("not an object") else . end
     (if $tool == "Grep" then ($ti.glob | s | clean | "glob\t\(.)") else empty end)
   else
     "other\t1",
+    (if $tool == "WebFetch" then ($ti.url | s | clean | "url\t\(.)") else empty end),
     ([$ti | paths(type == "string") as $p | {k: ([$p[] | select(type == "string")] | last // ""), v: (getpath($p) | trimmed)}
       | select(.k as $k | .v | shaped($k)) | .v] | unique
       | if length > 64 then error("too many paths") else .[] end | "read\t\(.)")
@@ -183,6 +186,7 @@ else:
         bad()
     if len(acc)>64: bad()
     out.append("other\t1")
+    if tool=="WebFetch" and isinstance(ti.get("url"),str): out.append("url\t"+clean(ti["url"]))
     out+=["read\t"+v for v in sorted(acc)]
 print("\n".join(out))'
 NODE_PROG='let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
@@ -205,6 +209,7 @@ const walk=(v,k)=>{if(typeof v==="string"){if(v.length<=4352)v=v.replace(/^[ \t\
 try{walk(ti,"")}catch{bad()}
 if(acc.size>64)bad();
 out.push("other\t1");
+if(tool==="WebFetch"&&typeof ti.url==="string")out.push("url\t"+clean(ti.url));
 for(const v of [...acc].sort())out.push("read\t"+v);
 }
 console.log(out.join("\n"))})'
@@ -215,7 +220,7 @@ parse_payload() {
         return 0
     fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c "$PY_PROG" 2>/dev/null <<<"$INPUT" || return 3
+        python3 -I -c "$PY_PROG" 2>/dev/null <<<"$INPUT" || return 3
         return 0
     fi
     if command -v node >/dev/null 2>&1; then
@@ -239,9 +244,24 @@ tool$'\t'*) ;;
 *) deny_reason "unparseable hook payload" ;;
 esac
 
+# Usage: host_side <absolute path>: the host's root as a toolbox sees it, or
+# the runtime directories of the host session (sockets, keyrings) (T-38).
+host_side() {
+    case "$1" in /run/host | /run/host/* | /run/user | /run/user/* | /var/run/user | /var/run/user/*) return 0 ;; esac
+    return 1
+}
+
 TOOL="" WRITES=false OTHER=false
-READS=() TARGETS=() SEARCHES=() GLOBS=()
+READS=() TARGETS=() SEARCHES=() GLOBS=() URLS=()
 while IFS=$'\t' read -r key value; do
+    # A trailing slash names the same file to the name rules (`~/.npmrc/`,
+    # `.netrc//`): they judge the last component and anchor at its end.
+    case "$key:$value" in
+    read:?*/ | target:?*/)
+        value="${value%"${value##*[!/]}"}"
+        [ -n "$value" ] || value=/
+        ;;
+    esac
     case "$key" in
     tool) TOOL="$value" ;;
     write) WRITES=true ;;
@@ -250,8 +270,34 @@ while IFS=$'\t' read -r key value; do
     target) [ -n "$value" ] && TARGETS+=("$value") ;;
     search) [ -n "$value" ] && SEARCHES+=("$value") ;;
     glob) [ -n "$value" ] && GLOBS+=("$value") ;;
+    url) [ -n "$value" ] && URLS+=("$value") ;;
     esac
 done <<<"$PARSED"
+
+# WebFetch to a cloud metadata service (T-38): instance credentials. The
+# managed policy denies the plain hosts; the hook also knows their other
+# spellings: any link-local address, the metadata host names, and an IPv4
+# address written as one number, in hex or octal, or IPv4-mapped.
+for url in "${URLS[@]}"; do
+    host="${url#*://}"
+    host="${host%%[/?#]*}"
+    host="${host##*@}"
+    host="${host,,}"
+    case "$host" in
+    \[*\]*)
+        host="${host%%]*}"
+        host="${host#\[}"
+        ;;
+    *:*) host="${host%:*}" ;;
+    esac
+    host="${host%.}"
+    _numeric=false
+    [[ "$host" =~ ^[0-9a-fx.]+$ ]] && [[ "$host" =~ ^(0x[0-9a-f]+|[0-9]+)$ || "$host" =~ (^|\.)(0x[0-9a-f]*|0[0-9]+)(\.|$) || "$host" =~ ^169\.[0-9]+$ ]] && _numeric=true
+    if [ "$_numeric" = true ] || [[ "$host" =~ ^169\.254 || "$host" =~ ^(metadata|metadata\.google\.internal|metadata\.goog|instance-data(\.ec2\.internal)?)$ ||
+        "$host" =~ ^fd00:ec2: || "$host" =~ ^::ffff:(a9fe:|169\.254\.) || "$host" =~ ^100\.100\.100\.200$ ]]; then
+        deny_reason "WebFetch to a cloud metadata service ($host) hands out the instance's credentials" metadata-fetch
+    fi
+done
 
 case "$TOOL" in
 Edit | MultiEdit | Write | NotebookEdit) WRITES=true ;;
@@ -337,6 +383,9 @@ DENY_RE="$DENY_RE"'|(^|/)\.local/share/keyrings(/|$)|(^|/)\.password-store(/|$)|
 # ... flatpak apps keep their data, browser profiles included (Chrome, Brave,
 # Edge, LibreWolf, ...), under ~/.var/app; other Firefox forks; GnuPG.
 DENY_RE="$DENY_RE"'|(^|/)\.var/app(/|$)|(^|/)\.(librewolf|waterfox|thunderbird)(/|$)|(^|/)\.gnupg(/|$)'
+# ... the shell and REPL histories (commands typed with tokens in them), and
+# the guard's audit log (the user's, read with `claude-guarded --audit`).
+DENY_RE="$DENY_RE"'|(^|/)\.(python|node_repl|psql|mysql|sqlite|rediscli|irb)_history$|(^|/)\.local/share/fish/fish_history$|(^|/)\.local/state/claude-guard(/|$)'
 
 # Source, test and documentation files named after a secret are code about it
 # (`credentials.ts`); `enc` is an encrypted store (credentials.yml.enc).
@@ -550,10 +599,17 @@ for target in "${READS[@]}"; do
     check_deny_read "$target" && deny_read "$target"
     while IFS= read -r abs_target; do
         check_deny_read "$abs_target" && deny_read "$target"
-        check_deny_read "$(lexical_path "$abs_target")" && deny_read "$target"
+        LEX="$(lexical_path "$abs_target")"
+        check_deny_read "$LEX" && deny_read "$target"
+        host_side "$LEX" && deny_read "$target (the host's side of the toolbox)"
         if command -v realpath >/dev/null 2>&1; then
             REAL="$(realpath -m "$abs_target" 2>/dev/null || true)"
             if [ -n "$REAL" ] && check_deny_read "$REAL"; then deny_read "$target"; fi
+            # A toolbox links /etc/hosts, resolv.conf, host.conf and localtime
+            # to the host's copy: by their /etc name they are no way in.
+            if [ -n "$REAL" ] && host_side "$REAL" && ! [[ "$LEX" =~ ^/etc/[[:alnum:]_.-]+$ && "$REAL" == "/run/host$LEX" ]]; then
+                deny_read "$target (the host's side of the toolbox)"
+            fi
         fi
     done < <(absolute_forms "$target")
 done

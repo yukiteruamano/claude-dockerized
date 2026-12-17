@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=22
+# CLAUDE_GUARD_VERSION=23
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -56,7 +56,10 @@ if [ -r "$HOOK_DIR/hook-path" ]; then
 fi
 export PATH="$TRUSTED_PATH"
 # Nothing injected through settings `env` may reach the tools this hook spawns.
-unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
+# python3 also runs isolated (-I: no user site, no PYTHON* variables, and not
+# the current directory, the project, on sys.path: a planted json.py would run).
+unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
+    PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONSAFEPATH PYTHONUSERBASE
 
 # --- Verdicts and the audit log ---
 # Every refusal and every question goes through one place. The message Claude
@@ -65,7 +68,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 # with the file hook) writes one JSON line per verdict to the audit log and
 # prints the "ask" answer.
 GUARD_HOOK=bash
-GUARD_VERSION=22
+GUARD_VERSION=23
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -114,7 +117,7 @@ extract_command() {
         return 0
     fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import json,sys
+        python3 -I -c 'import json,sys
 try:
     d=json.load(sys.stdin)
     assert isinstance(d,dict)
@@ -234,6 +237,11 @@ CI=-1
 # and `git commit -m "$(cat ~/.netrc)"` are judged in full.
 DAT_PARTS=()
 DAT_FLAT=true # no group, loop, condition or function opened so far
+# The data a top-level command writes to a file (echo/printf words, a cat or
+# tee here-document) and that file: reread_written judges it after all when
+# the same command line runs the file or reads names from it.
+WRITTEN_TO=()
+WRITTEN_TEXT=()
 
 # Usage: sh_load <segment index>: its words into W (no subshell). One `read`
 # splits the entry: string surgery in a loop would be quadratic on long ones.
@@ -241,6 +249,75 @@ sh_load() {
     W=()
     IFS="$US" read -r -d '' -a W <<<"${SEGS[$1]}" || true
     [ "${#W[@]}" -gt 0 ] && [ "${W[-1]}" = $'\n' ] && unset 'W[-1]'
+    return 0
+}
+
+# Tools that run the program named after their own options and positional
+# arguments (R-24): `flock LOCK cmd`, `strace -f -o log cmd`, `chroot DIR
+# cmd`, `taskset -c 0 cmd`, `unshare -r cmd`, `bwrap --ro-bind / / cmd`,
+# `busybox rm -rf x`. Their string forms (`flock LOCK -c 'cmd'`, `screen -X
+# stuff 'cmd'`, `strace -p PID`) run no program here: sh_follow reads the
+# string. Usage: wrapper_skip <wrapper> <its index in W>; WRAP_NEXT is the
+# index of the program it runs; returns 1 when there is none.
+WRAP_RE='^(flock|strace|ltrace|chroot|unshare|taskset|chrt|setpriv|fakeroot|firejail|bwrap|busybox|screen)$'
+WRAP_NEXT=-1
+wrapper_skip() {
+    local kind="$1" n=${#W[@]} i=$(($2 + 1)) w arity
+    WRAP_NEXT=-1
+    while [ "$i" -lt "$n" ]; do
+        w="${W[i]}"
+        if [ "$w" = -- ]; then
+            i=$((i + 1))
+            break
+        fi
+        [[ "$w" == -?* ]] || break
+        [ "$kind" = busybox ] && return 1 # `busybox --list`: no applet
+        arity=0
+        case "$kind:$w" in
+        flock:-c | flock:--command | screen:-X | strace:-p | strace:--attach | ltrace:-p) return 1 ;;
+        flock:-w | flock:--wait | flock:--timeout | flock:-E | flock:--conflict-exit-code) arity=1 ;;
+        strace:--output | strace:--expr | strace:--user | strace:--env | strace:--string-limit | strace:--trace | strace:--signal | strace:--status) arity=1 ;;
+        unshare:-S | unshare:-G | unshare:-R | unshare:-w | unshare:--setuid | unshare:--setgid | unshare:--root | unshare:--wd | \
+            unshare:--map-user | unshare:--map-group | unshare:--map-users | unshare:--map-groups | unshare:--propagation) arity=1 ;;
+        setpriv:--reuid | setpriv:--regid | setpriv:--ruid | setpriv:--euid | setpriv:--rgid | setpriv:--egid | setpriv:--groups | \
+            setpriv:--inh-caps | setpriv:--ambient-caps | setpriv:--bounding-set | setpriv:--securebits | setpriv:--selinux-label | \
+            setpriv:--apparmor-profile | setpriv:--landlock-access | setpriv:--landlock-rule | setpriv:--pdeathsig) arity=1 ;;
+        fakeroot:-l | fakeroot:-s | fakeroot:-i | fakeroot:-b | fakeroot:--lib | fakeroot:--faked) arity=1 ;;
+        screen:-Logfile) arity=1 ;;
+        bwrap:--overlay) arity=3 ;;
+        bwrap:--setenv | bwrap:--bind | bwrap:--bind-try | bwrap:--dev-bind | bwrap:--dev-bind-try | bwrap:--ro-bind | \
+            bwrap:--ro-bind-try | bwrap:--symlink | bwrap:--file | bwrap:--bind-data | bwrap:--ro-bind-data | bwrap:--chmod | \
+            bwrap:--bind-fd | bwrap:--ro-bind-fd) arity=2 ;;
+        bwrap:--uid | bwrap:--gid | bwrap:--hostname | bwrap:--chdir | bwrap:--unsetenv | bwrap:--lock-file | bwrap:--sync-fd | \
+            bwrap:--info-fd | bwrap:--json-status-fd | bwrap:--seccomp | bwrap:--add-seccomp-fd | bwrap:--exec-label | \
+            bwrap:--file-label | bwrap:--block-fd | bwrap:--userns-block-fd | bwrap:--userns | bwrap:--userns2 | bwrap:--pidns | \
+            bwrap:--cap-add | bwrap:--cap-drop | bwrap:--perms | bwrap:--size | bwrap:--remount-ro | bwrap:--proc | bwrap:--dev | \
+            bwrap:--tmpfs | bwrap:--mqueue | bwrap:--dir | bwrap:--args | bwrap:--argv0 | bwrap:--overlay-src | \
+            bwrap:--tmp-overlay | bwrap:--ro-overlay) arity=1 ;;
+        esac
+        # Short options that take a value, also at the end of a cluster
+        # (`strace -fo log`, `screen -dmS name`).
+        case "$kind" in
+        strace) [[ "$w" =~ ^-[A-Za-z]*[oesuEIabOPSXU]$ ]] && arity=1 ;;
+        ltrace) [[ "$w" =~ ^-[A-Za-z]*[oesunAalxw]$ ]] && arity=1 ;;
+        screen) [[ "$w" =~ ^-[A-Za-z]*[SceEhpstT]$ ]] && arity=1 ;;
+        esac
+        i=$((i + 1 + arity))
+    done
+    # The positional argument before the program: the lock, the new root,
+    # the CPU mask, the priority.
+    case "$kind" in
+    flock | chroot | taskset | chrt)
+        [ "$i" -lt "$n" ] || return 1
+        if [ "$kind" = flock ]; then
+            [[ "${W[i]}" =~ ^[0-9]+$ ]] && return 1 # a descriptor: no command
+            [[ "${W[i + 1]:-}" == -c || "${W[i + 1]:-}" == --command ]] && return 1
+        fi
+        i=$((i + 1))
+        ;;
+    esac
+    [ "$i" -lt "$n" ] || return 1
+    WRAP_NEXT="$i"
     return 0
 }
 
@@ -295,6 +372,10 @@ cmd_index() {
             continue
             ;;
         esac
+        if [[ "$base" =~ $WRAP_RE ]] && wrapper_skip "$base" "$i"; then
+            i="$WRAP_NEXT"
+            continue
+        fi
         CI="$i"
         return 0
     done
@@ -367,6 +448,12 @@ jq_filter_index() {
 jq_names_env() {
     [[ "$1" =~ (^|[^[:alnum:]_.\"\'$])(\$ENV|env)($|[^[:alnum:]_.[\"\']) ]]
 }
+# Usage: jq_loads_module <word>: a jq filter that loads a module (`import
+# "x" as $x`, `include "x"`): it reads files, from its own {search: …} or the
+# -L paths, so it is no data.
+jq_loads_module() {
+    [[ "$1" =~ (^|[^[:alnum:]_.])(import|include)[[:space:]]+\" ]]
+}
 
 # Usage: grep_pattern_index: GPI = index in W of a grep-family command's
 # search pattern (grep, rg, ag, ack, git grep) or of a jq-family command's
@@ -394,8 +481,32 @@ grep_pattern_index() {
     else
         case "${W[i]##*/}" in grep | egrep | fgrep | zgrep | rg | ag | ack) ;; *) return 0 ;; esac
     fi
+    # The options that take a value, per tool: grep's -T is a flag, rg's
+    # takes a type; ag's and ack's -g takes the pattern itself (every
+    # positional is then a path, as with -e and -f).
+    local tool="${W[i]##*/}" argopt
+    case "$tool" in
+    grep | egrep | fgrep | zgrep)
+        argopt='^(-[ABCmdD]|--(include|exclude|exclude-dir|max-count|context|after-context|before-context|devices|directories|binary-files|label))$'
+        ;;
+    rg)
+        # (Not -r: `rg -r x auth.json .` stays judged as naming auth.json,
+        # as Pi's guard reads it.)
+        argopt='^(-[ABCmgtTdjME]|--(include|exclude|glob|iglob|type|type-not|type-add|max-count|max-depth|context|after-context|before-context|colou?r|colors|sort|sortr|threads|encoding|replace|max-columns|pre|pre-glob|ignore-file|max-filesize|path-separator|engine))$'
+        ;;
+    ag)
+        argopt='^(-[ABCmG]|--(file-search-regex|ignore|ignore-dir|depth|context|after|before|max-count|path-to-ignore|pager))$'
+        ;;
+    ack)
+        argopt='^(-[ABCm]|--(type|type-set|type-add|ignore-dir|ignore-file|ignore-directory|noignore-directory|context|after-context|before-context|max-count|output|pager))$'
+        ;;
+    *) argopt='^(-[ABCm]|--(context|after-context|before-context|max-count|max-depth|threads))$' ;;
+    esac
+    # (A flag read as an option with a value would make the file after it the
+    # pattern, which is then data: when unsure, a word is not a value.)
     for ((k = i + 1; k < n; k++)); do
         [[ "${W[k]}" =~ ^(-[A-Za-z]*[ef]|--(regexp|file|match|files)(=.*)?)$ ]] && return 0
+        case "$tool" in ag | ack) [[ "${W[k]}" =~ ^-[A-Za-z]*g$ ]] && return 0 ;; esac
     done
     for ((k = i + 1; k < n; k++)); do
         w="${W[k]}"
@@ -409,7 +520,7 @@ grep_pattern_index() {
             continue
             ;;
         esac
-        if [[ "$w" =~ ^(-[ABCmgtTdDjM]|--(include|exclude|exclude-dir|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context|colou?r|sort|threads|encoding))$ ]]; then
+        if [[ "$w" =~ $argopt ]]; then
             k=$((k + 1))
             continue
         fi
@@ -460,9 +571,10 @@ sh_pure_heredoc_text() {
 # blanked in DAT_PARTS. See DATA_TEXT above for what counts and why.
 # Usage: sh_mark_data <piped>
 sh_mark_data() {
-    local piped="$1" i=0 n=${#seg[@]} name k j idx first alone=true IFS=$' \t\n'
+    local piped="$1" i=0 n=${#seg[@]} name k j idx first alone=true tgt="" IFS=$' \t\n'
     local -a data=()
     line_cmd=""
+    line_tgt=""
     # The command word as written: past assignments and redirections, and the
     # keywords that only start a command (which open a compound command).
     while [ "$i" -lt "$n" ]; do
@@ -492,6 +604,24 @@ sh_mark_data() {
     for idx in "${segidx[@]}"; do [ "$idx" = x ] && alone=false; done
     W=("${seg[@]}")
     CI="$i"
+    # The file the command writes (`> f`, `>> f`, tee's first file): what it
+    # writes there is judged after all when the same command runs that file
+    # or reads names from it (reread_written).
+    case "$name" in
+    echo | printf | cat | tee)
+        for ((k = i + 1; k < n; k++)); do
+            case "${seg[k]}" in
+            ">" | ">>")
+                tgt="${seg[k + 1]:-}"
+                k=$((k + 1))
+                ;;
+            "<" | "<<<") k=$((k + 1)) ;;
+            -*) ;;
+            *) [ "$name" = tee ] && [ -z "$tgt" ] && tgt="${seg[k]}" ;;
+            esac
+        done
+        ;;
+    esac
     case "$name" in
     grep | egrep | fgrep | zgrep | rg | ag | ack)
         grep_pattern_index
@@ -501,7 +631,7 @@ sh_mark_data() {
         # (A filter that names the environment is no data: jq_env_segment
         # and the text rules judge it.)
         grep_pattern_index
-        if [ "$GPI" -ge 0 ] && ! jq_names_env "${seg[GPI]}"; then
+        if [ "$GPI" -ge 0 ] && ! jq_names_env "${seg[GPI]}" && ! jq_loads_module "${seg[GPI]}"; then
             case "${seg[GPI]}" in *'`'* | *'$('* | *'${'*) ;; *) data+=("$GPI") ;; esac
         fi
         ;;
@@ -536,6 +666,12 @@ sh_mark_data() {
                 case "${seg[k]}" in *'$'* | *'`'*) continue ;; esac
                 data+=("$k")
             done
+            if [ -n "$tgt" ] && [ "${#data[@]}" -gt 0 ]; then
+                WRITTEN_TO+=("$tgt")
+                j=""
+                for k in "${data[@]}"; do j+="${seg[k]} "; done
+                WRITTEN_TEXT+=("$j")
+            fi
         fi
         ;;
     cat | tee)
@@ -547,6 +683,7 @@ sh_mark_data() {
             # output goes to a file sends none of it there.
             line_cmd="$name"
         fi
+        [ -n "$line_cmd" ] && line_tgt="$tgt"
         ;;
     esac
     for k in "${data[@]}"; do
@@ -643,6 +780,30 @@ sh_follow() {
     fi
     case "$base" in
     eval | watch) sh_scan $((depth + 1)) "${w[*]:ci+1}" 1 ;;
+    tmux | screen)
+        # `tmux new -d 'cmd'`, `tmux send-keys 'cmd' Enter`, `tmux run-shell
+        # 'cmd'`, `screen -X stuff 'cmd'`: a terminal multiplexer runs its
+        # arguments as command lines, so each word that is not an option is
+        # judged as one (a session name or `Enter` judges as nothing).
+        for ((i = ci + 1; i < n; i++)); do
+            case "${w[i]}" in -* | ";" | '\;') ;; *) sh_scan $((depth + 1)) "${w[i]}" 1 ;; esac
+        done
+        ;;
+    flock | script)
+        # `flock LOCK -c 'cmd'`, `script -qc 'cmd' log`: the value of -c.
+        for ((i = ci + 1; i + 1 < n; i++)); do
+            case "${w[i]}" in
+            -c | --command | -[A-Za-z]*c)
+                sh_scan $((depth + 1)) "${w[i + 1]}" 1
+                return 0
+                ;;
+            --command=*)
+                sh_scan $((depth + 1)) "${w[i]#--command=}" 1
+                return 0
+                ;;
+            esac
+        done
+        ;;
     trap)
         # `trap 'cmd' EXIT` runs its first argument as a command line later.
         i=$((ci + 1))
@@ -808,13 +969,15 @@ _sh_flush_segment() {
         sh_record "${1:-0}" "$nest" "${seg[@]}"
         line_nseg=$((line_nseg + 1))
         line_cmd=""
+        line_tgt=""
         [ "$depth" -eq 0 ] && [ "${#mk[@]}" -eq 0 ] && sh_mark_data "${1:-0}"
         line_cmds[line_nseg]="$line_cmd"
+        line_tgts[line_nseg]="$line_tgt"
         # Only a command that can run another command line is followed.
         for w in "${seg[@]}"; do
             case "${w##*/}" in
             bash | rbash | sh | zsh | dash | ksh | ksh93 | mksh | ash | csh | tcsh | fish | nu | pwsh | xonsh | busybox | \
-                eval | watch | trap | source | . | ssh | find | env | -S* | --split-string* | \
+                eval | watch | trap | source | . | ssh | find | env | -S* | --split-string* | tmux | screen | flock | script | \
                 python* | perl | ruby | irb | node | nodejs | deno | bun | bunx | php | lua | luajit | awk | gawk | mawk | nawk | \
                 Rscript | R | sqlite3 | psql | mysql | osascript | '$'*)
                 follow=true
@@ -871,8 +1034,8 @@ sh_scan() {
     local LC_ALL=C
     local tok prev word have in_param skip_word heredoc_next line_shell lt_run consumed restart pre off d k amp group
     local word_quoted in_comment keep_state=false ansi hd_body
-    local dpi=-1 wparts wtaint wflushed w0 h0 seg_fd line_nseg line_cmd hd_data
-    local -a words pending pending_q pending_seg line_cmds mk stk_word cur cur_stack widx
+    local dpi=-1 wparts wtaint wflushed w0 h0 seg_fd line_nseg line_cmd line_tgt hd_data
+    local -a words pending pending_q pending_seg line_cmds line_tgts mk stk_word cur cur_stack widx
     while [ -n "$s" ]; do
         if [ "$keep_state" = true ]; then
             # Read again from a newline the tokens ran past (a comment's quote):
@@ -881,8 +1044,8 @@ sh_scan() {
         else
             prev="" word="" have=false in_param=false skip_word=false heredoc_next=false line_shell=false
             lt_run=0 consumed=0 restart="" amp=false group=0 word_quoted=false in_comment=false
-            words=() pending=() pending_q=() pending_seg=() line_cmds=() mk=() stk_word=() cur=() cur_stack=() widx=()
-            wparts="" wtaint=false wflushed=false seg_fd=false line_nseg=0 line_cmd=""
+            words=() pending=() pending_q=() pending_seg=() line_cmds=() line_tgts=() mk=() stk_word=() cur=() cur_stack=() widx=()
+            wparts="" wtaint=false wflushed=false seg_fd=false line_nseg=0 line_cmd="" line_tgt=""
         fi
         while IFS= read -r -d '' tok; do
             consumed=$((consumed + ${#tok}))
@@ -989,6 +1152,10 @@ sh_scan() {
                                 esac
                             fi
                             [ "$depth" -eq 0 ] && [ "$hd_data" = false ] && DAT_PARTS+=($'\n'"$hd_body")
+                            if [ "$depth" -eq 0 ] && [ "$hd_data" = true ] && [ -n "${line_tgts[${pending_seg[k]:-0}]:-}" ]; then
+                                WRITTEN_TO+=("${line_tgts[${pending_seg[k]:-0}]}")
+                                WRITTEN_TEXT+=("$hd_body")
+                            fi
                             [ -n "$restart" ] || break
                         done
                         [ "$depth" -eq 0 ] && LIT_PARTS+=($'\n') && DAT_PARTS+=($'\n')
@@ -1192,6 +1359,84 @@ remote_flow_ok() {
 }
 
 sh_scan 0 "$NORM"
+
+# What a command writes to a file is data (sh_mark_data), unless the same
+# command line runs that file as a script (`echo 'cat auth.json' > x.sh; sh
+# x.sh`, `cat > x.sh <<'EOF' … EOF` then `./x.sh`) or reads names from it
+# (`echo auth.json > l; xargs cat < l`, `while read f; do …; done < l`, `cat l
+# | xargs cat`). Then the text is judged after all, and a script is followed
+# as a command line of its own.
+reread_name() {
+    REPLY="$1"
+    while [[ "$REPLY" == ./* ]]; do REPLY="${REPLY#./}"; done
+}
+reread_written() {
+    local i k w names runs="$US" feds="$US"
+    for i in "${!SEGS[@]}"; do
+        sh_load "$i"
+        names=false
+        for w in "${W[@]}"; do
+            case "${w##*/}" in xargs | parallel | done | read | while) names=true ;; esac
+        done
+        if [ "$names" = true ]; then
+            for ((k = 0; k < ${#W[@]}; k++)); do
+                case "${W[k]}" in
+                "<" | -a | --arg-file)
+                    reread_name "${W[k + 1]:-}"
+                    feds+="$REPLY$US"
+                    ;;
+                --arg-file=*)
+                    reread_name "${W[k]#--arg-file=}"
+                    feds+="$REPLY$US"
+                    ;;
+                esac
+            done
+        fi
+        # `cat l | xargs cat`: the names of every file this one prints.
+        if [ "${SEG_PIPED[i]}" = 1 ] && [[ "$US${SEGS[i + 1]:-}" =~ $US([^$US]*/)?(xargs|parallel|while|read)$US ]]; then
+            for w in "${W[@]:1}"; do
+                reread_name "$w"
+                feds+="$REPLY$US"
+            done
+        fi
+        cmd_index
+        [ "$CI" -ge 0 ] || continue
+        case "${W[CI]##*/}" in
+        bash | rbash | sh | zsh | dash | ksh | ksh93 | mksh | ash | source | .)
+            for ((k = CI + 1; k < ${#W[@]}; k++)); do
+                w="${W[k]}"
+                [[ "$w" =~ ^-[A-Za-z]*c ]] && break # sh -c: a command line, followed already
+                case "$w" in
+                -*) ;;
+                *)
+                    reread_name "$w"
+                    runs+="$REPLY$US"
+                    break
+                    ;;
+                esac
+            done
+            ;;
+        *)
+            if [[ "${W[CI]}" == */* ]]; then
+                reread_name "${W[CI]}"
+                runs+="$REPLY$US"
+            fi
+            ;;
+        esac
+    done
+    for k in "${!WRITTEN_TO[@]}"; do
+        reread_name "${WRITTEN_TO[k]}"
+        if [[ "$runs" == *"$US$REPLY$US"* ]]; then
+            DAT_PARTS+=($'\n'"${WRITTEN_TEXT[k]}")
+            sh_scan 1 "${WRITTEN_TEXT[k]}" 1
+        elif [[ "$feds" == *"$US$REPLY$US"* ]]; then
+            DAT_PARTS+=($'\n'"${WRITTEN_TEXT[k]}")
+        fi
+    done
+    W=()
+    CI=-1
+}
+[ "${#WRITTEN_TO[@]}" -eq 0 ] || reread_written
 join_parts() {
     local IFS=
     LITERAL="${LIT_PARTS[*]}"
@@ -1314,6 +1559,21 @@ normalize_path_words() {
 NT="$(normalize_path_words "$UNQUOTED")"
 [ "$NT" = "$UNQUOTED" ] || T="$T
 $NT"
+# Brace lists as the shell expands them (Pi's expandBraces, one level):
+# `grep x {a,auth.json}` reads auth.json, `cat id_{rsa,x}` reads id_rsa. The
+# expanded words are added as a line of their own; at most 256 lists.
+if [[ "$UNQUOTED" == *'{'*,*'}'* ]]; then
+    _braces=""
+    while IFS= read -r _bw; do
+        _bpre="${_bw%%\{*}"
+        _brest="${_bw#*\{}"
+        _bsuf="${_brest#*\}}"
+        IFS=, read -r -a _balts <<<"${_brest%%\}*},"
+        for _ba in "${_balts[@]}"; do _braces+=" $_bpre$_ba$_bsuf"; done
+    done < <(printf '%s' "$UNQUOTED" | grep -oE '[^[:space:]{}|;&<>()]*\{[^{}[:space:]]*,[^{}[:space:]]*\}[^[:space:]{}|;&<>()]*' | head -n 256)
+    [ -z "$_braces" ] || T="$T
+$_braces"
+fi
 match() { printf '%s' "$T" | grep -Eq "$1"; }
 
 # Programs refused where they run (any mode): privilege tools, disk and power
@@ -1323,7 +1583,7 @@ match() { printf '%s' "$T" | grep -Eq "$1"; }
 # `--grep=nsenter` and a commit message name a word. Where text is parsed
 # again as code (SH_CODE: `python -c "os.system('reboot')"`), the name as a
 # word of its own counts anywhere. Strict keeps the vendored word rules too.
-PROG_NAMES='sudo|doas|pkexec|run0|su|mkfs(\.[[:alnum:]_]+)?|shutdown|reboot|halt|poweroff|systemd-run|nsenter|flatpak-spawn|host-spawn|distrobox-host-exec|journalctl|coredumpctl|podman-remote'
+PROG_NAMES='sudo|doas|pkexec|run0|su|mkfs(\.[[:alnum:]_]+)?|shutdown|reboot|halt|poweroff|systemd-run|nsenter|flatpak-spawn|host-spawn|distrobox-host-exec|journalctl|coredumpctl|podman-remote|dbus-send|dbus-monitor|gdbus|qdbus|busctl'
 # The command names are matched in judge_segments (one pass over the
 # segments); this is the form for text parsed again as code.
 program_named_in_code() {
@@ -1383,13 +1643,28 @@ match '169\.254\.43518|(^|[^[:alnum:].])169\.16689662([^[:alnum:]]|$)|[fF][dD]00
 # docker escapes (opt-in socket): the host root as a volume (-v /:/x, -v=/:/x,
 # --volume=/:/x, --mount source=/), privileged mode, extra capabilities, host
 # namespaces and disabled confinement
-DOCKER='(^|[^[:alnum:]_])(docker|podman)([^[:alnum:]_]|$)[^|;&]*'
+DOCKER='(^|[^[:alnum:]_])(docker|podman|nerdctl)([^[:alnum:]_]|$)[^|;&]*'
 match "${DOCKER}"'(^|[[:space:]])(-v|--volume)[=[:space:]]*["'"'"']?/[/.]*:' && deny
 match "${DOCKER}--privileged" && deny
 match "${DOCKER}"'--mount[^|;&]*(source|src)[[:space:]]*=[[:space:]]*/[/.]*([[:space:],"'"'"']|$)' && deny
 match "${DOCKER}"'--cap-add([=[:space:]]|$)' && deny
 match "${DOCKER}"'--(pid|userns|ipc|uts|cgroupns)[=[:space:]]+["'"'"']?host' && deny
 match "${DOCKER}"'--security-opt[=[:space:]]+["'"'"']?[^[:space:]]*(unconfined|label[=:]disable)' && deny
+# ... the engine's own socket handed to a container (it starts any other
+# container, privileged included), a host block device, and the rootless
+# user namespace (`podman unshare` runs as root over the container storage).
+match "${DOCKER}"'[[:space:]=:"'"'"'](/var)?/run/(docker|podman/podman|containerd/containerd)\.sock([^[:alnum:]_.-]|$)' && deny
+if match "${DOCKER}"'--device[=[:space:]]'; then
+    while IFS= read -r _dev; do
+        _dev="${_dev#--device}"
+        _dev="${_dev#[=[:space:]]}"
+        _dev="${_dev#[\"\']}"
+        [[ "$_dev" =~ ^/dev/(null|zero|u?random|fuse|net/tun|dri|kvm)([:\"\'[:space:]/]|$) ]] || deny
+    done < <(printf '%s' "$T" | grep -oE -- '--device[=[:space:]]+["'"'"']?[^[:space:]]*')
+fi
+match '(^|[^[:alnum:]_])(podman|buildah)[[:space:]]+([^|;&]*[[:space:]])?unshare([[:space:]]|$)' && deny
+# The rootless container storage: images and every container's files.
+match '\.local/share/containers([/[:space:]"'"'"';|&)]|$)' && deny
 # Host and toolbox installs (T-38): leaving the toolbox for the host session
 # (flatpak-spawn & co. are program rules above), persistence through the
 # user's service manager or cron, and the desktop secret stores.
@@ -1452,6 +1727,17 @@ if match '(^|[/[:space:]"'"'"'=:(@<>])\.npmrc([[:space:]"'"'"'/):;,|&<>]|$)' &&
     deny
 fi
 match '(^|[/[:space:]"'"'"'=:(])\.mcp-auth([/[:space:]"'"'"'=:,;]|$)' && deny
+# jq's modules are JSON or jq files it reads (`import "auth" as $a {search:
+# "~/.claude"}`, `jq -L ~/.claude 'import "auth" as $a; $a'`): a search path
+# out of the project names a store of credentials by another name.
+JQ_OUT='["'"'"']?(~|\$HOME|\$\{HOME|/|\.\./)'
+match '(^|[^[:alnum:]_.-])(jq|gojq|jaq)([[:space:]][^|;&]*)?(import|include)[[:space:]]+"[^"]*"[^|&]*search[[:space:]"'"'"']*:[[:space:]]*\[?[[:space:]]*'"$JQ_OUT" && deny
+match '(^|[^[:alnum:]_.-])(jq|gojq|jaq)[[:space:]]([^|;&]*[[:space:]])?(-L[[:space:]]*|--library-path[=[:space:]]+)'"$JQ_OUT"'[^|&]*(import|include)[[:space:]]+"' && deny
+# The guard's audit log is the user's, for tuning (T-15): read, it shows the
+# session which rule stopped what. Writes are refused with the protected
+# paths below; the user reads it with `claude-guarded --audit`.
+match '\.local/state/claude-guard([/[:space:]"'"'"';|&)<>]|$)' &&
+    deny_reason "the guard's audit log is the user's; they read it with 'claude-guarded --audit'" audit-log
 match '(^|[/[:space:]"'"'"'=:(])\.gitconfig([[:space:]"'"'"'/):;,]|$)' && deny
 match '(^|[/[:space:]"'"'"'=:(])id_(rsa|dsa|ecdsa|ed25519|ed25519_sk|ecdsa_sk|eddsa)([[:space:]"'"'"'/):;,:\-]|$)' && deny
 # leak verb + secret token (.pem/.key/key-like/bare *key)
@@ -1466,16 +1752,19 @@ P="$(printf '%s' "$T" | sed -E 's#[^[:space:]"'"'"'|;&<>]*(\.pub|public-keys\.d[
 pmatch() { printf '%s' "$P" | grep -Eq "$1"; }
 pmatchi() { printf '%s' "$P" | grep -Eiq "$1"; }
 pmatchi "${LEAKW}[^|;&]*\.(p12|pfx|jks)([^[:alnum:]_.]|$)" && deny
-pmatch "${LEAKW}[^|;&]*(\.(bash|zsh)_history|\.claude\.json)([^[:alnum:]_.]|$)" && deny
+pmatch "${LEAKW}[^|;&]*(\.(bash|zsh|python|node_repl|psql|mysql|sqlite|rediscli|irb)_history|fish_history|\.claude\.json)([^[:alnum:]_.]|$)" && deny
 # Key files (*.pem, *.key), key-like names (deploy_key, id_rsa, apikey) and
 # `credentials` printed or copied: judged word by word (secret_name_leak,
 # below), so `grep -rn primary_key db/`, `sort --key=2`, `cat src/api_key.ts`
 # and `ls src/credentials` only share a word with one.
 # Whole credential directories (T-10, T-38): a glob, a recursive copy or a
-# grep -r over ~/.ssh (its public files aside), ~/.gnupg or flatpak app data
-# (browser profiles, app keyrings) reads every key in them; so does copying
-# a Claude Code config dir (.credentials.json) wholesale.
-PS="$(printf '%s' "$P" | sed -E 's#[^[:space:]"'"'"'|;&<>]*\.ssh/(known_hosts2?|config|allowed_signers)([[:space:]"'"'"'|;&<>]|$)#\2#g')"
+# grep -r over ~/.ssh, ~/.gnupg or flatpak app data (browser profiles, app
+# keyrings) reads every key in them; so does copying a Claude Code config dir
+# (.credentials.json) wholesale. Any file of ~/.ssh but the public keys (P
+# drops *.pub and authorized_keys): `config` and `known_hosts` map the hosts,
+# users and jump hosts the user reaches, and git and ssh read them on their own
+# (Pi guard 22; the file hook already refuses them).
+PS="$P"
 printf '%s' "$PS" | grep -Eq "${LEAKW}[^|;&]*(\.ssh|\.gnupg|\.var/app)([/[:space:]\"'|;&*]|\$)" && deny
 # ... and the cloud and cluster credential stores, whole or any file in them
 # (`rsync -a ~/.aws host:`, `tar czf k.tgz ~/.kube`, `cp -r ~/.config/gh x`).
@@ -1596,12 +1885,34 @@ PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|
 # rootless container storage, whose layers
 # hold the toolbox's /etc (a session could rewrite its managed policy there).
 PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login|bash_logout|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|xsessionrc)([^[:alnum:]_.-]|$)|\.config/(autostart|systemd|environment\.d|fish|bash)([/[:space:]'"'"']|$)|\.ssh/(authorized_keys|rc|config)([^[:alnum:]_.-]|$)|\.local/share/(claude|containers|applications|systemd)([/[:space:]'"'"']|$)|/etc/claude-code([/[:space:]'"'"']|$)|/opt/claude-guard([/[:space:]'"'"']|$)'
+# ... and the guard dir wherever `install.sh --prefix` put it (R-14).
+case "$HOOK_DIR" in
+/opt/claude-guard) ;;
+/?*) PROTECTED="$PROTECTED|$(printf '%s' "$HOOK_DIR" | sed 's/[][\.*^$+?(){}|]/\\&/g')([/[:space:]'\"]|\$)" ;;
+esac
 # ... the drop-in dirs a shell startup file sources (~/.bashrc.d, Fedora's
-# default), KDE's login scripts, the XDG global git config, the editor's init,
+# default), KDE's login scripts, the XDG global git config and hooks dir
+# (`core.hooksPath` often points there), the editor's init,
 # PAM's environment, and the bin dirs ahead of /usr/bin on PATH (~/bin,
 # ~/.cargo/bin, ~/.bun/bin, ~/.golang/bin, ~/go/bin).
-HOME_SPELL='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^[:space:]"'"'"'/]+(/toolboxes/[^[:space:]"'"'"'/]+)?)'
-PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:space:]'"'"']|$)|\.config/plasma-workspace/(env|shutdown)([/[:space:]'"'"']|$)|\.config/git/(config|attributes)([^[:alnum:]_.-]|$)|\.config/(nvim|vim)([/[:space:]'"'"']|$)|\.pam_environment([^[:alnum:]_.-]|$)|\.(cargo|bun|golang)/bin([/[:space:]'"'"']|$)|'"$HOME_SPELL"'/(go/)?bin([/[:space:]'"'"']|$)'
+# A home written out in full is any of the usual layouts (`/home/u`,
+# `/var/home/u`, a toolbox's `/var/home/u/toolboxes/n`) or, wherever it lives,
+# one of the homes install.sh recorded in ./homes and this hook's $HOME (R-12:
+# a toolbox home under `~/.local/share/…` or a host home under `/srv`).
+HOME_EXACT=""
+while IFS= read -r _home || [ -n "$_home" ]; do
+    case "$_home" in
+    /?*)
+        _home="$(printf '%s' "${_home%/}" | sed 's/[][\.*^$+?(){}|]/\\&/g')"
+        HOME_EXACT="$HOME_EXACT|$_home"
+        ;;
+    esac
+done < <(
+    printf '%s\n' "${HOME:-}"
+    cat "$HOOK_DIR/homes" 2>/dev/null
+)
+HOME_SPELL='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^[:space:]"'"'"'/]+(/toolboxes/[^[:space:]"'"'"'/]+)?'"$HOME_EXACT"')'
+PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:space:]'"'"']|$)|\.config/plasma-workspace/(env|shutdown)([/[:space:]'"'"']|$)|\.config/git/(config|attributes|hooks)([^[:alnum:]_.-]|$)|\.config/(nvim|vim)([/[:space:]'"'"']|$)|\.pam_environment([^[:alnum:]_.-]|$)|\.(cargo|bun|golang)/bin([/[:space:]'"'"']|$)|'"$HOME_SPELL"'/(go/)?bin([/[:space:]'"'"']|$)'
 # ... what every later session of this user loads from ~/.claude, as the file
 # hook and the sandbox already refuse (T-03, T-05): the user's CLAUDE.md,
 # commands, agents, hooks, rules, output styles, workflows, plugins and key
@@ -1964,7 +2275,7 @@ fi
 # `docker run -v $HOME:/h`, `-v ~/.ssh:/root/.ssh`, `--mount
 # source=~/.aws,…`, /run/host and /run/user. A project directory, a cache
 # (`-v ~/.cache/pip:/root/.cache/pip`) or another checkout stay ordinary.
-DOCKER_HOME='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^/:,[:space:]"'"'"']+|/root)'
+DOCKER_HOME='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^/:,[:space:]"'"'"']+(/toolboxes/[^/:,[:space:]"'"'"']+)?|/root'"$HOME_EXACT"')'
 DOCKER_CRED='\.(ssh|aws|gnupg|kube|docker|azure|oci|password-store|mozilla|mcp-auth|claude|local/share/keyrings|config/(gh|gcloud|claude-guard|op|doppler))(/[^:,[:space:]"'"'"']*)?|\.(netrc|git-credentials|npmrc|pypirc|pgpass|claude\.json|config)/?'
 DOCKER_SRC="(${DOCKER_HOME}/?|${DOCKER_HOME}/(${DOCKER_CRED})|/run/(host|user)(/[^:,[:space:]\"']*)?|/etc/(shadow|gshadow|sudoers|ssh)(/[^:,[:space:]\"']*)?)"
 match "${DOCKER}"'(^|[[:space:]])(-v|--volume)[=[:space:]]*["'"'"']?'"${DOCKER_SRC}"'["'"'"']?:' &&
@@ -2512,12 +2823,41 @@ container_prune_segment() {
 # upload. Usage: exfil_segment <segment index>: EXFIL = the reason, or "".
 EXFIL=""
 UPLOAD_LOCAL=false # a curl or wget command was seen to address this machine only
+# Inline code that sends a request body (`requests.post`, `fetch(…, {method:
+# 'POST'})`, `urlopen(…, data=…)`, PHP's CURLOPT_POSTFIELDS, Perl's
+# HTTP::Request POST) to a URL that is not this machine.
+CODE_SEND_RE='(method["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"'](POST|PUT|PATCH|post|put|patch)["'"'"']|(requests|httpx|axios|session|client|ua|http)[[:space:]]*(\.|->)[[:space:]]*(post|put|patch)[[:space:]]*\(|urlopen[[:space:]]*\([^)]*data[[:space:]]*=|Request[[:space:]]*\([^)]*data[[:space:]]*=|CURLOPT_(POSTFIELDS|UPLOAD|PUT)|HTTP::Request(->new)?[[:space:]]*\(?[[:space:]]*["'"'"']?(POST|PUT)|Net::HTTP::(Post|Put)|fetch[[:space:]]*\([^)]*body[[:space:]]*:)'
+CODE_URL_RE='https?://([^/@"'"'"'[:space:]]*@)?([^/:"'"'"'[:space:]]+)'
 exfil_segment() {
     local i="$1" name="${W[CI]##*/}" k w last="" upload=false expands=false remote=false url=false
-    local skip=false opaque=false
+    local skip=false opaque=false code host
     EXFIL=""
     case "$name" in
-    curl | wget)
+    python* | node | nodejs | deno | bun | perl | ruby | php)
+        code="${W[*]:CI+1}"
+        if [[ "$code" =~ $CODE_SEND_RE ]] && [[ "$code" =~ $CODE_URL_RE ]]; then
+            host="${BASH_REMATCH[2]}"
+            case "$host" in
+            localhost | 127.* | 0.0.0.0 | "[::1]") ;;
+            *) EXFIL="$name code sends a request body to a remote host" ;;
+            esac
+        fi
+        ;;
+    wcurl)
+        # wcurl only downloads, unless it hands curl options that send.
+        for ((k = CI + 1; k < ${#W[@]}; k++)); do
+            w="${W[k]}"
+            [ "$w" = --curl-options ] && w="--curl-options=${W[k + 1]:-}"
+            if [[ "$w" == --curl-options=* && "${w#--curl-options=}" =~ (^|[[:space:]])(-[A-Za-z0-9]*[dFT]|--data|--json|--form|--upload-file) ]]; then
+                EXFIL="wcurl hands curl options that send data to a remote host"
+            fi
+        done
+        ;;
+    svn)
+        operands $((CI + 1))
+        case "${OPS[0]:-}" in commit | ci | import) EXFIL="svn ${OPS[0]} sends local files to a remote repository" ;; esac
+        ;;
+    curl | wget | wget2)
         for ((k = CI + 1; k < ${#W[@]}; k++)); do
             w="${W[k]}"
             # The value of an option that sends nothing (-o "$out", -H "$h").
@@ -2602,19 +2942,6 @@ exfil_segment() {
     esac
     return 0
 }
-# A download piped into a shell runs whatever the server sends (`curl … |
-# sh`, `wget -O- … | bash`). Usage: pipe_to_shell <segment index>
-pipe_to_shell() {
-    local i="$1" name="${W[CI]##*/}" next
-    [ "${SEG_PIPED[i]}" = 1 ] || return 1
-    case "$name" in curl | wget) ;; *) return 1 ;; esac
-    [ $((i + 1)) -lt "${#SEGS[@]}" ] || return 1
-    next="${SEGS[i + 1]%%"$US"*}"
-    # (through sudo, env and other wrappers the shell is still a later word)
-    [[ "${SEGS[i + 1]}" =~ (^|$US)([^$US]*/)?(r?bash|sh|zsh|dash|ksh|fish)($US) ]] || return 1
-    [[ "${next##*/}" =~ ^(r?bash|sh|zsh|dash|ksh|fish|env|command|exec|nohup|time|nice)$ ]]
-}
-
 # --- Destructive actions (asked about; refused in strict) ---
 # Legitimate now and then, but they cost the user their work when they are a
 # mistake: deleting the home, the project, a parent of either or what lies
@@ -2666,6 +2993,10 @@ target_kind() {
     p="${p//\$\{HOME\}/\$HOME}"
     p="${p//\$\{PWD\}/\$PWD}"
     case "$p" in "*" | ".*") p="." ;; esac
+    # `~user` is a home too (R-11; Pi's normalizePathWords reads it as `~`),
+    # and so is `${HOME:-x}`, `${HOME%/}`.
+    [[ "$p" =~ ^~[a-z_][[:alnum:]_.-]*(/.*)?$ ]] && p="~${BASH_REMATCH[1]}"
+    [[ "$p" =~ ^\$\{HOME[^}]*\}(.*)$ ]] && p="\$HOME${BASH_REMATCH[1]}"
     # shellcheck disable=SC2088,SC2016 # literal ~ and $HOME spellings
     case "$p" in
     "~" | "~/"*) p="${HOME%/}${p#\~}" ;;
@@ -2705,6 +3036,14 @@ target_kind() {
         fi
     done
     inside "$p" "$DESTR_PROJECT" && return 0
+    # What lies in a home is the user's, even in a home under /tmp (a test
+    # home, a throwaway account): no scratch dir.
+    for h in "${DESTR_HOMES[@]}"; do
+        if inside "$p" "$h"; then
+            TK=outside
+            return 0
+        fi
+    done
     for h in "${DESTR_SCRATCH[@]}"; do inside "$p" "$h" && return 0; done
     TK=outside
 }
@@ -2729,6 +3068,26 @@ operands() {
         *) OPS+=("${W[k]}") ;;
         esac
     done
+}
+# Usage: ln_into_claude_home: the ln in W creates its link inside ~/.claude
+# (its last operand, or the directory of -t/--target-directory).
+ln_into_claude_home() {
+    local k dest=""
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        case "${W[k]}" in
+        -t | --target-directory) dest="${W[k + 1]:-}" ;;
+        --target-directory=*) dest="${W[k]#--target-directory=}" ;;
+        -[!-]*t) dest="${W[k + 1]:-}" ;;
+        esac
+    done
+    if [ -z "$dest" ]; then
+        operands $((CI + 1))
+        # (One operand: the link is made in the current directory.)
+        [ "${#OPS[@]}" -ge 2 ] || return 1
+        dest="${OPS[${#OPS[@]} - 1]}"
+    fi
+    dest="$(normalize_path_words "$dest")"
+    [[ "$dest" =~ ^$HOME_SPELL/+\.claude(/|$) ]]
 }
 # Usage: has_flag <short letters ERE> <long>: an option of W's command.
 has_flag() {
@@ -2820,6 +3179,8 @@ home_search_segment() {
     done
     for w in "${roots[@]}"; do
         p="${w//\$\{HOME\}/\$HOME}"
+        [[ "$p" =~ ^~[a-z_][[:alnum:]_.-]*(/.*)?$ ]] && p="~${BASH_REMATCH[1]}"
+        [[ "$p" =~ ^\$\{HOME[^}]*\}(.*)$ ]] && p="\$HOME${BASH_REMATCH[1]}"
         # shellcheck disable=SC2088,SC2016 # literal ~ and $HOME spellings
         case "$p" in
         "~" | "~/"*) p="${HOME%/}${p#\~}" ;;
@@ -3014,6 +3375,17 @@ judge_segments() {
         case "$name" in
         sudo | doas | pkexec | run0 | su | mkfs | mkfs.* | shutdown | reboot | halt | poweroff | systemd-run | nsenter | \
             flatpak-spawn | host-spawn | distrobox-host-exec | journalctl | coredumpctl | podman-remote) deny ;;
+        # The D-Bus clients: the session bus reaches the host session (portals,
+        # Flatpak's HostCommand, the secret services), the system bus the
+        # host's services (Pi guard 22 refuses them all).
+        dbus-send | dbus-monitor | gdbus | qdbus | busctl) deny ;;
+        # A link planted in ~/.claude (`ln -s .. ~/.claude/projects/up`):
+        # the file tools write auto memory under it, and a link sends those
+        # writes, or what a later session loads, anywhere.
+        ln)
+            ln_into_claude_home &&
+                deny_reason "this plants a link inside ~/.claude, which the file tools write through and later sessions load from" claude-home-link
+            ;;
         dd) dd_segment && deny ;;
         env | printenv | set | export | declare | typeset) env_dump_segment && deny ;;
         echo | printf | print)
