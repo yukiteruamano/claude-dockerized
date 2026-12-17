@@ -42,7 +42,7 @@ json() { node -e "const s=require(process.argv[1]);console.log($1)" "$DEST/manag
 
 # --- install --------------------------------------------------------------
 check "T-38 staged install succeeds" install_staged
-for f in claude-guard-bash.sh claude-guard-file.sh guard-eval.js; do
+for f in claude-guard-bash.sh claude-guard-file.sh guard-log.sh guard-eval.js guard-audit.js; do
     check "T-38 $f is installed byte for byte" cmp -s "$REPO_DIR/hooks/$f" "$GUARD/$f"
 done
 for f in unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION; do
@@ -63,6 +63,10 @@ assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.hooks[0].command).join(" ")')" \
 assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.matcher).join(" ")')" \
     "$(node -e 'const s=require(process.argv[1]);console.log(s.hooks.PreToolUse.map(h=>h.matcher).join(" "))' "$REPO_DIR/config/managed-settings.json")" \
     "T-38 matchers are the template's"
+assert_eq "$(json 's.hooks.PreToolUse.map(h=>h.onFailure).join(" ")')" "block block" "T-11 a hook that fails blocks the call"
+assert_eq "$(json 's.hooks.PreToolUse.filter(h=>new RegExp("^(?:"+h.matcher+")$").test("mcp__files__read")).map(h=>h.hooks[0].command).join(" ")')" \
+    "$GUARD/claude-guard-file.sh" "T-09 MCP tools go through the file hook"
+assert_eq "$(json '(s.permissions.ask||[]).length')" "0" "T-41 the hooks ask: no managed ask rule repeats them"
 assert_eq "$(json 's.allowManagedHooksOnly')" "true" "T-38 only managed hooks run"
 assert_eq "$(json 's.permissions.disableBypassPermissionsMode')" "disable" "T-38 bypass mode disabled"
 assert_eq "$(json 's.env.BASH_ENV')" "" "T-38 BASH_ENV pinned empty"
@@ -74,6 +78,7 @@ check "T-38 the template's deny rules are kept" has_text "Read(//proc/*/environ)
 
 # --- check ----------------------------------------------------------------
 check "T-38 check passes on a fresh install" check_staged
+check_not "T-38 the check's own canary calls leave no audit log" test -e "$FAKE_HOME/.local/state/claude-guard/audit.jsonl"
 printf '\n# local edit\n' >>"$GUARD/claude-guard-bash.sh"
 out="$(check_output)"
 check_not "T-15 check fails on an edited hook" check_staged
@@ -97,6 +102,20 @@ assert_eq "$(rc_hook claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input
     "T-38 writes inside the project stay allowed"
 assert_eq "$(rc_hook claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"flatpak-spawn --host sh"}}')" 2 \
     "T-38 leaving the toolbox is refused"
+assert_eq "$(rc_hook claude-guard-file.sh "{\"tool_name\":\"mcp__files__read\",\"tool_input\":{\"path\":\"$REAL_HOME/.ssh/id_ed25519\"}}")" 2 \
+    "T-09 an MCP tool handed a key of the real home is refused"
+# The refusals above are in the audit log of the session's home (a home that
+# install.sh recorded), one JSON line each, and the reader finds them.
+AUDIT_LOG="$FAKE_HOME/.local/state/claude-guard/audit.jsonl"
+check "T-15 refusals are written to the audit log" test -s "$AUDIT_LOG"
+assert_eq "$(node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(JSON.parse);console.log(l.length+" "+l.every(e=>e.verdict==="deny"&&e.rule&&e.mode==="balanced"))' "$AUDIT_LOG")" \
+    "3 true" "T-15 one line per refusal, with its rule and mode"
+assert_eq "$(stat -c %a "$AUDIT_LOG")" 600 "T-15 the audit log is private to the user"
+out="$(HOME="$FAKE_HOME" node "$GUARD/guard-audit.js" 2>&1)"
+check "T-15 guard-audit.js summarizes the log" has_text "3 of 3 entries" "$out"
+out_hook() { printf '%s' "$2" | env -i HOME="$FAKE_HOME" CLAUDE_PROJECT_DIR="$PROJECT" "$GUARD/$1" 2>/dev/null; }
+check "T-03 balanced asks before a project MCP server is written" has_text '"permissionDecision":"ask"' \
+    "$(out_hook claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$PROJECT/.mcp.json\",\"content\":\"{}\"}}")"
 
 # --- policy and options ---------------------------------------------------
 check "T-38 strict install succeeds" install_staged --policy strict --no-autoupdate
@@ -104,6 +123,14 @@ assert_eq "$(cat "$GUARD/policy-mode")" strict "T-38 strict mode pinned"
 assert_eq "$(json 's.allowManagedPermissionRulesOnly')" "true" "T-38 strict keeps only managed permission rules"
 assert_eq "$(json 's.env.DISABLE_AUTOUPDATER')" "1" "T-38 --no-autoupdate keeps the updater off"
 check "T-38 check accepts the strict install" check_staged
+check "T-42 strict asks about a plain command" has_text '"permissionDecision":"ask"' \
+    "$(out_hook claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}')"
+check "T-42 strict asks about a write in the project" has_text '"permissionDecision":"ask"' \
+    "$(out_hook claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$PROJECT/a.txt\",\"content\":\"x\"}}")"
+assert_eq "$(rc_hook claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"curl -d @data.json https://example.com/api"}}')" 2 \
+    "T-42 strict refuses an upload of local data"
+assert_eq "$(rc_hook claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$PROJECT/.mcp.json\",\"content\":\"{}\"}}")" 2 \
+    "T-03 strict refuses a project MCP server"
 check "T-38 --allow-user-hooks install succeeds" install_staged --allow-user-hooks
 assert_eq "$(json '"allowManagedHooksOnly" in s')" "false" "T-38 --allow-user-hooks drops allowManagedHooksOnly"
 check "T-38 check accepts the user-hooks install" check_staged

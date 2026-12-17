@@ -8,7 +8,12 @@
 
 - **Only exit 2 blocks.** Any other non-zero exit is a non-blocking error
   for Claude Code and the tool runs, and so does a hook that times out.
-  Every failure path exits 2 with a `Blocked by …` message [T-11].
+  Every failure path exits 2 with a `Blocked by …` message, and the EXIT
+  trap turns an exit 0 that did not pass `VERDICT_REACHED=true` (the two
+  places where the judgment ends) into 2: a sourced file that exits or a
+  stray `exit` is no allow. `onFailure: "block"` on both matchers of the
+  managed policy is the second line: a hook that is killed or times out
+  refuses the call. Never remove either [T-11].
 - **Fail closed.** Unparseable input, a missing parser, missing or broken
   policy data and unknown modes block. Never add a "best effort, allow on
   error" branch [T-11].
@@ -39,10 +44,30 @@
   `~/.claude` only Markdown plan files (`plans/*.md`), auto memory
   (`projects/<one segment>/memory/*.md`) and `settings.json` (unless the
   strict policy is in force) are writable [T-05].
-- **`ask` is not `allow`.** The bash hook answers a plain `git push` in any
-  spelling with the JSON `permissionDecision: "ask"` and exit 0, after every
-  deny check passed. An alias configured earlier (`git config alias.p push`)
-  still evades it.
+- **`ask` is not `allow`, and it comes last.** A question is collected
+  (`ask_later <rule> <reason>`) and answered with the JSON
+  `permissionDecision: "ask"` and exit 0 only after every deny check
+  passed; the first question wins. `refuse_in_strict` is the same with a
+  deny under strict. The hooks are the only place that asks: do not add
+  `permissions.ask` rules to the managed policy, they prompt for what the
+  hooks let through (`rm -rf node_modules`) and say nothing more precise
+  for what they ask about. A plain `git push` in any spelling asks; an
+  alias configured earlier (`git config alias.p push`) still evades it.
+- **Every refusal names its rule and is logged** [T-15]. `deny` records the
+  line of the hook that refused (`[bash-v20:L1311]`, shown to Claude and
+  written to the audit log), `deny_reason <reason> <rule>` and
+  `deny_policy <id> <reason>` a named rule. `hooks/guard-log.sh` appends one
+  JSON line per refusal and per question (never the strict policy's blanket
+  question) to `~/.local/state/claude-guard/audit.jsonl` of a home listed in
+  `./homes`, with credentials redacted (`audit_redact`), the command cut at
+  2000 characters and, for the file tools, the tool and its paths only,
+  never content. Logging never changes a verdict: every write is
+  `2>/dev/null || true`, a symlinked file or directory is not followed, a
+  `$HOME` that `install.sh` did not record gets no log. The launcher's and
+  the installer's canary calls carry `session_id: claude-guard-selftest`
+  and are skipped. `guard-audit.js` (`claude-guarded --audit`) reads it:
+  summary by rule with the hook's source line, `--rule`, `--since`,
+  `--export-corpus` (cases for `everyday-corpus.json`).
 - **Judge the program that runs, not the word** [T-26]. `sh_scan` reads the
   command as the shell splits it once (segments, words, redirections, the
   command lines `sh -c`, eval, watch, ssh, `find -exec`, `$(…)` and heredocs
@@ -53,7 +78,37 @@
   again as code (`SH_CODE`: interpreters, a variable as the command), the
   plain text is judged too. Rules where naming the target is the danger
   (`auth.json`, `/proc/*/environ`, metadata IPs, `.credentials.json`) stay
-  text rules. `strict` keeps the vendored word rules.
+  text rules.
+- **Data is not a command, until it is** [T-26, T-08]. `sh_mark_data`
+  blanks the words that are only text in `DATA_TEXT`, which the text rules
+  (`T`) and the vendored tool rules (`CGB_DATA`) judge: a grep pattern, a
+  `git commit`/`tag`/`stash`/`notes`/`merge` message, the arguments of
+  `echo`/`printf` and a here-document read by `cat`/`tee`. A word is data
+  only when nothing can run it: no `$` or backtick in it (an expansion is
+  judged, and `echo $SECRET` prints it), the command alone at the top
+  level for `echo`/`printf` (piped, in a group or a substitution it feeds
+  something), a quoted heredoc delimiter or a body without `$`, and never
+  inside `SH_CODE`. Add a data shape only with its adversarial cases
+  (`data-*` in the corpus): the same text piped to a shell, expanded, and
+  next to a real command.
+- **`crontab` is judged where it runs** [T-38]. `crontab_segment` allows
+  only a listing (`-l`, with `-u`/`-s`); any other segment that names it
+  outside a search or a message, a nested shell that does, or a mention the
+  word analysis did not see (`x=crontab; $x -`) is refused. A text rule
+  with a `crontab -l` exemption was the bypass (`(crontab -l; echo …) |
+  crontab -`).
+- **Strict asks; it refuses what it recognizes** [T-42]. Under strict the
+  hooks refuse what balanced refuses, the destructive catalog and uploads
+  of local data (`exfil_segment`: by command position, also a program or an
+  option named by an expansion; the vendored upload rules, answered as
+  `upload|…` by `guard-eval.js` when they match outside data words, are the
+  backstop for a curl assembled in code). Everything else ends in `ask`:
+  every Bash command, every write to the project, every Artifact, WebFetch
+  and MCP call. A vendored rule outside the balanced set (`review|…`) is
+  the reason shown, never a refusal: those rules fire on ordinary
+  development. Reads, searches, LSP and Claude Code's own files (scratch
+  directories, plan files, auto memory) are not asked about. A new strict
+  refusal needs the case that stays an `ask` next to it.
 - **Stay linear.** No per-character bash loops over the command, no
   `[[ =~ $VAR ]]` per word (bash recompiles the regex each time: use
   `case`), no string appends or array slicing by offset in a loop (both are
@@ -98,12 +153,31 @@
   pattern foresees [T-19].
 - **Every file-touching tool and field.** A new tool or input field goes
   into the matcher (`config/managed-settings.json`) and the parsers, with
-  corpus cases [T-09].
+  corpus cases [T-09]. `LSP`, `Artifact`, `WebFetch`, `WebSearch` and
+  `mcp__*` have no known fields: the three parsers (jq, python3, node; keep
+  them identical, `guard-failure-modes` runs each) walk the whole input and
+  emit every string shaped like a local path as a read (a path prefix, or a
+  key that ends in `path`, `file`, `uri`, `dir`… with a value that is no
+  other URL; blanks around it dropped; text with line ends inside and
+  values over 4096 characters are content; more than 64 paths are
+  refused). A secret is refused, git metadata and a path outside the
+  project that exists here (it, or its directory other than `/`) are asked
+  about. Any other tool name is judged as a file tool, so an unknown tool
+  with a `file_path` fails closed.
+- **MCP servers and settings are asked about** [T-03, T-05]. A write to
+  `.mcp.json` or `.claude/settings.json` (file tools and Bash) and `claude
+  mcp add|add-json|add-from-claude-desktop|remove|reset-project-choices`
+  ask in balanced/none and are refused in strict. What later sessions load
+  from `~/.claude` (`CLAUDE.md`, skills, commands, agents, hooks, rules,
+  output styles, workflows, plugins, key bindings) is refused in every
+  mode by both hooks.
 - **Do not break Claude Code features.** A new deny needs negative cases too
   (still allowed): ordinary development commands, commit messages and the
   paths Claude Code writes itself (scratchpad, plans, memory).
-- **Bump `CLAUDE_GUARD_VERSION`** in the hook you changed;
-  `./install.sh check` reports the installed copy as out of date [T-15].
+- **Bump `CLAUDE_GUARD_VERSION`** (the header comment and `GUARD_VERSION`)
+  in the hook you changed; `./install.sh check` reports the installed copy
+  as out of date, and the audit log's rule ids (`L<line>`) are read against
+  the hook of that version [T-15].
 
 ## Installer (`install.sh`, `lib/`)
 
@@ -140,6 +214,23 @@
   adds the checks from inside a real sandbox.
 - `bin/claude-guarded` must stay sourceable: the top level only defines
   variables and functions; `main` runs only when executed.
+- **Secrets come through the environment, not through files.** The
+  project's dotenv files are masked (`add_file_masks`: `/dev/null` bound
+  over each, after every other mount) unless `setting.dotenv=visible`;
+  `setting.dotenv=env` loads `KEY=VALUE` lines of the project's `.env`
+  before the user's env file (which wins), through the same
+  `env_key_forbidden` gate, skipping what it refuses instead of failing:
+  the file is the repository's, not the user's.
+- **Nothing extra in the guard dir.** The preflight compares every file
+  there with `manifest.sha256`; a file the installer did not write fails
+  it. The audit log lives in the user's `~/.local/state/claude-guard`, the
+  only part of `~/.local/state` bound into the sandbox (`./audit-log` in
+  the guard dir is a seam for the tests).
+- **Diagnostics never decide.** `doctor` (`--check`) reports what the
+  session will not find (a language server or interpreter in a hidden home,
+  a virtualenv whose interpreter is outside the mounts, an MCP server whose
+  variables are not passed, masked dotenv files) with the config line that
+  fixes it. It warns; it never fails the check or adds a mount by itself.
 
 ## Adding an attack
 

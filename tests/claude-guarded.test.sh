@@ -536,7 +536,7 @@ out="$(out_l --check)"
 check "T-40 a missing mount does not stop the launch" has_text "preflight passed" "$out"
 check "T-40 a missing mount.ro is reported" has_text "mount.ro '~/no-such-dir' does not exist" "$out"
 check "T-40 a missing mount.rw is reported" has_text "mount.rw '~/no-such-rw' does not exist" "$out"
-check "T-40 a missing hide is reported" has_text "hide '~/no-such-hide' is not a directory" "$out"
+check "T-40 a missing hide is reported" has_text "hide '~/no-such-hide' does not exist" "$out"
 # A toolchain home that does not exist yet is fine; a startup-file name is not.
 set_config "mount.tool=~/.notyet"
 assert_eq "$(rc_l --check)" 0 "T-40 a toolchain home that does not exist yet is accepted"
@@ -575,6 +575,108 @@ check "T-40 install.sh --help prints no code" lacks_text "REPO_ROOT=" "$out"
 printf 'line one\nthe reason\n' >"$TMP/fail.log"
 slp="$(bash -c "$(sed -n '/^show_log_problems() {/,/^}/p' "$INSTALLER")"'; show_log_problems ERROR "$1" 2>&1' _ "$TMP/fail.log")"
 check "T-40 install.sh shows the log's tail when nothing matches" has_text "    the reason" "$slp"
+
+# --- dotenv files, file hides, the audit log and the diagnostics -------------------------------
+# The project's dotenv files read as empty in the session (setting.dotenv):
+# what it needs from them comes through the environment.
+mkdir -p "$PROJ/app" "$PROJ/node_modules/pkg"
+printf '%s\n' 'API_TOKEN=from-dotenv' 'export QUOTED_DOT="a b"' 'PATH=/evil' 'not a line' >"$PROJ/.env"
+echo 'X=1' >"$PROJ/app/.env.local"
+echo 'X=1' >"$PROJ/.env.example"
+echo 'X=1' >"$PROJ/node_modules/pkg/.env"
+set_config ""
+dry="$(run_l --dry-run 2>/dev/null)"
+after_proj="${dry#*--bind "$PROJ" "$PROJ" }"
+check "T-40 a project dotenv file is masked by default" has_text "--ro-bind /dev/null $PROJ/.env " "$after_proj"
+check "T-40 a nested dotenv file is masked" has_text "--ro-bind /dev/null $PROJ/app/.env.local " "$after_proj"
+check "T-40 a dotenv template stays readable" lacks_text "/dev/null $PROJ/.env.example" "$dry"
+check "T-40 dependency directories are not searched" lacks_text "/dev/null $PROJ/node_modules" "$dry"
+out="$(out_l --check)"
+check "T-40 the summary counts the masked files" has_text "Dotenv:   mask (2 masked)" "$out"
+check "T-40 the diagnostics name each masked file" has_text "dotenv: app/.env.local reads as empty in the session" "$out"
+set_config "setting.dotenv=visible"
+check "T-40 dotenv=visible masks nothing" lacks_text "--ro-bind /dev/null $PROJ/.env" "$(run_l --dry-run 2>/dev/null)"
+set_config "setting.dotenv=sometimes"
+assert_eq "$(rc_l --check)" 2 "T-40 an unknown setting.dotenv is refused"
+set_config "setting.dotenv=env"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 dotenv=env still masks the file" has_text "--ro-bind /dev/null $PROJ/.env " "$dry"
+out="$(out_l --check)"
+check "T-40 dotenv=env reports the lines it leaves out" has_text ".env: 2 line(s) left out" "$out"
+check "T-40 dotenv=env counts what joins the session" has_text "2 variable(s) of .env join the session environment" "$out"
+ENVF2="$TMP/envfile2"
+printf '%s\n' 'QUOTED_DOT=from-env-file' >"$ENVF2"
+chmod 600 "$ENVF2"
+dotenv_env() {
+    env -i HOME="$U" PATH=/usr/bin:/bin TERM=xterm \
+        bash -c 'source "$1"; ENV_FILE="$2"; PROJECT="$3"; DOTENV=env; SECURITY_POLICY=balanced
+            CURRENT_USER=tester; check_env_config 2>/dev/null; launch_env 2>/dev/null; env' _ "$LAUNCHER" "$ENVF2" "$PROJ"
+}
+denv="$(dotenv_env)"
+check "T-40 dotenv=env: the project's .env joins the session" has_line "API_TOKEN=from-dotenv" "$denv"
+check "T-40 dotenv=env: your env file wins over the project's" has_line "QUOTED_DOT=from-env-file" "$denv"
+check "T-40 dotenv=env: a name that controls the runtime is left out" lacks_text "/evil" "$denv"
+rm -rf "$PROJ/.env" "$PROJ/app" "$PROJ/.env.example" "$PROJ/node_modules"
+# hide= of a file masks it (a directory becomes a tmpfs).
+echo private >"$PROJ/notes.private"
+set_config "hide=$PROJ/notes.private"
+check "T-40 hide= of a file masks it" has_text "--ro-bind /dev/null $PROJ/notes.private" "$(run_l --dry-run 2>/dev/null)"
+rm -f "$PROJ/notes.private"
+set_config ""
+# The audit log: its directory is the only part of ~/.local/state a session
+# writes; the launcher's own canary calls leave nothing in it.
+dry="$(run_l --dry-run 2>/dev/null)"
+AUDIT_DIR="$U/.local/state/claude-guard"
+check "T-15 the audit log directory is the session's to write" has_text "--bind $AUDIT_DIR $AUDIT_DIR " "$dry"
+assert_eq "$(stat -c %a "$AUDIT_DIR")" 700 "T-15 the audit log directory is private"
+out="$(out_l --check)"
+check "T-15 the diagnostics name the audit log" has_text "audit log: $AUDIT_DIR/audit.jsonl" "$out"
+check_not "T-15 the preflight's canary calls are not logged" test -e "$AUDIT_DIR/audit.jsonl"
+check "T-15 --audit without a log says so" has_text "No audit log yet" "$(out_l --audit)"
+printf '%s' '{"tool_name":"Bash","session_id":"s1","tool_input":{"command":"cat ~/.ssh/id_ed25519"}}' |
+    env -i HOME="$U" CLAUDE_PROJECT_DIR="$PROJ" "$GUARD/claude-guard-bash.sh" >/dev/null 2>&1
+check "T-15 --audit summarizes the refusals" has_text "1 of 1 entries" "$(out_l --audit)"
+check "T-15 --audit passes its options on" has_text '"verdict":"deny"' "$(out_l --audit --json)"
+assert_eq "$(rc_l --audit --no-such-option)" 2 "T-15 --audit reports a usage error"
+rm -rf "$AUDIT_DIR"
+ln -s "$TMP" "$AUDIT_DIR"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-15 a symlinked audit log directory is never bound" lacks_text "--bind $AUDIT_DIR" "$dry"
+check "T-15 ...and the diagnostics say so" has_text "refusals are not logged" "$(out_l --check)"
+rm -f "$AUDIT_DIR"
+# Diagnostics (--check): what the session will find of the project's tools.
+out="$(out_l --check)"
+check "T-40 --check ends with the diagnostics" has_text "Diagnostics (what the session will find):" "$out"
+: >"$PROJ/main.go"
+: >"$PROJ/go.mod"
+mkdir -p "$U/gohome/bin"
+printf '#!/bin/sh\n' >"$U/gohome/bin/gopls"
+chmod +x "$U/gohome/bin/gopls"
+set_config "setting.path=~/gohome/bin:/usr/bin:/bin"
+out="$(out_l --check)"
+check "T-40 a language server in a hidden home is reported" has_text "gopls" "$out"
+check "T-40 ...with the config line that shows it" has_text "mount.tool=~/gohome" "$out"
+assert_eq "$(rc_l --check)" 0 "T-40 a diagnostic never fails the check"
+set_config "setting.path=~/gohome/bin:/usr/bin:/bin" "mount.tool=~/gohome"
+out="$(out_l --check)"
+check "T-40 once mounted it is no longer reported" lacks_text "mount.tool=~/gohome" "$out"
+rm -rf "$PROJ/main.go" "$PROJ/go.mod" "$U/gohome"
+set_config ""
+# An MCP server of the project whose variables the session will not have.
+printf '%s\n' '{"mcpServers":{"db":{"command":"npx","args":["-y","db-mcp"],"env":{"DB_URL":"${E2E_DB_URL}"}}}}' >"$PROJ/.mcp.json"
+out="$(out_l --check)"
+check "T-40 an MCP server's missing variable is reported" has_text "E2E_DB_URL" "$out"
+rm -f "$PROJ/.mcp.json"
+# install.sh user: toolchain homes and version managers are detected.
+mkdir -p "$U/.rustup/toolchains" "$U/.local/share/uv/python" "$U/.pyenv/versions" "$U/.local/share/virtualenvs"
+# (The virtualenvs matter only where pipenv is installed.)
+cp "$U/tools/bin/mytool" "$U/tools/bin/pipenv"
+auto="$(user_setup --dry-run 2>&1)"
+check "T-40 auto.conf mounts rustup's toolchains" has_text "mount.tool=~/.rustup" "$auto"
+check "T-40 auto.conf mounts uv's interpreters" has_text "mount.tool=~/.local/share/uv" "$auto"
+check "T-40 auto.conf shows pyenv's versions read-only" has_text "mount.ro=~/.pyenv" "$auto"
+check "T-40 auto.conf keeps pipenv's virtualenvs writable" has_text "mount.rw=~/.local/share/virtualenvs" "$auto"
+rm -rf "$U/.rustup" "$U/.local/share/uv" "$U/.pyenv" "$U/.local/share/virtualenvs" "$U/tools/bin/pipenv"
 
 # --- install.sh user --remove ---------------------------------------------------------------------
 out="$(user_setup --dry-run --remove 2>&1)"
@@ -635,9 +737,36 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     check "T-40 sandbox: the rest of the project stays writable" inside 'touch elsewhere.txt && rm elsewhere.txt'
     set_config ""
     rm -rf "$PROJ/private" "$PROJ/sealed"
+    # Dotenv files read as empty; setting.dotenv=env hands their variables over.
+    printf '%s\n' 'DOTENV_ONLY=from-dotenv' >"$PROJ/.env"
+    echo 'X=1' >"$PROJ/.env.example"
+    check "T-40 sandbox: a project dotenv file reads as empty" inside 'test -e .env && ! test -s .env'
+    check_not "T-40 sandbox: ...and cannot be rewritten" inside 'echo x >.env'
+    check "T-40 sandbox: its template is readable" inside 'grep -q X=1 .env.example'
+    check "T-40 sandbox: its variables stay out by default" inside 'test -z "${DOTENV_ONLY:-}"'
+    check "T-40 sandbox: the file outside is untouched" grep -qx 'DOTENV_ONLY=from-dotenv' "$PROJ/.env"
+    set_config "setting.dotenv=env"
+    check "T-40 sandbox: dotenv=env passes its variables" inside 'test "$DOTENV_ONLY" = from-dotenv && ! test -s .env'
+    set_config "setting.dotenv=visible"
+    check "T-40 sandbox: dotenv=visible shows the file" inside 'test -s .env'
+    set_config ""
+    rm -f "$PROJ/.env" "$PROJ/.env.example"
+    # The audit log is written from inside and stays after the session.
+    rm -rf "$U/.local/state/claude-guard"
+    inside "printf '%s' '{\"tool_name\":\"Bash\",\"session_id\":\"s2\",\"tool_input\":{\"command\":\"cat ~/.ssh/id_ed25519\"}}' | CLAUDE_PROJECT_DIR=\"\$PWD\" $GUARD/claude-guard-bash.sh" >/dev/null 2>&1 || true
+    check "T-15 sandbox: a refusal inside is logged outside" grep -q '"verdict":"deny"' "$U/.local/state/claude-guard/audit.jsonl"
+    check_not "T-15 sandbox: the rest of ~/.local/state is hidden" inside 'test -e ~/.local/state/other'
     out="$(cd "$PROJ" && env HOME="$U" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" \
         "$U/.local/bin/claude-guarded" --check 2>&1)"
     check "T-40 sandbox: --check runs the end-to-end check inside it" has_text "end-to-end check passed" "$out"
+    check "T-40 sandbox: ...and the diagnostics" has_text "Diagnostics (what the session will find):" "$out"
+    # The canaries follow the session's policy: strict asks about a harmless
+    # command and refuses an upload.
+    out="$(cd "$PROJ" && env HOME="$U" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" \
+        "$U/.local/bin/claude-guarded" --check --policy strict 2>&1)"
+    check "T-42 sandbox: the end-to-end check passes under a strict session" has_text "end-to-end check passed" "$out"
+    check "T-42 sandbox: ...a harmless command is asked about" has_text "PASS harmless command: ask" "$out"
+    check "T-42 sandbox: ...an upload is refused" has_text "PASS upload of local data: deny" "$out"
 else
     echo "claude-guarded: skipped the in-sandbox checks (set CLAUDE_GUARD_TEST_SANDBOX=1; needs bwrap and unprivileged user namespaces)"
 fi

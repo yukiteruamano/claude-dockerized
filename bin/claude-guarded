@@ -9,7 +9,12 @@ set -e # Exit on first error
 #   claude-guarded [CLAUDE ARGS...]     Claude Code in the current directory
 #   claude-guarded --check              preflight only (guard ownership,
 #                                       manifest, hook self-test), then the
-#                                       sandbox summary
+#                                       sandbox summary and the diagnostics
+#                                       (language servers, virtualenv, MCP
+#                                       servers and dotenv files as the
+#                                       session will see them)
+#   claude-guarded --audit [OPTIONS]    what the hooks refused or asked about
+#                                       (the audit log, by rule; --help)
 #   claude-guarded --shell [BASH ARGS]  bash in the same sandbox (debugging)
 #   claude-guarded --dry-run [ARGS]     print the bwrap command, run nothing
 #   claude-guarded --policy MODE ...    strict | balanced | none for this run
@@ -28,6 +33,9 @@ set -e # Exit on first error
 #                             top: settings, CLAUDE.md, skills, agents,
 #                             commands, hooks and plugins stay read-only
 #   read-only Git metadata -> .git/.gitmodules (nested too) as read-only binds
+#   no dotenv files        -> the project's .env files read as empty
+#                             (setting.dotenv); secrets come through the
+#                             environment (env file, env.pass)
 #   no privileges          -> no_new_privs, all capabilities dropped
 
 E_CONFIG=2
@@ -253,6 +261,8 @@ DEFAULT_PASS_COUNT=${#ENV_PASS[@]}
 # when every directory they name is visible in the sandbox, so a tool never
 # gets pointed at a place that is hidden or empty there.
 ENV_PASS_PATHS=(GOPATH GOBIN GOCACHE GOMODCACHE CARGO_HOME RUSTUP_HOME RUST_SRC_PATH BUN_INSTALL
+    PYENV_ROOT NVM_DIR VOLTA_HOME MISE_DATA_DIR ASDF_DATA_DIR SDKMAN_DIR JAVA_HOME UV_PYTHON_INSTALL_DIR
+    UV_TOOL_DIR WORKON_HOME
     PNPM_HOME UV_CACHE_DIR XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME)
 # ~/.gitconfig is not mounted (in a toolbox it is often the host's, with
 # credential helpers and url rewrites): the session gets a synthesized one
@@ -287,6 +297,7 @@ TOOL_SECRETS=(credentials credentials.toml)
 # Every home mount, canonical source -> ro|rw|hide|empty|mask (add_home_mounts).
 declare -A MOUNT_MODE=()
 HIDDEN_DIRS=()
+HIDE_FILES=()
 # The zone /etc/localtime names, when the sandbox has its data.
 TZ_NAME=""
 AGENT_RW=()
@@ -296,6 +307,22 @@ AGENT_TMP=(plugins)
 AGENT_TMP_ALLOWED=(plugins)
 HIDE=()
 AUTODETECT=true
+# The project's dotenv files (.env, .env.local, ...; not the templates, not
+# direnv's .envrc). The hooks refuse every command that reads one, but only
+# the commands they can see: a program the session runs reads what it likes.
+#   mask     (default) each one is an empty read-only file in the sandbox;
+#            the secrets a session needs come through the environment (the
+#            env file, env.pass), which a dotenv loader honors first
+#   env      masked too, and the KEY=VALUE lines of the project's own .env
+#            join the session environment (the env file wins over them)
+#   visible  left as they are (the hooks still refuse to read them)
+DOTENV=mask
+DOTENV_SCAN_DEPTH=4
+DOTENV_MAX=64
+DOTENV_FILES=()
+# The hooks' audit log (guard-log.sh): the one place of ~/.local/state the
+# session writes.
+AUDIT_DIR=""
 
 bool_setting() {
     case "$3" in
@@ -362,6 +389,11 @@ load_config_file() {
         setting.network)
             case "$value" in host | none) NETWORK="$value" ;;
             *) die "$E_CONFIG" "$where: network must be host or none" ;;
+            esac
+            ;;
+        setting.dotenv)
+            case "$value" in mask | env | visible) DOTENV="$value" ;;
+            *) die "$E_CONFIG" "$where: dotenv must be mask, env or visible" ;;
             esac
             ;;
         setting.env_file) ENV_FILE=$(expand_tilde "$value") ;;
@@ -474,12 +506,38 @@ env_key_forbidden() {
 # --check reports them). Fills ENV_FILE_NAMES/ENV_FILE_VALUES.
 ENV_FILE_NAMES=()
 ENV_FILE_VALUES=()
+DOTENV_ENV_COUNT=0 # how many of them come from the project's .env
 check_env_config() {
     local name v value lineno=0
     for name in "${ENV_PASS[@]}"; do
         [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$E_CONFIG" "env.pass '$name' is not a variable name"
         env_key_forbidden "$name" && die "$E_CONFIG" "env.pass '$name' controls the sandbox or the runtime"
     done
+    # setting.dotenv=env: the project's own .env first, so the env file
+    # (yours) wins. It is the repository's file: a line that is no plain
+    # KEY=VALUE, or a name that controls the sandbox or the runtime, is left
+    # out and counted, never an error.
+    if [ "$DOTENV" = env ] && [ -f "$PROJECT/.env" ] && [ ! -L "$PROJECT/.env" ]; then
+        local skipped=0
+        while IFS= read -r v || [ -n "$v" ]; do
+            v="${v%$'\r'}"
+            [[ -z "${v//[[:space:]]/}" || "$v" =~ ^[[:space:]]*# ]] && continue
+            v="${v#export }"
+            name="${v%%=*}"
+            value="${v#*=}"
+            if [[ "$v" != *=* || ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || env_key_forbidden "$name"; then
+                skipped=$((skipped + 1))
+                continue
+            fi
+            if [[ ${#value} -ge 2 && (("$value" == \"*\") || ("$value" == \'*\')) ]]; then
+                value="${value:1:${#value}-2}"
+            fi
+            ENV_FILE_NAMES+=("$name")
+            ENV_FILE_VALUES+=("$value")
+        done <"$PROJECT/.env"
+        DOTENV_ENV_COUNT=${#ENV_FILE_NAMES[@]}
+        [ "$skipped" -eq 0 ] || warn "$PROJECT/.env: $skipped line(s) left out (not KEY=VALUE, or a name that controls the sandbox or the runtime)"
+    fi
     [ -f "$ENV_FILE" ] || return 0
     if [ "$(stat -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -c %a -- "$ENV_FILE")" != 400 ]; then
         warn "$ENV_FILE is readable by other users (chmod 600 it)"
@@ -515,6 +573,11 @@ parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
         --check) MODE=check ;;
+        --audit)
+            MODE=audit
+            shift
+            break
+            ;;
         --shell) MODE=shell ;;
         --dry-run) DRY_RUN=true ;;
         --policy)
@@ -616,7 +679,8 @@ json_str() {
 # runs it, with this session's policy, from a clean environment.
 hook_rc() {
     local rc=0
-    printf '%s' "$2" | env -i HOME="$HOME_REAL" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$PROJECT" \
+    # (The session id marks the call as a self-test: the audit log skips it.)
+    printf '%s' "{\"session_id\":\"claude-guard-selftest\",${2#\{}" | env -i HOME="$HOME_REAL" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$PROJECT" \
         CLAUDE_GUARD_SESSION_POLICY="$SECURITY_POLICY" "$GUARD_DIR/$1" >/dev/null 2>&1 || rc=$?
     printf '%s' "$rc"
 }
@@ -828,7 +892,7 @@ BWRAP=()
 AGENT_RO_LIST=()
 # Set by preflight (absolute); the defaults serve sourced callers.
 BWRAP_BIN=bwrap
-TIMEOUT_BIN=timeout
+TIMEOUT_BIN="timeout"
 
 ro_bind() { BWRAP+=(--ro-bind "$1" "$1"); }
 rw_bind() { BWRAP+=(--bind "$1" "$1"); }
@@ -1128,8 +1192,14 @@ build_bwrap_args() {
     local -a hidden=("${HIDDEN_ALWAYS[@]}")
     [ -n "$HOST_HOME_REAL" ] && hidden+=("$HOST_HOME_REAL")
     hidden+=("$HOME_REAL")
+    HIDE_FILES=()
     for p in "${HIDE[@]}"; do
-        [ -d "$(canonical "$(expand_tilde "$p")")" ] || warn "hide '$p' is not a directory: nothing hidden"
+        # A file is masked (it reads as empty), a directory becomes a tmpfs.
+        if [ -f "$(canonical "$(expand_tilde "$p")")" ]; then
+            HIDE_FILES+=("$(canonical "$(expand_tilde "$p")")")
+            continue
+        fi
+        [ -d "$(canonical "$(expand_tilde "$p")")" ] || warn "hide '$p' does not exist: nothing hidden"
         hidden+=("$(canonical "$(expand_tilde "$p")")")
     done
     HIDDEN_DIRS=()
@@ -1184,12 +1254,62 @@ build_bwrap_args() {
 
     add_home_mounts
 
+    # The hooks' audit log: its directory is the user's own, made here, and
+    # the only part of ~/.local/state a session writes.
+    AUDIT_DIR="$HOME_REAL/.local/state/claude-guard"
+    if { [ -d "$AUDIT_DIR" ] || { mkdir -p -- "${AUDIT_DIR%/*}" && mkdir -m 700 -- "$AUDIT_DIR"; } 2>/dev/null; } &&
+        [ ! -L "$AUDIT_DIR" ] && [ -O "$AUDIT_DIR" ] && [ "$(canonical "$AUDIT_DIR")" = "$AUDIT_DIR" ]; then
+        rw_bind "$AUDIT_DIR"
+    else
+        AUDIT_DIR=""
+    fi
+
     # The project, what the mounts and `hide` say about the paths inside it
     # (the project bind would undo them), then its git metadata read-only.
     rw_bind "$PROJECT"
     reapply_inside_project
     add_git_readonly
+    add_file_masks
     BWRAP+=(--chdir "$PROJECT")
+}
+
+# The project's dotenv files, by the hooks' own definition (dotenv_name): at
+# most DOTENV_MAX within DOTENV_SCAN_DEPTH levels, dependency and build
+# directories left out. Fills DOTENV_FILES (canonical paths).
+find_dotenv_files() {
+    local f lc
+    DOTENV_FILES=()
+    while IFS= read -r -d '' f; do
+        lc="${f##*/}"
+        lc="${lc,,}"
+        case "$lc" in
+        .env.example | .env.sample | .env.template | .env.dist | .env.defaults) continue ;;
+        .env | .env.*) ;;
+        *) continue ;;
+        esac
+        [ "${#DOTENV_FILES[@]}" -lt "$DOTENV_MAX" ] || break
+        DOTENV_FILES+=("$f")
+    done < <(find "$PROJECT" -maxdepth "$DOTENV_SCAN_DEPTH" \
+        \( -name .git -o -name node_modules -o -name vendor -o -name target -o -name .venv -o -name venv \
+        -o -name dist -o -name build -o -name .tox -o -name __pycache__ \) -prune \
+        -o -type f -iname '.env*' -print0 2>/dev/null | LC_ALL=C sort -z)
+}
+
+# Files that read as empty in the session: `hide` entries that are files and,
+# unless setting.dotenv=visible, the project's dotenv files. After every
+# other mount: nothing brings them back.
+add_file_masks() {
+    local f
+    for f in "${HIDE_FILES[@]}"; do
+        sandbox_visible "$f" && BWRAP+=(--ro-bind /dev/null "$f")
+    done
+    DOTENV_FILES=()
+    [ "$DOTENV" = visible ] && return 0
+    find_dotenv_files
+    for f in "${DOTENV_FILES[@]}"; do
+        BWRAP+=(--ro-bind /dev/null "$f")
+    done
+    return 0
 }
 
 # Home content: toolchain homes, read-only mounts, read-write mounts, then
@@ -1655,13 +1775,14 @@ claude_json_report() {
 
 summary() {
     local hooks_v ro="${AGENT_RO_LIST[*]}"
-    hooks_v="bash v$(grep -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-bash.sh" | cut -d= -f2)"
-    hooks_v="$hooks_v, file v$(grep -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-file.sh" | cut -d= -f2)"
+    hooks_v="bash v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-bash.sh" | cut -d= -f2)"
+    hooks_v="$hooks_v, file v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-file.sh" | cut -d= -f2)"
     info "Project:  $PROJECT"
     info "Guard:    $GUARD_DIR ($hooks_v) policy=$SECURITY_POLICY installed=$FLOOR_POLICY$([ "$TEST_MODE" = true ] && echo ' [test]')"
     info "Sandbox:  bwrap network=$NETWORK home=tmpfs host-home=hidden /tmp=private autoupdate=$AUTOUPDATE${CLAUDE_BIN:+ claude=$CLAUDE_BIN}"
     info "Git:      read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
     info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"
+    info "Dotenv:   $DOTENV ($([ "$DOTENV" = visible ] && echo 'not masked' || echo "${#DOTENV_FILES[@]} masked")) audit-log=$([ -n "$AUDIT_DIR" ] && echo on || echo off)"
     info "Config:   autodetect=$AUTODETECT env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} agent-rw=${#AGENT_RW[@]}"
     local tool_note="none"
     [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
@@ -1675,6 +1796,259 @@ summary() {
             info "  mount   ${MOUNT_MODE[$src]}  $src"
         done < <(printf '%s\0' "${!MOUNT_MODE[@]}" | LC_ALL=C sort -z)
     fi
+}
+
+# --- diagnostics (--check) -------------------------------------------------------------
+# What the session will find of the tools this project needs: the sandbox
+# shows only the mounts, so a language server in a hidden toolchain home, a
+# virtualenv whose interpreter lives outside it or an MCP server whose
+# variables were not passed fail there without a word. Read-only and never
+# fatal: it tells which line of ~/.config/claude-guard/config fixes each one.
+DOCTOR_WARNINGS=0
+doctor_warn() {
+    DOCTOR_WARNINGS=$((DOCTOR_WARNINGS + 1))
+    warn "$*"
+}
+# The program the session's PATH resolves $1 to, printed. Status: 0 the
+# sandbox shows it, 1 it is on the PATH but hidden, 2 it is not on the PATH.
+sandbox_which() {
+    local part dir
+    local -a parts=()
+    if [[ "$1" == /* ]]; then
+        [ -x "$1" ] || return 2
+        printf '%s' "$1"
+        sandbox_visible "$(canonical "$1")"
+        return
+    fi
+    IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+    for part in "${parts[@]}"; do
+        [ -n "$part" ] || continue
+        dir=$(expand_tilde "$part")
+        [ -x "$dir/$1" ] && [ ! -d "$dir/$1" ] || continue
+        printf '%s' "$dir/$1"
+        sandbox_visible "$(canonical "$dir")" && sandbox_visible "$(canonical "$dir/$1")" && return 0
+        return 1
+    done
+    return 2
+}
+# The config line that would show $1 (a canonical path) in the sandbox: the
+# directory right below the home that holds it, as a tool home.
+mount_hint() {
+    local p="$1" rest
+    if within "$p" "$HOME_REAL" && [ "$p" != "$HOME_REAL" ]; then
+        rest="${p#"$HOME_REAL"/}"
+        case "$rest" in
+        .local/share/*/*)
+            rest="${rest#.local/share/}"
+            printf 'mount.ro=~/.local/share/%s' "${rest%%/*}"
+            ;;
+        */*) printf 'mount.tool=~/%s' "${rest%%/*}" ;;
+        *) printf 'mount.ro=~/%s' "$rest" ;;
+        esac
+    else
+        printf 'mount.ro=%s' "$(dirname "$p")"
+    fi
+}
+# True when the project holds a file with one of these names (globs), up to
+# three levels deep, dependency directories left out.
+project_has() {
+    local -a expr=()
+    local n
+    for n in "$@"; do expr+=(-o -name "$n"); done
+    [ -n "$(find "$PROJECT" -maxdepth 3 \( -name .git -o -name node_modules -o -name target -o -name .venv \
+        -o -name venv -o -name vendor -o -name dist -o -name build \) -prune \
+        -o \( "${expr[@]:1}" \) -print -quit 2>/dev/null)" ]
+}
+# Usage: doctor_tools <language> <tool|alternative|...>...: one line with the
+# state of each tool; alternatives are satisfied by the first one found.
+doctor_tools() {
+    local lang="$1" spec alt found state line="" where outside rc
+    local -a alts=()
+    shift
+    for spec in "$@"; do
+        IFS='|' read -r -a alts <<<"$spec"
+        state="" found=""
+        for alt in "${alts[@]}"; do
+            rc=0
+            where=$(sandbox_which "$alt") || rc=$?
+            if [ "$rc" = 0 ]; then
+                state="ok" found="$alt"
+                break
+            fi
+            if [ "$rc" = 1 ] && [ -z "$state" ]; then
+                state="hidden" found="$alt"
+                doctor_warn "$lang: $alt ($where -> $(canonical "$where")) is on the sandbox PATH but hidden: $(mount_hint "$(canonical "$where")")"
+            fi
+        done
+        if [ -z "$state" ]; then
+            for alt in "${alts[@]}"; do
+                outside=$(command -v "$alt" 2>/dev/null) || continue
+                [[ "$outside" == /* ]] || continue
+                state="not on the sandbox PATH" found="$alt"
+                doctor_warn "$lang: $alt is at $outside, outside the sandbox PATH: add its directory to setting.path ($(mount_hint "$(canonical "$outside")"))"
+                break
+            done
+        fi
+        [ -n "$state" ] || state="not installed" found="${spec//|/ or }"
+        line="$line${line:+, }$found: $state"
+    done
+    info "  $lang: $line"
+}
+doctor_languages() {
+    project_has CMakeLists.txt compile_commands.json '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' &&
+        doctor_tools "C/C++" 'gcc|clang|cc' clangd
+    project_has go.mod && doctor_tools "Go" go gopls
+    project_has Cargo.toml && doctor_tools "Rust" cargo rustc rust-analyzer
+    if project_has pyproject.toml requirements.txt setup.py Pipfile '*.py'; then
+        local -a py=('python3|python' 'basedpyright-langserver|pyright-langserver|pylsp|ty|ruff')
+        project_has uv.lock && py+=(uv)
+        project_has Pipfile && py+=(pipenv)
+        project_has poetry.lock && py+=(poetry)
+        doctor_tools "Python" "${py[@]}"
+    fi
+    if project_has package.json tsconfig.json; then
+        local -a js=(node 'typescript-language-server|vtsls|deno')
+        if project_has pnpm-lock.yaml; then
+            js+=(pnpm)
+        elif project_has yarn.lock; then
+            js+=(yarn)
+        elif project_has bun.lock bun.lockb; then
+            js+=(bun)
+        else
+            js+=(npm)
+        fi
+        doctor_tools "JavaScript/TypeScript" "${js[@]}"
+    fi
+    project_has '*.sh' '*.bash' && doctor_tools "Shell" bash-language-server shellcheck shfmt
+    project_has '*.sol' foundry.toml 'hardhat.config.*' &&
+        doctor_tools "Solidity" 'nomicfoundation-solidity-language-server|solidity-ls|solc' 'forge|hardhat|npx'
+    project_has Dockerfile 'Dockerfile.*' Containerfile docker-compose.yml compose.yaml compose.yml &&
+        doctor_tools "Docker" docker-langserver 'docker|podman'
+    project_has '*.yml' '*.yaml' && doctor_tools "YAML" yaml-language-server
+    project_has '*.json' && doctor_tools "JSON" 'vscode-json-language-server|vscode-json-languageserver'
+    project_has '*.html' '*.css' '*.scss' &&
+        doctor_tools "Web" 'vscode-html-language-server|vscode-html-languageserver' 'vscode-css-language-server|vscode-css-languageserver'
+    project_has '*.md' && doctor_tools "Markdown" marksman
+    project_has Makefile makefile GNUmakefile && doctor_tools "Make" make
+    project_has .envrc && doctor_tools "direnv" direnv
+    return 0
+}
+# A virtualenv in the project is a set of links to an interpreter somewhere
+# else (uv's and pyenv's live in the home): hidden, the venv is dead.
+doctor_venv() {
+    local venv py real home
+    for venv in "$PROJECT/.venv" "$PROJECT/venv"; do
+        [ -f "$venv/pyvenv.cfg" ] || continue
+        py="$venv/bin/python"
+        real=$(canonical "$py")
+        if [ ! -e "$real" ]; then
+            doctor_warn "virtualenv ${venv#"$PROJECT"/}: its interpreter $real does not exist (made on another machine or in a container?): recreate it"
+        elif ! sandbox_visible "$real"; then
+            doctor_warn "virtualenv ${venv#"$PROJECT"/}: its interpreter $real is hidden in the sandbox: $(mount_hint "$real")"
+        else
+            info "  virtualenv ${venv#"$PROJECT"/}: interpreter $real ok"
+        fi
+        home=$(sed -n 's/^home[[:space:]]*=[[:space:]]*//p' "$venv/pyvenv.cfg" 2>/dev/null | head -n 1)
+        if [[ "$home" == /* ]] && [ -d "$home" ] && ! sandbox_visible "$(canonical "$home")"; then
+            doctor_warn "virtualenv ${venv#"$PROJECT"/}: its base Python ($home) is hidden in the sandbox: $(mount_hint "$(canonical "$home")")"
+        fi
+    done
+    # Tools that keep their virtualenvs in the home.
+    if [ -f "$PROJECT/Pipfile" ] && [ -d "$HOME_REAL/.local/share/virtualenvs" ] &&
+        ! sandbox_visible "$HOME_REAL/.local/share/virtualenvs"; then
+        doctor_warn "pipenv keeps this project's virtualenv in ~/.local/share/virtualenvs, hidden in the sandbox: mount.rw=~/.local/share/virtualenvs (or PIPENV_VENV_IN_PROJECT=1 in the env file)"
+    fi
+    if [ -f "$PROJECT/poetry.lock" ] && [ ! -d "$PROJECT/.venv" ] && [ -d "$HOME_REAL/.cache/pypoetry" ] &&
+        ! sandbox_visible "$HOME_REAL/.cache/pypoetry"; then
+        doctor_warn "poetry keeps this project's virtualenv in ~/.cache/pypoetry, hidden in the sandbox: mount.rw=~/.cache/pypoetry (or 'poetry config virtualenvs.in-project true')"
+    fi
+    return 0
+}
+# MCP servers the session will start (the project's .mcp.json, ~/.claude.json):
+# a stdio server needs its command in the sandbox, and every ${VAR} it names
+# in the session environment.
+doctor_mcp() {
+    local src name type target vars v rc where have
+    local -a names=()
+    while IFS=$'\t' read -r src name type target vars; do
+        [ -n "$name" ] || continue
+        if [ "$type" = stdio ] && [ -n "$target" ]; then
+            rc=0
+            where=$(sandbox_which "$target") || rc=$?
+            case "$rc" in
+            0) info "  MCP $name ($src): $target ok" ;;
+            1) doctor_warn "MCP $name ($src): its command $where is hidden in the sandbox: $(mount_hint "$(canonical "$where")")" ;;
+            *) doctor_warn "MCP $name ($src): its command '$target' is not on the sandbox PATH (setting.path, mount.ro=)" ;;
+            esac
+        else
+            info "  MCP $name ($src): $type"
+        fi
+        IFS=, read -r -a names <<<"$vars"
+        for v in "${names[@]}"; do
+            [ -n "$v" ] || continue
+            have=false
+            [[ " ${PASS_NAMES[*]} ${ENV_FILE_NAMES[*]} " == *" $v "* ]] && have=true
+            [ "$have" = true ] ||
+                doctor_warn "MCP $name ($src): \${$v} is not in the session environment: add env.pass=$v (and export it) or put it in $ENV_FILE"
+        done
+    done < <(node_clean -e '
+const fs = require("node:fs");
+const [proj, claudeJson] = process.argv.slice(1);
+const out = [];
+const clean = (v) => String(v ?? "").replace(/[\u0000-\u001f]/g, " ");
+const add = (src, servers) => {
+  if (!servers || typeof servers !== "object") return;
+  for (const [name, s] of Object.entries(servers)) {
+    if (!s || typeof s !== "object") continue;
+    const vars = new Set();
+    for (const m of JSON.stringify(s).matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)(:-[^}]*)?\}/g)) if (!m[2]) vars.add(m[1]);
+    const type = typeof s.type === "string" ? s.type : s.url ? "http" : "stdio";
+    out.push([src, clean(name), clean(type), clean(type === "stdio" ? s.command : s.url), [...vars].join(",")].join("\t"));
+  }
+};
+const read = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
+add(".mcp.json", read(proj + "/.mcp.json")?.mcpServers);
+const cj = read(claudeJson);
+add("~/.claude.json", cj?.mcpServers);
+add("~/.claude.json, this project", cj?.projects?.[proj]?.mcpServers);
+console.log(out.join("\n"));' "$PROJECT" "$CLAUDE_JSON" 2>/dev/null || true)
+    return 0
+}
+doctor() {
+    local f
+    DOCTOR_WARNINGS=0
+    info "Diagnostics (what the session will find):"
+    doctor_languages
+    doctor_venv
+    doctor_mcp
+    case "$DOTENV" in
+    visible) info "  dotenv: left visible (setting.dotenv=visible); the hooks refuse to read them" ;;
+    *)
+        if [ "${#DOTENV_FILES[@]}" -gt 0 ]; then
+            for f in "${DOTENV_FILES[@]}"; do
+                info "  dotenv: ${f#"$PROJECT"/} reads as empty in the session"
+            done
+            if [ "$DOTENV" = env ]; then
+                info "  dotenv: $DOTENV_ENV_COUNT variable(s) of .env join the session environment (setting.dotenv=env)"
+            else
+                info "  dotenv: what the session needs from them goes in $ENV_FILE or env.pass (or setting.dotenv=env)"
+            fi
+        else
+            info "  dotenv: none in the project"
+        fi
+        ;;
+    esac
+    if [ -n "$AUDIT_DIR" ]; then
+        info "  audit log: $AUDIT_DIR/audit.jsonl (claude-guarded --audit)"
+    else
+        doctor_warn "audit log: ~/.local/state/claude-guard is not a directory of yours: refusals are not logged"
+    fi
+    if [ "$DOCTOR_WARNINGS" -gt 0 ]; then
+        info "Diagnostics: $DOCTOR_WARNINGS thing(s) to look at above (none stops the session)"
+    else
+        info "Diagnostics: nothing to fix"
+    fi
+    return 0
 }
 
 # --- end-to-end check ----------------------------------------------------------------
@@ -1762,6 +2136,15 @@ main() {
         exec "$installed" "$@"
     fi
     parse_args "$@"
+    if [ "$MODE" = audit ]; then
+        # Reads the user's own log with the installed (root-owned) reader:
+        # no sandbox, no project.
+        command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+        [ -f "$GUARD_DIR/guard-audit.js" ] || die "$E_GUARD" "$GUARD_DIR/guard-audit.js is missing; reinstall the guard"
+        local status=0
+        node_clean "$GUARD_DIR/guard-audit.js" "${ARGS[@]}" || status=$?
+        return "$status"
+    fi
     load_config
     load_system_floors
     [ -n "$POLICY_OVERRIDE" ] && SECURITY_POLICY="$POLICY_OVERRIDE"
@@ -1782,6 +2165,7 @@ main() {
     local -a cmd
     case "$MODE" in
     check)
+        doctor
         e2e_check always
         info "preflight passed"
         return 0

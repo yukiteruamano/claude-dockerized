@@ -19,8 +19,15 @@
 # backstops stay on in every mode. Empty: the installed mode.
 # Destructive actions (a recursive delete of the project, the home or what
 # lies outside them, `git checkout -- .`, `git stash clear`, `git branch -D`,
-# shred, overwriting an existing .env, ...): balanced and none ask you before
-# each one; strict refuses them.
+# shred, overwriting an existing .env, `docker system prune`, ...), changes
+# that reach the next session (.mcp.json, `claude mcp add`, settings.json)
+# and a download piped into a shell: balanced and none ask you before each
+# one; strict refuses them.
+# strict is for repositories you do not trust: besides those, it refuses
+# uploads of local data (curl -d/-F/-T, nc, scp/rsync to a remote, cloud
+# copy tools) and asks you about every other command, every write to the
+# project and every artifact, web fetch and MCP call; reading and searching
+# stay free. There is no mode that skips the question.
 # Per run: `claude-guarded --policy strict`.
 # setting.security_policy=strict
 
@@ -46,6 +53,21 @@ setting.git_hardening=true
 
 # Network: host (shared, Claude Code needs it for the API) | none.
 setting.network=host
+
+# The project's dotenv files (.env, .env.local, .env.production, ...; not
+# the templates .env.example/.sample/.template/.dist/.defaults), up to four
+# levels deep, dependency and build directories left out:
+#   mask    (default) they read as empty in the session. What the code needs
+#           from them goes in the env file below or in env.pass: secrets
+#           reach programs through the environment, never through a file
+#           the session can read.
+#   env     masked too, and the KEY=VALUE lines of the project's own .env
+#           join the session environment (your env file wins; names that
+#           control the sandbox or the runtime are left out and counted).
+#           For a project whose .env you trust and do not want to copy.
+#   visible not masked: only the hooks stand between the session and them.
+# `claude-guarded --check` lists the files that are masked.
+# setting.dotenv=mask
 
 # Agents (off by default). Forward the socket only, never a key file:
 # gpg_agent: the GnuPG agent's restricted extra socket plus the public part
@@ -108,9 +130,13 @@ setting.autoupdate=false
 # sandbox: shell start-up files, ~/.local/bin, ~/.config, the PATH):
 # mount.rw=~/.m2
 
-# Toolchain homes (repeatable; `install.sh user` detects Cargo's, Go's, Bun's
-# and the pnpm store): read-write, so downloads and builds persist in the
-# toolbox home. Their program directories (DIR/bin and PATH dirs inside) run
+# Toolchain homes (repeatable; `install.sh user` detects Cargo's, rustup's,
+# Go's, Bun's, uv's and the pnpm store; version managers that exist (pyenv,
+# nvm, volta, mise, asdf, sdkman) are mounted read-only and pipenv's
+# virtualenvs read-write): read-write, so downloads and builds persist in the
+# toolbox home. `claude-guarded --check` tells which compiler, interpreter,
+# language server, formatter or virtualenv of this project the session will
+# not find, and the line to add here. Their program directories (DIR/bin and PATH dirs inside) run
 # outside the sandbox too, so they are read-only: `go install`, `cargo
 # install` and `bun add -g` are done outside the session (inside, use the
 # project: GOBIN=$PWD/bin, cargo install --root .tools, pnpm add -D). Token
@@ -135,8 +161,18 @@ setting.autoupdate=false
 # agent.tmp=plugins
 
 # Extra directories hidden behind an empty tmpfs (repeatable), also inside a
-# mount (hide=~/.cache/private) or inside the project; a path that is not a
-# directory is reported. Mounts inside the project keep their mode too. Always hidden: the host home, the toolbox home,
+# mount (hide=~/.cache/private) or inside the project; a file is masked
+# instead (it reads as empty: hide=~/work/app/secrets.yaml); a path that
+# does not exist is reported. Mounts inside the project keep their mode too. Always hidden: the host home, the toolbox home,
 # all of /run, /tmp (the session gets a private one, with /tmp/claude as its
 # scratch dir), /var/mnt, the host's journal and core dumps.
 # hide=/var/log
+
+# The audit log: every refusal and every question of the hooks, one JSON line
+# each (time, hook and version, mode, rule, reason, the command with
+# credentials redacted or the tool and its paths), in
+# ~/.local/state/claude-guard/audit.jsonl (rotated at 5 MiB, one previous file
+# kept). It is the only part of ~/.local/state the session can write. Read it
+# with `claude-guarded --audit` (summary by rule; --since 7d, --rule ID,
+# --verdict deny|ask, --json, --export-corpus for test cases). Nothing to
+# configure here.

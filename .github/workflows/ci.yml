@@ -55,6 +55,7 @@ jobs:
       - name: JS syntax
         run: |
           node --check hooks/guard-eval.js
+          node --check hooks/guard-audit.js
           node --check lib/render-managed-settings.js
           for f in tests/*.mjs tests/lib/*.mjs; do node --check "$f"; done
 
@@ -106,4 +107,5 @@ jobs:
         run: |
           node tests/claude-guard.test.mjs
           node tests/guard-failure-modes.test.mjs
+          node tests/guard-audit.test.mjs
           node tests/guard-bypass-corpus.test.mjs

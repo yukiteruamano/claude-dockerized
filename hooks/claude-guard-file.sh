@@ -1,6 +1,12 @@
 #!/bin/bash -p
 # claude-guard-file.sh - Claude Code PreToolUse hook
-# (matcher: Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep).
+# (matcher: Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep|LSP|Artifact|mcp__.*).
+#
+# The file tools are judged by what they read and write. Every other tool
+# routed here (LSP, Artifact, MCP tools) is judged by the local paths in its
+# input, wherever they are: a secret is never read through one of them, and a
+# path outside the project handed to an MCP or Artifact tool is asked about.
+# The strict policy asks about every write and every MCP or Artifact call.
 #
 # Native security enforcement for Claude Code (claude-guard). install.sh
 # copies this file root-owned to /opt/claude-guard/, and the managed policy
@@ -16,13 +22,16 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=13
+# CLAUDE_GUARD_VERSION=14
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
 # `set -u` error or a crash exits 1, which Claude Code treats as a
-# non-blocking hook error and runs the tool anyway.
-trap 'case $? in 0 | 2) ;; *) exit 2 ;; esac' EXIT
+# non-blocking hook error and runs the tool anyway. An exit 0 is an allow only
+# at the end of the judgment: one that comes from anywhere else (a sourced
+# file that exits, a stray `exit`) is refused too.
+VERDICT_REACHED=false
+trap 'case $? in 0) [ "$VERDICT_REACHED" = true ] || { printf "Blocked by claude-guard security policy: the hook ended before its verdict\n" >&2; exit 2; } ;; 2) ;; *) exit 2 ;; esac' EXIT
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -35,8 +44,20 @@ export PATH="$TRUSTED_PATH"
 # Nothing injected through settings `env` may reach the tools this hook spawns.
 unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 
+# Verdicts and the audit log (see guard-log.sh): the message names the rule,
+# this hook's version and the line that refused (`file-v14:L412`).
+GUARD_HOOK="file"
+GUARD_VERSION=14
+# shellcheck source=hooks/guard-log.sh
+[ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
+    printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
+    exit 2
+}
+# Usage: deny_reason <reason> [rule]
 deny_reason() {
-    printf 'Blocked by claude-guard security policy: %s\n' "$1" >&2
+    local rule="${2:-L${BASH_LINENO[0]}}"
+    audit_log deny "$rule" "$1"
+    printf 'Blocked by claude-guard security policy [%s-v%s:%s]: %s\n' "$GUARD_HOOK" "$GUARD_VERSION" "$rule" "$1" >&2
     exit 2
 }
 
@@ -73,22 +94,47 @@ INPUT="$(cat)"
 #   target <path being written>    (checked against the write roots)
 #   search <Grep/Glob root dir>    (refused when it would sweep secret stores)
 #   glob   <Grep's glob>           (the files Grep reads: checked as a glob)
+#   other  1                       (not a file tool: LSP, Artifact, an MCP tool)
 # Grep's `pattern` is a content regex, not a path, so only Glob's is a target.
 # Values with control characters are refused by the parsers (exit 3).
+#
+# LSP, Artifact, WebFetch, WebSearch and the MCP tools (`mcp__*`) have no
+# known fields (any other name, or none, is judged as a file tool: fields it
+# does not have are simply absent): every
+# string of its input that is shaped like a local path is a `read` line,
+# wherever it sits (`filePath`, `files[].path`, `uri`, nested objects). A
+# value is a path when it starts like one (`/`, `~/`, `./`, `../`, `file://`,
+# `$HOME`) or when its key says so (it ends in path, file, filename, uri, dir,
+# directory, folder or cwd) and the value is no other kind of URL. Text with
+# control characters and values over 4096 characters are content (blanks and
+# line ends around a value are dropped first: a server would trim them). More than
+# 64 distinct paths in one call are refused (exit 3): nothing is waved through
+# unjudged.
 # shellcheck disable=SC2016 # jq program, not a shell expansion
 JQ_PROG='
 def s: if type == "string" then . else empty end;
 def clean: if test("[\u0000-\u001f]") then error("control character") else . end;
+def trimmed: if length <= 4352 then (sub("^[ \\t\\r\\n]+"; "") | sub("[ \\t\\r\\n]+$"; "")) else . end;
+def shaped($k): (length > 0) and (length <= 4096) and (test("[\u0000-\u001f]") | not)
+  and (test("^(/|~/|~$|\\./|\\.\\./|file://|\\$HOME|\\$\\{HOME\\})")
+       or (($k | ascii_downcase | test("(path|file|filename|uri|dir|directory|folder|cwd)$")) and (test("^[A-Za-z][A-Za-z0-9+.-]*://") | not)));
 if type != "object" then error("not an object") else . end
 | (.tool_name | if type == "string" then . else "" end) as $tool
 | (.tool_input // {}) as $ti
 | if ($ti | type) != "object" then error("tool_input") else . end
 | "tool\t\($tool | clean)",
-  (if ($ti.content | type) == "string" or ($ti.edits | type) == "array" or ($ti.new_source | type) == "string" then "write\t1" else empty end),
-  ([$ti.file_path, $ti.notebook_path, $ti.path, $ti.glob, (if $tool == "Glob" then $ti.pattern else empty end)][] | s | clean | "read\t\(.)"),
-  ([$ti.file_path, $ti.notebook_path][] | s | clean | "target\t\(.)"),
-  (if $tool == "Grep" or $tool == "Glob" then ($ti.path | s | clean | "search\t\(.)") else empty end),
-  (if $tool == "Grep" then ($ti.glob | s | clean | "glob\t\(.)") else empty end)
+  (if ($tool | test("^(LSP|Artifact|WebFetch|WebSearch)$|^mcp__") | not) then
+    (if ($ti.content | type) == "string" or ($ti.edits | type) == "array" or ($ti.new_source | type) == "string" then "write\t1" else empty end),
+    ([$ti.file_path, $ti.notebook_path, $ti.path, $ti.glob, (if $tool == "Glob" then $ti.pattern else empty end)][] | s | clean | "read\t\(.)"),
+    ([$ti.file_path, $ti.notebook_path][] | s | clean | "target\t\(.)"),
+    (if $tool == "Grep" or $tool == "Glob" then ($ti.path | s | clean | "search\t\(.)") else empty end),
+    (if $tool == "Grep" then ($ti.glob | s | clean | "glob\t\(.)") else empty end)
+  else
+    "other\t1",
+    ([$ti | paths(type == "string") as $p | {k: ([$p[] | select(type == "string")] | last // ""), v: (getpath($p) | trimmed)}
+      | select(.k as $k | .v | shaped($k)) | .v] | unique
+      | if length > 64 then error("too many paths") else .[] end | "read\t\(.)")
+  end)
 '
 PY_PROG='import json,sys
 def bad(): sys.exit(3)
@@ -104,15 +150,37 @@ def clean(v):
     if any(ord(c)<32 for c in v): bad()
     return v
 out=["tool\t"+clean(tool)]
-if isinstance(ti.get("content"),str) or isinstance(ti.get("edits"),list) or isinstance(ti.get("new_source"),str):
-    out.append("write\t1")
-fields=["file_path","notebook_path","path","glob"]+(["pattern"] if tool=="Glob" else [])
-for f in fields:
-    if isinstance(ti.get(f),str): out.append("read\t"+clean(ti[f]))
-for f in ["file_path","notebook_path"]:
-    if isinstance(ti.get(f),str): out.append("target\t"+clean(ti[f]))
-if tool in ("Grep","Glob") and isinstance(ti.get("path"),str): out.append("search\t"+clean(ti["path"]))
-if tool=="Grep" and isinstance(ti.get("glob"),str): out.append("glob\t"+clean(ti["glob"]))
+import re
+if not re.match(r"^(LSP|Artifact|WebFetch|WebSearch)$|^mcp__",tool):
+    if isinstance(ti.get("content"),str) or isinstance(ti.get("edits"),list) or isinstance(ti.get("new_source"),str):
+        out.append("write\t1")
+    fields=["file_path","notebook_path","path","glob"]+(["pattern"] if tool=="Glob" else [])
+    for f in fields:
+        if isinstance(ti.get(f),str): out.append("read\t"+clean(ti[f]))
+    for f in ["file_path","notebook_path"]:
+        if isinstance(ti.get(f),str): out.append("target\t"+clean(ti[f]))
+    if tool in ("Grep","Glob") and isinstance(ti.get("path"),str): out.append("search\t"+clean(ti["path"]))
+    if tool=="Grep" and isinstance(ti.get("glob"),str): out.append("glob\t"+clean(ti["glob"]))
+else:
+    PFX=re.compile(r"^(/|~/|~$|\./|\.\./|file://|\$HOME|\$\{HOME\})")
+    KEY=re.compile(r"(path|file|filename|uri|dir|directory|folder|cwd)$")
+    URL=re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+    acc=set()
+    def walk(v,k):
+        if isinstance(v,str):
+            if len(v)<=4352: v=v.strip(" \t\r\n")
+            if 0<len(v)<=4096 and not any(ord(c)<32 for c in v) and (PFX.match(v) or (KEY.search(k.lower()) and not URL.match(v))): acc.add(v)
+        elif isinstance(v,dict):
+            for kk,vv in v.items(): walk(vv,kk)
+        elif isinstance(v,list):
+            for vv in v: walk(vv,k)
+    try:
+        walk(ti,"")
+    except RecursionError:
+        bad()
+    if len(acc)>64: bad()
+    out.append("other\t1")
+    out+=["read\t"+v for v in sorted(acc)]
 print("\n".join(out))'
 NODE_PROG='let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
 const bad=()=>process.exit(3);let d;try{d=JSON.parse(s)}catch{bad()}
@@ -121,11 +189,21 @@ const ti=d.tool_input??{};if(typeof ti!=="object"||Array.isArray(ti))bad();
 const tool=typeof d.tool_name==="string"?d.tool_name:"";
 const clean=v=>{if(/[\u0000-\u001f]/.test(v))bad();return v};
 const out=["tool\t"+clean(tool)];
+if(!/^(LSP|Artifact|WebFetch|WebSearch)$|^mcp__/.test(tool)){
 if(typeof ti.content==="string"||Array.isArray(ti.edits)||typeof ti.new_source==="string")out.push("write\t1");
 for(const f of ["file_path","notebook_path","path","glob",...(tool==="Glob"?["pattern"]:[])])if(typeof ti[f]==="string")out.push("read\t"+clean(ti[f]));
 for(const f of ["file_path","notebook_path"])if(typeof ti[f]==="string")out.push("target\t"+clean(ti[f]));
 if((tool==="Grep"||tool==="Glob")&&typeof ti.path==="string")out.push("search\t"+clean(ti.path));
 if(tool==="Grep"&&typeof ti.glob==="string")out.push("glob\t"+clean(ti.glob));
+}else{
+const PFX=/^(\/|~\/|~$|\.\/|\.\.\/|file:\/\/|\$HOME|\$\{HOME\})/,KEY=/(path|file|filename|uri|dir|directory|folder|cwd)$/,URL=/^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const acc=new Set();
+const walk=(v,k)=>{if(typeof v==="string"){if(v.length<=4352)v=v.replace(/^[ \t\r\n]+/,"").replace(/[ \t\r\n]+$/,"");if(v.length>0&&v.length<=4096&&!/[\u0000-\u001f]/.test(v)&&(PFX.test(v)||(KEY.test(k.toLowerCase())&&!URL.test(v))))acc.add(v)}else if(Array.isArray(v)){for(const x of v)walk(x,k)}else if(v&&typeof v==="object"){for(const[kk,x]of Object.entries(v))walk(x,kk)}};
+try{walk(ti,"")}catch{bad()}
+if(acc.size>64)bad();
+out.push("other\t1");
+for(const v of [...acc].sort())out.push("read\t"+v);
+}
 console.log(out.join("\n"))})'
 
 parse_payload() {
@@ -158,12 +236,13 @@ tool$'\t'*) ;;
 *) deny_reason "unparseable hook payload" ;;
 esac
 
-TOOL="" WRITES=false
+TOOL="" WRITES=false OTHER=false
 READS=() TARGETS=() SEARCHES=() GLOBS=()
 while IFS=$'\t' read -r key value; do
     case "$key" in
     tool) TOOL="$value" ;;
     write) WRITES=true ;;
+    other) OTHER=true ;;
     read) [ -n "$value" ] && READS+=("$value") ;;
     target) [ -n "$value" ] && TARGETS+=("$value") ;;
     search) [ -n "$value" ] && SEARCHES+=("$value") ;;
@@ -174,15 +253,52 @@ done <<<"$PARSED"
 case "$TOOL" in
 Edit | MultiEdit | Write | NotebookEdit) WRITES=true ;;
 esac
+# What the audit log shows of the call: the tool and the paths it names.
+AUDIT_INPUT="$TOOL"
+_seen=$'\n'
+for _v in "${TARGETS[@]}" "${READS[@]}" "${SEARCHES[@]}" "${GLOBS[@]}"; do
+    case "$_seen" in *$'\n'"$_v"$'\n'*) continue ;; esac
+    _seen+="$_v"$'\n'
+    AUDIT_INPUT+=" $_v"
+done
 
 deny_read() {
-    printf 'Blocked by claude-guard security policy: refusing to read %s\n' "$1" >&2
-    exit 2
+    deny_reason "refusing to read $1" "L${BASH_LINENO[0]}"
 }
 
 deny_write() {
-    printf 'Blocked by claude-guard security policy: write outside project directory: %s\n' "$1" >&2
-    exit 2
+    deny_reason "write outside project directory: $1" "L${BASH_LINENO[0]}"
+}
+
+# Questions are collected and answered once, at the end (the first leads).
+# Usage: ask_later <rule> <reason>
+ASK_RULE=""
+ASK_REASON=""
+ask_later() {
+    if [ -z "$ASK_RULE" ]; then
+        ASK_RULE="$1" ASK_REASON="$2"
+    else
+        case "; $ASK_REASON; " in *"; also: $2; "* | *"; $2; "*) return 0 ;; esac
+        [ "$ASK_REASON" = "$2" ] || ASK_REASON="$ASK_REASON; also: $2"
+    fi
+}
+# Usage: finish: answer (a collected question, or the strict policy's) and end.
+finish() {
+    if [ -n "$ASK_RULE" ]; then
+        ask "$ASK_RULE" "$ASK_REASON"
+    elif [ "$POLICY_MODE" = strict ]; then
+        # Strict: nothing changes and nothing leaves unseen. Reads stay free
+        # (the secret rules above have judged them); a write, an Artifact or
+        # an MCP call is the user's call, one by one.
+        if [ "$WRITES" = true ]; then
+            [ "${OWN_STATE_ONLY:-false}" = true ] ||
+                ask "" "strict policy: every write to the project needs your confirmation"
+        elif [ "$OTHER" = true ] && [ "$TOOL" != LSP ]; then
+            ask "" "strict policy: every $TOOL call needs your confirmation"
+        fi
+    fi
+    VERDICT_REACHED=true
+    exit 0
 }
 
 # Collapse ".", ".." and duplicate slashes without touching the filesystem.
@@ -574,8 +690,13 @@ for target in "${SEARCHES[@]}"; do
 done
 
 # --- Write confinement (every tool that writes) ---
-[ "$WRITES" = true ] || exit 0
-[ "${#TARGETS[@]}" -gt 0 ] || deny_reason "write without a target path"
+# A plain read ends here; so does LSP, which only reads (definitions and
+# references also live in the toolchain's own directories).
+[ "$WRITES" = true ] || [ "$OTHER" = true ] || finish
+[ "$OTHER" = true ] && [ "$TOOL" = LSP ] && finish
+if [ "$WRITES" = true ]; then
+    [ "${#TARGETS[@]}" -gt 0 ] || deny_reason "write without a target path"
+fi
 
 # Roots: the project dir + approved scratch. Never "/", never the home, never
 # the hook's cwd: without a usable CLAUDE_PROJECT_DIR only the scratch dir is
@@ -667,6 +788,18 @@ is_inside() {
     done
     is_claude_state "$c"
 }
+# Claude Code's own working files: the scratch directories, plan files and
+# auto memory. The strict policy does not ask about them (plan mode and the
+# scratchpad keep working); it asks about what changes the project.
+is_own_state() {
+    local c="$1" r
+    for r in /tmp/claude "${_scratch:-}"; do
+        [ -n "$r" ] || continue
+        if [ "$c" = "$r" ] || [[ "$c" == "$r/"* ]]; then return 0; fi
+    done
+    is_claude_state "$c"
+}
+OWN_STATE_ONLY=true
 
 deny_outside() {
     [ -n "$PROJECT_PROBLEM" ] && deny_reason "write outside /tmp/claude refused: $PROJECT_PROBLEM: $1"
@@ -684,6 +817,41 @@ is_protected() {
     return 1
 }
 
+# --- Local paths handed to an Artifact or MCP tool ---
+# What such a tool does with a path is not known here (publish it, read it,
+# write it). Inside the project and the scratch directories it is the
+# session's own material; anywhere else on this machine, and in git metadata,
+# the user is asked. A path that exists nowhere here (`/wiki/spaces/X` of a
+# remote API: neither it nor its directory exists; `/help`: only the root
+# would be its directory) is not a local path.
+if [ "$OTHER" = true ]; then
+    for target in "${READS[@]}"; do
+        while IFS= read -r abs_target; do
+            ABS="$(lexical_path "$abs_target")"
+            CANDIDATES=("$ABS")
+            if command -v realpath >/dev/null 2>&1; then
+                R="$(realpath -m "$ABS" 2>/dev/null || true)"
+                [ -n "$R" ] && CANDIDATES+=("$R")
+            fi
+            for c in "${CANDIDATES[@]}"; do
+                case "${c,,}" in
+                */.git | */.git/* | */.gitmodules)
+                    ask_later other-git "the $TOOL tool is handed git metadata, which runs on the host: $target"
+                    continue
+                    ;;
+                esac
+                is_inside "$c" && continue
+                # (Not the root as that directory: `/help`, `/foo.*/` and a
+                # `// comment` are text, and nothing is created in / anyway.)
+                _dir="${c%/*}"
+                [ -e "$c" ] || { [ -n "$_dir" ] && [ -d "$_dir" ]; } || continue
+                ask_later other-path "the $TOOL tool is handed a path outside the project: $target"
+            done
+        done < <(absolute_forms "$target")
+    done
+    finish
+fi
+
 for target in "${TARGETS[@]}"; do
     while IFS= read -r abs_target; do
         ABS="$(lexical_path "$abs_target")"
@@ -698,6 +866,7 @@ for target in "${TARGETS[@]}"; do
 
         for c in "${CANDIDATES[@]}"; do
             is_inside "$c" || deny_outside "$target"
+            is_own_state "$c" || OWN_STATE_ONLY=false
             # Git metadata runs on the host (hooks, config, commondir, gitfiles):
             # no write under a `.git` component, nor .gitmodules, in any mode (T-01).
             case "${c,,}" in
@@ -706,6 +875,18 @@ for target in "${TARGETS[@]}"; do
             if [ "$POLICY_MODE" = strict ] && is_protected "$c"; then
                 deny_reason "strict policy protects $target (git hooks/config, MCP servers, Claude settings)"
             fi
+            # Outside strict they stay writable, with the user's consent each
+            # time (T-03): an MCP server is a program every later session
+            # starts, and settings.json holds permissions, environment and
+            # helper commands of later sessions.
+            case "$c" in
+            */.mcp.json)
+                ask_later mcp-config "this writes $target: the MCP servers in it are programs later sessions start"
+                ;;
+            */.claude/settings.json)
+                ask_later claude-settings "this writes $target: permissions, environment and helper commands of later sessions"
+                ;;
+            esac
         done
         # A hard link shares its inode with another name, possibly .git/config
         # (`ln .git/config cfg`): writing it writes that file too.
@@ -717,17 +898,10 @@ for target in "${TARGETS[@]}"; do
         # (refused in strict).
         if [ "$TOOL" = Write ] && dotenv_name "${ABS##*/}" && [ -e "${R:-$ABS}" ]; then
             [ "$POLICY_MODE" = strict ] &&
-                deny_reason "overwriting the existing $target is a destructive action (the strict policy refuses it)"
-            ASK_REASON="destructive action: this overwrites the existing $target"
+                deny_reason "overwriting the existing $target is a destructive action (the strict policy refuses it)" destructive
+            ask_later destructive "destructive action: this overwrites the existing $target"
         fi
     done < <(absolute_forms "$target")
 done
 
-if [ -n "${ASK_REASON:-}" ]; then
-    ASK_REASON="$(printf '%s' "$ASK_REASON" | tr -d '\000-\037')"
-    ASK_REASON="${ASK_REASON//\\/\\\\}"
-    ASK_REASON="${ASK_REASON//\"/\\\"}"
-    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-guard: %s"}}\n' "$ASK_REASON"
-fi
-
-exit 0
+finish

@@ -12,14 +12,6 @@
   "allowManagedHooksOnly": true,
   "permissions": {
     "disableBypassPermissionsMode": "disable",
-    "ask": [
-      "Bash(git push *)",
-      "Bash(git reset --hard *)",
-      "Bash(git clean *)",
-      "Bash(git rebase *)",
-      "Bash(rm -rf *)",
-      "Bash(docker system prune *)"
-    ],
     "deny": [
       "Read(./.env)",
       "Read(./.env.*)",
@@ -53,7 +45,6 @@
       "Bash(su *)",
       "Bash(rm -rf /*)",
       "Bash(mkfs *)",
-      "Bash(dd *)",
       "Bash(shutdown *)",
       "Bash(reboot *)",
       "Bash(docker * --privileged *)",
@@ -84,6 +75,7 @@
       "Edit(~/.config/systemd/**)",
       "Edit(~/.ssh/**)",
       "Edit(~/.local/share/claude/**)",
+      "Edit(~/.local/state/claude-guard/**)",
       "Bash(flatpak-spawn *)",
       "Bash(host-spawn *)",
       "Bash(distrobox-host-exec *)",
@@ -96,6 +88,7 @@
     "PreToolUse": [
       {
         "matcher": "Bash",
+        "onFailure": "block",
         "hooks": [
           {
             "type": "command",
@@ -105,7 +98,8 @@
         ]
       },
       {
-        "matcher": "Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep",
+        "matcher": "Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep|LSP|Artifact|WebFetch|mcp__.*",
+        "onFailure": "block",
         "hooks": [
           {
             "type": "command",

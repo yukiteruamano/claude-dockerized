@@ -49,9 +49,21 @@ the same first-match semantics (`new RegExp(pattern, flags ?? "i")`).
 
 A rule may carry `admin_bypass: true` (upstream flag for rules aimed at cloud
 tenants): `balanced` mode drops those, plus the IDs listed as excluded in
-`hooks/guard-eval.js` (broad whole-string rules that fire on ordinary development);
-`strict` keeps every rule; `none` skips the vendored set and keeps only the
-built-in backstops.
+`hooks/guard-eval.js` (broad whole-string rules that fire on ordinary development;
+since bash hook v20 also `cat-secret`, `ld-preload`, `ld-library-path`, `curl-sh-1`,
+`wget-sh` and `curl-bash`: the hook judges secret reads by the word a reader names,
+lets `LD_LIBRARY_PATH=… cmd` and `LD_PRELOAD=… cmd` through (a library the session
+can load is a program it can run) and asks before a download is piped into a shell). `strict` refuses the same set as balanced;
+a match of any other rule is answered `review|<id>|<reason>` and becomes the reason
+of the question strict asks about every command, and an upload rule (`curl-post-1`,
+`curl-post-2`, `curl-form`, `curl-put`) that matches outside the command's data words
+is answered `upload|<id>|<reason>`, which the hook refuses unless it saw the request
+go to this machine. `none` skips the vendored set and keeps only the built-in
+backstops.
+
+The tool rules judge the command without its data words (`CGB_DATA`: grep patterns,
+commit messages, text echoed or here-documented into a file are blanked by the
+hook), the prompt-injection rules its literal form (`CGB_LITERAL`).
 
 To refresh the rules, replace the JSON files here (keeping the
 `[{ "id", "pattern", "reason", "flags"? }]` shape), re-apply the local changes

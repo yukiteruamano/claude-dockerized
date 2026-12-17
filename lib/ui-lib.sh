@@ -47,6 +47,16 @@ _ui_line() {
     fi
 }
 
+# Emphasized text, no newline: bold where color is on, plain otherwise.
+# Usage: ui_emph <fd> <text>
+ui_emph() {
+    if _ui_color_on "$1"; then
+        printf '\033[1m%s\033[0m' "$2" >&"$1"
+    else
+        printf '%s' "$2" >&"$1"
+    fi
+}
+
 print_info() { _ui_line 1 $'\033[0;34m' "$UI_SYM_INFO" "$1"; }
 print_success() { _ui_line 1 $'\033[0;32m' "$UI_SYM_OK" "$1"; }
 print_warning() { _ui_line 2 $'\033[1;33m' "$UI_SYM_WARN" "$1"; }

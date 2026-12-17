@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 export const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-export const HOOK_FILES = ["claude-guard-bash.sh", "claude-guard-file.sh", "guard-eval.js"];
+export const HOOK_FILES = ["claude-guard-bash.sh", "claude-guard-file.sh", "guard-log.sh", "guard-eval.js"];
 export const POLICY_FILES = [
   "unsafe-tool-patterns.json",
   "prompt-injection-patterns.json",
@@ -58,7 +58,7 @@ export const cleanup = (...dirs) => {
 // `omit`. Used to exercise the jq/python3/node fallback paths.
 const HOOK_TOOLS = [
   "bash", "cat", "dirname", "tr", "sed", "grep", "realpath", "jq", "python3",
-  "node", "head", "readlink", "env", "printf", "timeout",
+  "node", "head", "readlink", "env", "printf", "timeout", "id", "stat", "mkdir", "mv",
 ];
 export function restrictedPath(omit = []) {
   const dir = mkdtempSync(join(tmpdir(), "guard-path-"));
@@ -78,6 +78,20 @@ export function which(tool) {
   return null;
 }
 
+// The suites also run inside a guarded session (claude-guarded exports its
+// session policy, its hardening switch and the audit log location): none of
+// that may reach the hooks under test, or a `none` case is judged as
+// `balanced` and the suite's verdicts land in the user's audit log.
+const SESSION_VARS = [
+  "CLAUDE_GUARD_SESSION_POLICY",
+  "CLAUDE_GUARD_GIT_HARDENING",
+  "CLAUDE_GUARD_AUDIT_LOG",
+  "CLAUDE_GUARDED",
+];
+const baseEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([k]) => !SESSION_VARS.includes(k)),
+);
+
 // Run one hook the way Claude Code does: the script itself is executed, so its
 // shebang (and what it does about BASH_ENV) is part of what is tested.
 // `payload` is serialized to JSON unless `raw` (a string) is given.
@@ -88,7 +102,7 @@ export function runHook(stage, script, { mode = "balanced", payload, raw, env = 
     input,
     encoding: "utf8",
     cwd,
-    env: { ...process.env, CLAUDE_GUARD_POLICY: mode, ...env },
+    env: { ...baseEnv, CLAUDE_GUARD_POLICY: mode, ...env },
   });
   const code = res.status ?? -1;
   const stderr = res.stderr ?? "";

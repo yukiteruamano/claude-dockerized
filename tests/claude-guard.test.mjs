@@ -163,7 +163,7 @@ const alwaysDenyBash = [
   "cat .env.example && cat .env",
 ];
 
-// Allowed in every mode.
+// Allowed in balanced/none; strict asks about every command it does not refuse.
 const alwaysAllowBash = [
   "cat .env.example",
   "pnpm install",
@@ -205,7 +205,8 @@ const alwaysAllowBash = [
   "typescript-language-server --stdio",
 ];
 
-// Allowed in balanced/none, blocked in strict (upstream behaviour).
+// Allowed in balanced/none. Strict used to refuse them on a vendored rule
+// that fires on ordinary development; now it asks, like for every command.
 const devIdioms = [
   `for f in *.sh; do bash -n "$f"; done`,
   "cd .. && ls",
@@ -235,6 +236,8 @@ const devIdioms = [
 // guard-failure-modes.test.mjs).
 for (const mode of ["balanced", "strict", "none", "off"]) {
   const effective = mode === "off" ? "none" : mode;
+  // What is not refused: allowed, or (strict) the user is asked each time.
+  const free = effective === "strict" ? "ask" : "allow";
   const beval = bashEval(mode);
   const readEval = fileEval(mode, "Read");
   const editEval = fileEval(mode, "Edit");
@@ -246,10 +249,10 @@ for (const mode of ["balanced", "strict", "none", "off"]) {
     assert(mode, "bash", value, beval(value), "deny");
   }
   for (const value of alwaysAllowBash) {
-    assert(mode, "bash", value, beval(value), "allow");
+    assert(mode, "bash", value, beval(value), free);
   }
   for (const value of devIdioms) {
-    assert(mode, "bash", value, beval(value), effective === "strict" ? "deny" : "allow");
+    assert(mode, "bash", value, beval(value), free);
   }
 
   // File reads: secrets denied (incl. symlink escape), templates/sources allowed.
@@ -272,9 +275,9 @@ for (const mode of ["balanced", "strict", "none", "off"]) {
   assert(mode, "read", join(PROJECT, "src/a.ts"), readEval(join(PROJECT, "src/a.ts")), "allow");
 
   // Writes confined to the project + /tmp/claude.
-  assert(mode, "edit", join(PROJECT, "src/new.ts"), editEval(join(PROJECT, "src/new.ts")), "allow");
-  assert(mode, "edit", "src/new.ts", editEval("src/new.ts"), "allow");
-  assert(mode, "write", join(PROJECT, "src/new.ts"), writeEval(join(PROJECT, "src/new.ts")), "allow");
+  assert(mode, "edit", join(PROJECT, "src/new.ts"), editEval(join(PROJECT, "src/new.ts")), free);
+  assert(mode, "edit", "src/new.ts", editEval("src/new.ts"), free);
+  assert(mode, "write", join(PROJECT, "src/new.ts"), writeEval(join(PROJECT, "src/new.ts")), free);
   assert(mode, "edit", "/tmp/claude/probe.txt", editEval("/tmp/claude/probe.txt"), "allow");
   assert(mode, "write", "/tmp/claude/probe.txt", writeEval("/tmp/claude/probe.txt"), "allow");
   assert(mode, "edit", "/etc/passwd", editEval("/etc/passwd"), "deny");

@@ -16,12 +16,15 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=19
+# CLAUDE_GUARD_VERSION=20
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
 # settings can inject env vars; default "balanced"; unknown values → strict):
-#   strict   — every vendored policy pattern is enforced as-is.
+#   strict   — for repositories you do not trust: everything balanced refuses,
+#              plus destructive actions and uploads of local data are refused,
+#              and every other command is asked about (permissionDecision
+#              "ask": no allow rule, auto mode or accept-edits skips it).
 #   balanced — cloud-tenant rules, admin_bypass rules and patterns that fire on
 #              ordinary local development are dropped (recommended).
 #   none     — vendored patterns disabled entirely ("off" accepted as alias);
@@ -35,8 +38,11 @@
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
 # `set -u` error or a crash exits 1, which Claude Code treats as a
-# non-blocking hook error and runs the tool anyway.
-trap 'case $? in 0 | 2) ;; *) exit 2 ;; esac' EXIT
+# non-blocking hook error and runs the tool anyway. An exit 0 is an allow only
+# at the end of the judgment: one that comes from anywhere else (a sourced
+# file that exits, a stray `exit`) is refused too.
+VERDICT_REACHED=false
+trap 'case $? in 0) [ "$VERDICT_REACHED" = true ] || { printf "Blocked by claude-guard security policy: the hook ended before its verdict\n" >&2; exit 2; } ;; 2) ;; *) exit 2 ;; esac' EXIT
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 POLICIES_DIR="$HOOK_DIR/policies"
@@ -52,8 +58,25 @@ export PATH="$TRUSTED_PATH"
 # Nothing injected through settings `env` may reach the tools this hook spawns.
 unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT
 
+# --- Verdicts and the audit log ---
+# Every refusal and every question goes through one place. The message Claude
+# reads names the rule: this hook's version and the line of the rule that
+# fired (`bash-v20:L931`), a rule name, or a policy id. guard-log.sh (shared
+# with the file hook) writes one JSON line per verdict to the audit log and
+# prints the "ask" answer.
+GUARD_HOOK=bash
+GUARD_VERSION=20
+# shellcheck source=hooks/guard-log.sh
+[ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
+    printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
+    exit 2
+}
+
+# Usage: deny_reason <reason> [rule]: refuse with an explanation.
 deny_reason() {
-    printf 'Blocked by claude-guard security policy: %s\n' "$1" >&2
+    local rule="${2:-L${BASH_LINENO[0]}}"
+    audit_log deny "$rule" "$1"
+    printf 'Blocked by claude-guard security policy [%s-v%s:%s]: %s\n' "$GUARD_HOOK" "$GUARD_VERSION" "$rule" "$1" >&2
     exit 2
 }
 
@@ -109,7 +132,11 @@ print(ti.get("command","") if isinstance(ti,dict) else "")' 2>/dev/null <<<"$INP
     printf '%s' "$INPUT"
 }
 CMD="$(extract_command)" || deny_reason "unparseable hook payload"
-[ -z "$CMD" ] && exit 0
+if [ -z "$CMD" ]; then
+    VERDICT_REACHED=true
+    exit 0
+fi
+AUDIT_INPUT="$CMD"
 # A huge command could keep the regex engines busy past the hook timeout, and
 # Claude Code runs the tool when a hook times out (T-11). Real commands are far
 # below this; file content belongs in the Write tool.
@@ -136,12 +163,17 @@ NORM="$(printf '%s' "$CMD" | sed -e 's/\${IFS[^}]*}/ /gI' -e 's/\$IFS\(\$[0-9@*]
         -e 's/(^|[^\\])\$""/\1""/g' \
         -e 'ta')"
 
+# A built-in rule matched: the rule is the line that called (the message
+# repeats the command, as before).
 deny() {
-    printf 'Blocked by claude-guard security policy: %s\n' "$CMD" >&2
+    local rule="L${BASH_LINENO[0]}"
+    audit_log deny "$rule" ""
+    printf 'Blocked by claude-guard security policy [%s-v%s:%s]: %s\n' "$GUARD_HOOK" "$GUARD_VERSION" "$rule" "$CMD" >&2
     exit 2
 }
 
 deny_policy() {
+    audit_log deny "policy/$1" "$2"
     printf 'Blocked by workspace policy (policy/%s): %s\n' "$1" "$2" >&2
     exit 2
 }
@@ -183,6 +215,25 @@ LIT_PARTS=()  # its pieces, joined once (string appends in a loop are quadratic)
 SH_CODE=false # text is parsed again as code somewhere (interpreter code, a variable as the command)
 W=()
 CI=-1
+# The command line without its data (DATA_TEXT, T-26): the text rules below
+# refuse a command for a word it holds, and a search pattern, a commit message,
+# text echoed into a file and a here-document written by cat or tee are not
+# commands. DAT_PARTS holds the top-level tokens as read (comments left out);
+# sh_mark_data blanks the tokens of the words that are data, one simple
+# command at a time, and only where the analysis is sure:
+#   - the pattern of grep, rg, ag, ack and git grep (not -e/-f forms);
+#   - the messages of git commit, tag, stash, notes and merge;
+#   - the arguments of echo and printf, and the body of a here-document read
+#     by cat or tee, when nothing can run them: the command stands alone at
+#     the top level (no pipe, group, loop, function or wrapper before it), no
+#     word of it holds a substitution, and it writes to no descriptor but 1/2.
+# A word with $(...) or backticks is never blanked (the one exception: a
+# string that is exactly `$(cat <<'EOF' ... EOF)`, the usual way to pass a
+# long message). Everything else stays as written, so a data word cannot hide
+# a command: `echo x | sh`, `watch echo …`, `cat <<EOF | sh`, `grep p ~/.netrc`
+# and `git commit -m "$(cat ~/.netrc)"` are judged in full.
+DAT_PARTS=()
+DAT_FLAT=true # no group, loop, condition or function opened so far
 
 # Usage: sh_load <segment index>: its words into W (no subshell). One `read`
 # splits the entry: string surgery in a loop would be quadratic on long ones.
@@ -246,6 +297,191 @@ cmd_index() {
         esac
         CI="$i"
         return 0
+    done
+    return 0
+}
+
+# Usage: git_sub: GSUB/GSUB_AT for W (command index CI), past git's options.
+git_sub() {
+    local i="$CI"
+    GSUB="" GSUB_AT=-1
+    [ "$i" -ge 0 ] && [ "${W[i]##*/}" = git ] || return 0
+    for ((i = i + 1; i < ${#W[@]}; i++)); do
+        case "${W[i]}" in
+        -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) i=$((i + 1)) ;;
+        -*) ;;
+        *) break ;;
+        esac
+    done
+    GSUB="${W[i]:-}"
+    GSUB_AT="$i"
+}
+
+# Usage: grep_pattern_index: GPI = index in W of a grep-family command's
+# search pattern (grep, rg, ag, ack, git grep), else -1. An option that
+# supplies the pattern makes every positional a file.
+grep_pattern_index() {
+    local i="$CI" k w n=${#W[@]}
+    GPI=-1
+    [ "$i" -ge 0 ] || return 0
+    if [ "${W[i]##*/}" = git ]; then
+        for ((i = i + 1; i < n; i++)); do
+            case "${W[i]}" in
+            -C | -c) i=$((i + 1)) ;;
+            -*) ;;
+            *) break ;;
+            esac
+        done
+        [ "${W[i]:-}" = grep ] || return 0
+    else
+        case "${W[i]##*/}" in grep | egrep | fgrep | zgrep | rg | ag | ack) ;; *) return 0 ;; esac
+    fi
+    for ((k = i + 1; k < n; k++)); do
+        [[ "${W[k]}" =~ ^(-[A-Za-z]*[ef]|--(regexp|file|match|files)(=.*)?)$ ]] && return 0
+    done
+    for ((k = i + 1; k < n; k++)); do
+        w="${W[k]}"
+        if [ "$w" = "--" ]; then
+            [ $((k + 1)) -lt "$n" ] && GPI=$((k + 1))
+            return 0
+        fi
+        case "$w" in
+        ">" | ">>" | "<" | "<<<")
+            k=$((k + 1))
+            continue
+            ;;
+        esac
+        if [[ "$w" =~ ^(-[ABCmgtTdDjM]|--(include|exclude|exclude-dir|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context|colou?r|sort|threads|encoding))$ ]]; then
+            k=$((k + 1))
+            continue
+        fi
+        [[ "$w" == -* ]] && continue
+        GPI="$k"
+        return 0
+    done
+}
+
+# Usage: sh_pure_heredoc_text <string>: true when the inside of a
+# double-quoted string is exactly one `$(cat <<'DELIM' ... DELIM)`, nothing
+# before or after it, and its body runs nothing (a quoted delimiter, or no
+# substitution in the body): text handed over as one argument.
+sh_pure_heredoc_text() {
+    local t="$1" head delim quoted=false strip=false nl=$'\n'
+    t="${t#"${t%%[![:space:]]*}"}"
+    t="${t%"${t##*[![:space:]]}"}"
+    [[ "$t" == '$(cat <<'* && "$t" == *')' ]] || return 1
+    t="${t#'$(cat <<'}"
+    t="${t%')'}"
+    [[ "$t" == *"$nl"* ]] || return 1
+    head="${t%%"$nl"*}"
+    t="${t#*"$nl"}"
+    if [[ "$head" == -* ]]; then
+        strip=true
+        head="${head#-}"
+    fi
+    head="${head#"${head%%[![:space:]]*}"}"
+    head="${head%"${head##*[![:space:]]}"}"
+    case "$head" in
+    \'*\')
+        delim="${head:1:${#head}-2}"
+        quoted=true
+        ;;
+    *) delim="$head" ;;
+    esac
+    [[ "$delim" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    sh_heredoc_split "$t" "$delim" "$strip" || return 1
+    [ -z "${HD_REST//[[:space:]]/}" ] || return 1
+    if [ "$quoted" = false ]; then
+        case "$HD_BODY" in *'$'* | *'`'*) return 1 ;; esac
+    fi
+    return 0
+}
+
+# The data words of the top-level simple command sh_scan just closed (its
+# locals, dynamic scope: seg, segidx, seg_fd, line_cmd): their tokens are
+# blanked in DAT_PARTS. See DATA_TEXT above for what counts and why.
+# Usage: sh_mark_data <piped>
+sh_mark_data() {
+    local piped="$1" i=0 n=${#seg[@]} name k j idx first alone=true IFS=$' \t\n'
+    local -a data=()
+    line_cmd=""
+    # The command word as written: past assignments and redirections, and the
+    # keywords that only start a command (which open a compound command).
+    while [ "$i" -lt "$n" ]; do
+        case "${seg[i]}" in
+        ">" | ">>" | "<" | "<<<")
+            i=$((i + 2))
+            continue
+            ;;
+        if | then | else | elif | do | while | until | '!')
+            [ "${seg[i]}" = '!' ] || DAT_FLAT=false
+            i=$((i + 1))
+            continue
+            ;;
+        esac
+        if [[ "${seg[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+            i=$((i + 1))
+            continue
+        fi
+        break
+    done
+    [ "$i" -lt "$n" ] || return 0
+    name="${seg[i]##*/}"
+    case "$name" in for | case | select | function | coproc | done | fi | 'esac') DAT_FLAT=false ;; esac
+    # Output that something else may run, or a word the analysis did not read
+    # whole: this command's own arguments stay as written.
+    [ "$piped" = 0 ] && [ "$DAT_FLAT" = true ] && [ "$seg_fd" = false ] || alone=false
+    for idx in "${segidx[@]}"; do [ "$idx" = x ] && alone=false; done
+    W=("${seg[@]}")
+    CI="$i"
+    case "$name" in
+    grep | egrep | fgrep | zgrep | rg | ag | ack)
+        grep_pattern_index
+        [ "$GPI" -ge 0 ] && data+=("$GPI")
+        ;;
+    git)
+        git_sub
+        case "$GSUB" in
+        grep)
+            grep_pattern_index
+            [ "$GPI" -ge 0 ] && data+=("$GPI")
+            ;;
+        commit | tag | stash | notes | merge)
+            for ((k = GSUB_AT + 1; k < n; k++)); do
+                case "${seg[k]}" in
+                -m | --message | -[a-zA-Z]*m) [ $((k + 1)) -lt "$n" ] && data+=($((k + 1))) ;;
+                --message=* | -m?*) data+=("$k") ;;
+                esac
+            done
+            ;;
+        esac
+        ;;
+    echo | printf)
+        if [ "$alone" = true ]; then
+            for ((k = i + 1; k < n; k++)); do
+                case "${seg[k]}" in
+                ">" | ">>" | "<" | "<<<")
+                    k=$((k + 1))
+                    continue
+                    ;;
+                esac
+                # Text only: a word with an expansion prints what the
+                # variable holds (`echo $API_KEY`).
+                case "${seg[k]}" in *'$'* | *'`'*) continue ;; esac
+                data+=("$k")
+            done
+        fi
+        ;;
+    cat | tee) [ "$alone" = true ] && line_cmd="$name" ;;
+    esac
+    for k in "${data[@]}"; do
+        idx="${segidx[k]:-}"
+        [ -n "$idx" ] && [ "$idx" != x ] || continue
+        first=true
+        for j in $idx; do
+            if [ "$first" = true ]; then DAT_PARTS[j]="_"; else DAT_PARTS[j]=""; fi
+            first=false
+        done
     done
     return 0
 }
@@ -403,7 +639,10 @@ sh_heredoc_split() {
 _sh_flush_word() {
     if [ "$have" = true ]; then
         if [ "$skip_word" = true ]; then
+            # The target of >& or <&: a descriptor other than 1 and 2 may be
+            # anything (`exec 3> >(sh)`).
             skip_word=false
+            [ "$word" = 1 ] || [ "$word" = 2 ] || seg_fd=true
         elif [ "$heredoc_next" = true ]; then
             # The delimiter as bash reads it: the whole word, quotes removed
             # (`'EOF'X` is EOFX). Quoted in any part, the body is text; else
@@ -412,7 +651,9 @@ _sh_flush_word() {
             pending+=("$word")
             pending_q+=("$word_quoted")
         else
-            _sh_push "$word"
+            # (with the tokens the word was read from; "x" when a
+            # substitution is part of it: see sh_mark_data)
+            if [ "$wtaint" = true ]; then _sh_push "$word" x; else _sh_push "$word" "${wparts# }"; fi
             case "${word##*/}" in bash | rbash | sh | zsh | dash | ksh | ksh93 | mksh | ash | csh | tcsh | fish | nu | pwsh | xonsh | busybox | eval | source | .) line_shell=true ;; esac
         fi
     fi
@@ -420,16 +661,27 @@ _sh_flush_word() {
     have=false
     in_param=false
     word_quoted=false
+    wparts=""
+    wtaint=false
+    wflushed=true
 }
 # The current command's words: `words` outside substitutions, `cur` inside
 # one (the outer command's words stay untouched in `words`, so opening and
 # closing a substitution costs nothing in a long command; a substitution
 # inside another saves the enclosing one's words on `cur_stack`).
-_sh_push() { if [ "${#mk[@]}" -eq 0 ]; then words+=("$1"); else cur+=("$1"); fi; }
+# `widx` runs parallel to `words`: the DAT_PARTS indices of each word's tokens.
+_sh_push() {
+    if [ "${#mk[@]}" -eq 0 ]; then
+        words+=("$1")
+        widx+=("${2:-}")
+    else
+        cur+=("$1")
+    fi
+}
 _sh_set_last() { if [ "${#mk[@]}" -eq 0 ]; then words[-1]="$1"; else cur[-1]="$1"; fi; }
 _sh_pop_last() {
     if [ "${#mk[@]}" -eq 0 ]; then
-        [ "${#words[@]}" -gt 0 ] && unset 'words[-1]'
+        [ "${#words[@]}" -gt 0 ] && unset 'words[-1]' 'widx[-1]'
     else
         [ "${#cur[@]}" -gt 0 ] && unset 'cur[-1]'
     fi
@@ -439,10 +691,12 @@ _sh_pop_last() {
 _sh_flush_segment() {
     _sh_flush_word
     local w follow=false nest=0
-    local -a seg
+    local -a seg segidx=()
     if [ "${#mk[@]}" -eq 0 ]; then
         seg=("${words[@]}")
+        segidx=("${widx[@]}")
         words=()
+        widx=()
     else
         seg=("${cur[@]}")
         cur=()
@@ -450,6 +704,9 @@ _sh_flush_segment() {
     if [ "${#seg[@]}" -gt 0 ]; then
         [ "$nested_in" = 1 ] || [ "${#mk[@]}" -gt 0 ] || [ "$group" -gt 0 ] && nest=1
         sh_record "${1:-0}" "$nest" "${seg[@]}"
+        line_nseg=$((line_nseg + 1))
+        line_cmd=""
+        [ "$depth" -eq 0 ] && [ "${#mk[@]}" -eq 0 ] && sh_mark_data "${1:-0}"
         # Only a command that can run another command line is followed.
         for w in "${seg[@]}"; do
             case "${w##*/}" in
@@ -464,6 +721,7 @@ _sh_flush_segment() {
         done
         [ "$follow" = true ] && sh_follow "$depth" "${seg[@]}"
     fi
+    seg_fd=false
     return 0
 }
 
@@ -497,6 +755,7 @@ _sh_close_subst() {
     word="${stk_word[-1]}$ph"
     unset 'stk_word[-1]'
     have=true
+    wtaint=true
 }
 
 # Usage: sh_scan <depth> <command line> [nested]: appends its segments.
@@ -509,7 +768,8 @@ sh_scan() {
     local LC_ALL=C
     local tok prev word have in_param skip_word heredoc_next line_shell lt_run consumed restart pre off d k amp group
     local word_quoted in_comment keep_state=false ansi hd_body
-    local -a words pending pending_q mk stk_word cur cur_stack
+    local dpi=-1 wparts wtaint wflushed w0 h0 seg_fd line_nseg line_cmd hd_data
+    local -a words pending pending_q mk stk_word cur cur_stack widx
     while [ -n "$s" ]; do
         if [ "$keep_state" = true ]; then
             # Read again from a newline the tokens ran past (a comment's quote):
@@ -518,10 +778,12 @@ sh_scan() {
         else
             prev="" word="" have=false in_param=false skip_word=false heredoc_next=false line_shell=false
             lt_run=0 consumed=0 restart="" amp=false group=0 word_quoted=false in_comment=false
-            words=() pending=() pending_q=() mk=() stk_word=() cur=() cur_stack=()
+            words=() pending=() pending_q=() mk=() stk_word=() cur=() cur_stack=() widx=()
+            wparts="" wtaint=false wflushed=false seg_fd=false line_nseg=0 line_cmd=""
         fi
         while IFS= read -r -d '' tok; do
             consumed=$((consumed + ${#tok}))
+            w0="$word" h0="$have" wflushed=false
             if [ "$in_comment" = true ]; then
                 # A comment runs nothing and ends at its newline; a backtick
                 # still closes the substitution it is in (bash cuts `...` first).
@@ -560,6 +822,8 @@ sh_scan() {
                 "'"*"'" | '"'*'"' | "\$'"*"'") LIT_PARTS+=("_") ;;
                 *) LIT_PARTS+=("$tok") ;;
                 esac
+                dpi=${#DAT_PARTS[@]}
+                DAT_PARTS+=("$tok")
             fi
             if [ "$tok" = "<" ]; then
                 lt_run=$((lt_run + 1))
@@ -602,18 +866,32 @@ sh_scan() {
                             # (copied first: the nested scan splits its own)
                             hd_body="$HD_BODY"
                             restart="$HD_REST"
+                            # Text for the data form too when cat or tee, alone
+                            # on its line, reads it and nothing in it runs.
+                            hd_data=false
+                            [ "$line_nseg" -eq 1 ] && [ -n "$line_cmd" ] && hd_data=true
                             if [ "${pending_q[k]}" = false ]; then
-                                case "$hd_body" in *'$('* | *'`'*) sh_quoted_subst "$depth" "$hd_body" ;; esac
+                                # An unquoted delimiter expands the body:
+                                # variables are written out, substitutions run.
+                                case "$hd_body" in *'$'*) hd_data=false ;; esac
+                                case "$hd_body" in *'$('* | *'`'*)
+                                    hd_data=false
+                                    sh_quoted_subst "$depth" "$hd_body"
+                                    ;;
+                                esac
                             fi
+                            [ "$depth" -eq 0 ] && [ "$hd_data" = false ] && DAT_PARTS+=($'\n'"$hd_body")
                             [ -n "$restart" ] || break
                         done
-                        [ "$depth" -eq 0 ] && LIT_PARTS+=($'\n')
+                        [ "$depth" -eq 0 ] && LIT_PARTS+=($'\n') && DAT_PARTS+=($'\n')
                         [ -n "$restart" ] || restart=" "
                         break
                     fi
                     pending=()
                     pending_q=()
                     line_shell=false
+                    line_nseg=0
+                    line_cmd=""
                 else
                     _sh_flush_word
                 fi
@@ -638,7 +916,11 @@ sh_scan() {
                 ;;
             '"'*'"')
                 tok="${tok:1:${#tok}-2}"
-                case "$tok" in *'$('* | *'`'*) sh_quoted_subst "$depth" "$tok" ;; esac
+                case "$tok" in *'$('* | *'`'*)
+                    sh_quoted_subst "$depth" "$tok"
+                    sh_pure_heredoc_text "$tok" || wtaint=true
+                    ;;
+                esac
                 tok="${tok//\\\"/\"}"
                 word+="${tok//\\\\/\\}"
                 have=true
@@ -664,6 +946,7 @@ sh_scan() {
                 else
                     _sh_flush_segment
                     group=$((group + 1))
+                    [ "$depth" -eq 0 ] && DAT_FLAT=false
                 fi
                 ;;
             ')')
@@ -681,6 +964,7 @@ sh_scan() {
                 else
                     _sh_flush_segment
                     group=$((group + 1))
+                    [ "$depth" -eq 0 ] && DAT_FLAT=false
                 fi
                 ;;
             '}')
@@ -726,6 +1010,11 @@ sh_scan() {
                 have=true
                 ;;
             esac
+            # The token is part of the word being read.
+            if [ "$depth" -eq 0 ] && [ "$have" = true ] &&
+                { [ "$word" != "$w0" ] || [ "$h0" = false ] || [ "$wflushed" = true ]; }; then
+                wparts+=" $dpi"
+            fi
             prev="$tok"
         done < <(printf '%s' "$s" | grep -oaEz "$SH_TOKEN_RE")
         if [ -z "$restart" ]; then
@@ -793,11 +1082,35 @@ remote_flow_ok() {
 }
 
 sh_scan 0 "$NORM"
-join_literal() {
+join_parts() {
     local IFS=
     LITERAL="${LIT_PARTS[*]}"
+    DATA_TEXT="${DAT_PARTS[*]}"
 }
-join_literal
+join_parts
+# Nothing but comments (or nothing read at all): the text as written.
+[ -n "${DATA_TEXT//[[:space:]]/}" ] || DATA_TEXT="$NORM"
+
+# Verdicts that are not a refusal are collected and answered once, at the end.
+# Usage: ask_later <rule> <reason>: the user is asked (the first reason leads).
+# Usage: refuse_in_strict <rule> <reason>: asked about, refused in strict.
+ASK_RULE=""
+ASK_REASON=""
+ask_later() {
+    if [ -z "$ASK_RULE" ]; then
+        ASK_RULE="$1" ASK_REASON="$2"
+    else
+        ASK_REASON="$ASK_REASON; also: $2"
+    fi
+}
+refuse_in_strict() {
+    [ "$POLICY_MODE" = strict ] &&
+        deny_reason "$2 (the strict policy refuses it). Ask the user to run it themselves if it is really wanted." "$1"
+    ask_later "$1" "$2"
+}
+# A vendored rule only the strict set holds matched: named when strict asks.
+STRICT_REVIEW=""
+STRICT_UPLOAD=false
 
 # --- Vendored policy patterns (exact JS RegExp semantics via node) ---
 # An allow match (templates, public keys) only removes the matched tokens; the
@@ -817,6 +1130,7 @@ if [ "$POLICY_MODE" != "none" ]; then
     command -v node >/dev/null 2>&1 || deny_reason "policy engine unavailable (node not found on the trusted path)"
     command -v timeout >/dev/null 2>&1 || deny_reason "policy engine deadline unavailable (timeout not found on the trusted path)"
     export CGB_CMD="$CMD"
+    export CGB_DATA="$DATA_TEXT"
     export CGB_LITERAL="$LITERAL"
     export CGB_POLICY_MODE="$POLICY_MODE"
     export CGB_POLICIES_DIR="$POLICIES_DIR"
@@ -837,18 +1151,35 @@ if [ "$POLICY_MODE" != "none" ]; then
             deny_policy "$_rid" "$_reason"
         fi
         ;;
+    review\|*)
+        # Strict: a rule balanced leaves out (it fires on ordinary
+        # development) is no refusal; it is the reason shown when asking.
+        _rid="${VENDORED_RESULT#review|}"
+        _rid="${_rid%%|*}"
+        STRICT_REVIEW="policy/$_rid: ${VENDORED_RESULT#review|*|}"
+        ;;
+    upload\|*)
+        # Strict: an upload rule matched outside the data words. Refused at
+        # the end unless a command was seen to address this machine only.
+        _rid="${VENDORED_RESULT#upload|}"
+        _rid="${_rid%%|*}"
+        STRICT_REVIEW="policy/$_rid: ${VENDORED_RESULT#upload|*|}"
+        STRICT_UPLOAD=true
+        ;;
     error\|*) deny_reason "${VENDORED_RESULT#error|}" ;;
     *) deny_reason "unexpected policy engine output" ;;
     esac
 fi
 
 # --- Built-in backstops (mode-independent) ---
+# The text rules judge the command without its data (DATA_TEXT, see the shell
+# analysis): a grep pattern, a commit message, text echoed into a file and a
+# here-document written by cat are not commands.
 # Quotes and backslashes do not end a word in the shell: `.e""nv`,
 # `id_ed"25519"` and `.e\nv` run as `.env` and `id_ed25519`, so the backstops
 # also see the form without them (T-26).
-UNQUOTED="$(printf '%s' "$NORM" | tr -d '"'"'"'\\')"
-T="$CMD
-$NORM
+UNQUOTED="$(printf '%s' "$DATA_TEXT" | tr -d '"'"'"'\\')"
+T="$DATA_TEXT
 $UNQUOTED"
 # Path words as the kernel reads them (Pi's normalizePathWords): `//` is `/`,
 # `/./` and a trailing `/.` vanish, `x/..` goes back up, and the home
@@ -963,10 +1294,31 @@ match '(^|[^[:alnum:]_])(docker|podman)[[:space:]]+([^|;&]*[[:space:]])?(-H|--(r
 match '(^|[;&|(`{!]|\$\()[[:space:]]*(pkexec|doas|run0|su)([[:space:]]|$)' && deny
 match '(^|[^[:alnum:]_.-])systemctl[[:space:]][^|;&]*--user[^|;&]*[[:space:]](enable|reenable|start|restart|reload|link|edit|preset|unmask|daemon-reload|import-environment|set-environment|revert)([^[:alnum:]_-]|$)' && deny
 match '(^|[^[:alnum:]_.-])systemctl([[:space:]][^|;&]*)?[[:space:]](enable|reenable|start|restart|reload|link|edit|preset|unmask|daemon-reload|import-environment|set-environment|revert)[^|;&]*--user([^[:alnum:]_-]|$)' && deny
-if match '(^|[^[:alnum:]_.-])crontab([^[:alnum:]_-]|$)'; then
-    # Listing stays allowed; installing (crontab FILE, crontab -, -e, -r) not.
-    match '(^|[^[:alnum:]_.-])crontab[[:space:]]+-l([[:space:];&|)]|$)' || deny
-fi
+# crontab: every crontab command is judged where it runs (crontab_segment,
+# in judge_segments): listing stays allowed, installing (crontab FILE,
+# crontab -, -e, -r) not. `(crontab -l; echo …) | crontab -` lists and
+# installs: one `crontab -l` in the text vouches for nothing.
+# Usage: crontab_segment: the crontab in W installs, edits or removes a table.
+crontab_segment() {
+    local k w listing=false
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        w="${W[k]}"
+        case "$w" in
+        ">" | ">>") k=$((k + 1)) ;;
+        "<" | "<<<") return 0 ;; # a table on stdin
+        -l) listing=true ;;
+        -u | -s) k=$((k + 1)) ;;
+        -u?* | -s?*) ;;
+        *) return 0 ;; # -e, -r, -i, `-`, a file: all change the table
+        esac
+    done
+    [ "$listing" = true ] || return 0 # a bare crontab reads a table from stdin
+    return 1
+}
+CRON_WORD='(^|[^[:alnum:]_.-])crontab([^[:alnum:]_-]|$)'
+# Commands that never run their operands: they may name crontab (`cat
+# /etc/crontab`, `which crontab`, `rpm -qf /usr/bin/crontab`).
+CRON_NOEXEC='^(cat|bat|less|more|head|tail|grep|egrep|fgrep|zgrep|rg|ag|ack|ls|stat|file|which|type|whereis|whatis|man|info|help|apropos|echo|printf|cp|mv|rm|diff|cmp|wc|test|\[|command|hash|rpm|dnf|apt|apt-get|dpkg|pacman|locate|readlink|realpath|basename|dirname|sort|uniq|cut|tr|nl|tee|touch|mkdir|sha256sum|md5sum|shellcheck|shfmt)$'
 match '(^|[;&|(`{!]|\$\()[[:space:]]*(at|batch)[[:space:]]+(-[a-zA-Z]+[[:space:]]+)*(now|noon|midnight|teatime|tomorrow|[0-9]{1,2}(:[0-9]{2})?([ap]m)?)([^[:alnum:]_]|$)' && deny
 match '(^|[^[:alnum:]_.-])secret-tool[[:space:]]+(lookup|search|store|clear)([^[:alnum:]_-]|$)' && deny
 match '(^|[^[:alnum:]_.-])(kwallet-query|kwalletcli|gnome-keyring-daemon)([^[:alnum:]_-]|$)' && deny
@@ -1135,8 +1487,26 @@ PROTECTED="$PROTECTED"'|(^|[/[:space:]"'"'"'=])\.(bashrc|bash_profile|bash_login
 # default), KDE's login scripts, the XDG global git config, the editor's init,
 # PAM's environment, and the bin dirs ahead of /usr/bin on PATH (~/bin,
 # ~/.cargo/bin, ~/.bun/bin, ~/.golang/bin, ~/go/bin).
-PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:space:]'"'"']|$)|\.config/plasma-workspace/(env|shutdown)([/[:space:]'"'"']|$)|\.config/git/(config|attributes)([^[:alnum:]_.-]|$)|\.config/(nvim|vim)([/[:space:]'"'"']|$)|\.pam_environment([^[:alnum:]_.-]|$)|\.(cargo|bun|golang)/bin([/[:space:]'"'"']|$)|(^|[[:space:]"'"'"'=])(~|\$HOME|\$\{HOME\}|/(var/)?home/[^[:space:]"'"'"'/]+(/toolboxes/[^[:space:]"'"'"'/]+)?)/(go/)?bin([/[:space:]'"'"']|$))'
+HOME_SPELL='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^[:space:]"'"'"'/]+(/toolboxes/[^[:space:]"'"'"'/]+)?)'
+PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:space:]'"'"']|$)|\.config/plasma-workspace/(env|shutdown)([/[:space:]'"'"']|$)|\.config/git/(config|attributes)([^[:alnum:]_.-]|$)|\.config/(nvim|vim)([/[:space:]'"'"']|$)|\.pam_environment([^[:alnum:]_.-]|$)|\.(cargo|bun|golang)/bin([/[:space:]'"'"']|$)|'"$HOME_SPELL"'/(go/)?bin([/[:space:]'"'"']|$)'
+# ... what every later session of this user loads from ~/.claude, as the file
+# hook and the sandbox already refuse (T-03, T-05): the user's CLAUDE.md,
+# commands, agents, hooks, rules, output styles, workflows, plugins and key
+# bindings (a project's own .claude/commands and agents are project files),
+# and the guard's audit log.
+PROTECTED="$PROTECTED"'|'"$HOME_SPELL"'/\.claude/(CLAUDE\.md|commands|agents|hooks|rules|output-styles|workflows|plugins|keybindings\.json)([/[:space:]"'"'"';|&)]|$)|\.local/state/claude-guard([/[:space:]"'"'"';|&)]|$))'
 match "${WRITEV}[^|;&]*${PROTECTED}" && deny
+# MCP servers and Claude Code settings written from the shell (T-03): a
+# server in .mcp.json or ~/.claude.json is a program every later session
+# starts, and settings.json holds the permissions, the environment and the
+# helper commands of later sessions. Asked about, like the file hook does;
+# refused in strict (settings.json is in PROTECTED there).
+if match "${WRITEV}[^|;&]*(^|[/[:space:]\"'=])\\.mcp\\.json([^[:alnum:]_.-]|\$)"; then
+    refuse_in_strict mcp-config "this writes .mcp.json: the MCP servers in it are programs later sessions start"
+fi
+if [ "$POLICY_MODE" != strict ] && match "${WRITEV}[^|;&]*\\.claude/settings\\.json([^[:alnum:]_.-]|\$)"; then
+    ask_later claude-settings "this writes Claude Code's settings.json: permissions, environment and helper commands of later sessions"
+fi
 # Downloads written straight into them (curl -o/-O/--output, wget -O/-P).
 match "(^|[^[:alnum:]_.-])(curl|wget)([[:space:]][^|;&]*)?[[:space:]](-[a-zA-Z]*[oOP]|--output(-document|-dir)?|--directory-prefix)[^|;&]*${PROTECTED}" && deny
 # Interpreters writing them: open(…, 'w'/'a'/'x'/'+'), write_text, fs.writeFile*.
@@ -1172,21 +1542,7 @@ gmatch "(^|[^[:alnum:]_.-])${GIT_WRITE_VERBS}([[:space:]][^|;&]*)?\\.gitmodules"
 # credential.*, safe.directory widens what git trusts). A session may set
 # only identity and cosmetic or line-ending preferences; reads are fine.
 GIT_CONFIG_SAFE='^(user\.(name|email)|init\.defaultbranch|pull\.(rebase|ff)|push\.(default|autosetupremote)|core\.(autocrlf|eol)|color\.[[:alnum:]_.-]+)$'
-# Usage: git_sub: GSUB/GSUB_AT for W (command index CI), past git's options.
-git_sub() {
-    local i="$CI"
-    GSUB="" GSUB_AT=-1
-    [ "$i" -ge 0 ] && [ "${W[i]##*/}" = git ] || return 0
-    for ((i = i + 1; i < ${#W[@]}; i++)); do
-        case "${W[i]}" in
-        -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) i=$((i + 1)) ;;
-        -*) ;;
-        *) break ;;
-        esac
-    done
-    GSUB="${W[i]:-}"
-    GSUB_AT="$i"
-}
+# (git_sub and grep_pattern_index live with the shell analysis above.)
 # Usage: git_config_segment: the git in W (git_sub done) writes a config key
 # outside the safe ones, a structural change or an explicit file.
 git_config_segment() {
@@ -1348,6 +1704,14 @@ match '(^|[^[:alnum:]_])gpgconf[^|;&]*--(kill|reload)([^[:alnum:]]|$)' && deny
 GPG_DAEMONS='(gpg-agent|scdaemon|keyboxd)'
 match "(^|[^[:alnum:]_.-])(pkill|killall)([[:space:]][^|;&]*)?${GPG_DAEMONS}" && deny
 match "(^|[^[:alnum:]_.-])kill([[:space:]][^;&]*)?(pgrep|pidof)[^;&]*${GPG_DAEMONS}" && deny
+# ... and the guard's own processes (T-11): a hook that is killed or stopped
+# gives no verdict. The managed policy makes that a refusal (onFailure:
+# block), so killing the guard only locks the session out; it is refused
+# here so that it is never tried.
+GUARD_PROCS='(claude-guard|guard-eval)'
+match "(^|[^[:alnum:]_.-])(pkill|killall|skill|slay)([[:space:]][^|;&]*)?${GUARD_PROCS}" && deny
+match "(^|[^[:alnum:]_.-])kill([[:space:]][^;&]*)?(pgrep|pidof)[^;&]*${GUARD_PROCS}" && deny
+match "(^|[^[:alnum:]_.-])(pgrep|pidof)[[:space:]][^|;&]*${GUARD_PROCS}[^;&]*\\|[^;&]*(^|[^[:alnum:]_.-])(kill|xargs)([[:space:]]|\$)" && deny
 # The gpg-agent's Assuan protocol (T-10, T-38): EXPORT_KEY and KEYWRAP_KEY
 # hand out the secret keys, GET_PASSPHRASE returns a passphrase, KILLAGENT and
 # RELOADAGENT are gpgconf --kill/--reload; in a toolbox the agent socket in
@@ -1520,50 +1884,6 @@ glob_secret_kind() {
 secret_kind() {
     secret_file_kind "$1"
     [ -n "$SFK" ] || glob_secret_kind "$1"
-}
-
-# Usage: grep_pattern_index: GPI = index in W of a grep-family command's
-# search pattern (grep, rg, ag, ack, git grep), else -1. An option that
-# supplies the pattern makes every positional a file.
-grep_pattern_index() {
-    local i="$CI" k w n=${#W[@]}
-    GPI=-1
-    [ "$i" -ge 0 ] || return 0
-    if [ "${W[i]##*/}" = git ]; then
-        for ((i = i + 1; i < n; i++)); do
-            case "${W[i]}" in
-            -C | -c) i=$((i + 1)) ;;
-            -*) ;;
-            *) break ;;
-            esac
-        done
-        [ "${W[i]:-}" = grep ] || return 0
-    else
-        case "${W[i]##*/}" in grep | egrep | fgrep | zgrep | rg | ag | ack) ;; *) return 0 ;; esac
-    fi
-    for ((k = i + 1; k < n; k++)); do
-        [[ "${W[k]}" =~ ^(-[A-Za-z]*[ef]|--(regexp|file|match|files)(=.*)?)$ ]] && return 0
-    done
-    for ((k = i + 1; k < n; k++)); do
-        w="${W[k]}"
-        if [ "$w" = "--" ]; then
-            [ $((k + 1)) -lt "$n" ] && GPI=$((k + 1))
-            return 0
-        fi
-        case "$w" in
-        ">" | ">>" | "<" | "<<<")
-            k=$((k + 1))
-            continue
-            ;;
-        esac
-        if [[ "$w" =~ ^(-[ABCmgtTdDjM]|--(include|exclude|exclude-dir|glob|iglob|type|type-not|max-count|max-depth|context|after-context|before-context|colou?r|sort|threads|encoding))$ ]]; then
-            k=$((k + 1))
-            continue
-        fi
-        [[ "$w" == -* ]] && continue
-        GPI="$k"
-        return 0
-    done
 }
 
 # Git messages are prose: the words after -m/--message of git commit, tag,
@@ -1811,8 +2131,164 @@ git_verdict() {
         done
         GIT_FOUND_ASK="git push needs your confirmation"
         ;;
+    rebase)
+        # Starting a rebase rewrites the branch's commits; going on with one
+        # that is under way, or giving it up, changes nothing new.
+        for a in "${rest[@]}"; do
+            case "$a" in --continue | --abort | --skip | --quit | --edit-todo | --show-current-patch) return 0 ;; esac
+        done
+        GIT_FOUND_ASK="git rebase rewrites the commits of the branch"
+        ;;
     esac
     return 0
+}
+
+# --- Segment rules that ask (or, in strict, refuse) ---
+# Usage: claude_mcp_segment: the claude in W registers or removes an MCP
+# server (`claude mcp add|add-json|add-from-claude-desktop|remove|reset-…`).
+claude_mcp_segment() {
+    local k
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        case "${W[k]}" in
+        mcp)
+            case "${W[k + 1]:-}" in add | add-json | add-from-claude-desktop | remove | reset-project-choices) return 0 ;; esac
+            return 1
+            ;;
+        --settings | --mcp-config | --model | --permission-mode | --add-dir | -p | --print) ;;
+        -*) ;;
+        *) return 1 ;;
+        esac
+    done
+    return 1
+}
+# Usage: container_prune_segment: the docker/podman in W prunes everything
+# (`docker system prune`, `podman system reset`, `docker volume prune`).
+container_prune_segment() {
+    local k a="" b=""
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        case "${W[k]}" in
+        -*) ;;
+        *)
+            if [ -z "$a" ]; then a="${W[k]}"; else
+                b="${W[k]}"
+                break
+            fi
+            ;;
+        esac
+    done
+    case "$a $b" in "system prune" | "system reset" | "volume prune") return 0 ;; esac
+    return 1
+}
+# Uploads of local data (strict only: balanced keeps remote flows open, and
+# its secret rules already keep credentials away from every command). Judged
+# by what the command is told to send: curl and wget with a body, a form or a
+# file, or with a URL that holds an expansion (`…?d=$(cat x)`); a netcat-like
+# client fed from a file or a pipe; scp, rsync and the cloud copy tools with a
+# remote destination. A request to this machine itself (localhost) is not an
+# upload. Usage: exfil_segment <segment index>: EXFIL = the reason, or "".
+EXFIL=""
+UPLOAD_LOCAL=false # a curl or wget command was seen to address this machine only
+exfil_segment() {
+    local i="$1" name="${W[CI]##*/}" k w last="" upload=false expands=false remote=false url=false
+    local skip=false opaque=false
+    EXFIL=""
+    case "$name" in
+    curl | wget)
+        for ((k = CI + 1; k < ${#W[@]}; k++)); do
+            w="${W[k]}"
+            # The value of an option that sends nothing (-o "$out", -H "$h").
+            if [ "$skip" = true ]; then
+                skip=false
+                continue
+            fi
+            case "$w" in
+            --data* | --json | --json=* | --form* | --upload-file* | --post-data* | --post-file* | --body-data* | --body-file*) upload=true ;;
+            -X | --request | --method)
+                case "${W[k + 1]:-}" in POST | PUT | PATCH | post | put | patch) upload=true ;; esac
+                ;;
+            -XPOST | -XPUT | -XPATCH | --request=P* | --method=P*) upload=true ;;
+            --output | --output-dir | --output-document | --output-file | --directory-prefix | --header | --user-agent | \
+                --referer | --cookie | --cookie-jar | --load-cookies | --save-cookies | --user | --proxy-user | --proxy | \
+                --write-out | --max-time | --connect-timeout | --timeout | --tries | --wait | --retry | --retry-delay | \
+                --retry-max-time | --max-redirs | --limit-rate | --range | --cacert | --capath | --cert | --key | \
+                --dump-header | --resolve | --oauth2-bearer | --ca-certificate | --certificate | --private-key) skip=true ;;
+            --*) ;;
+            -*)
+                [ "$name" = curl ] && [[ "$w" =~ ^-[A-Za-z0-9]*[dFT] ]] && upload=true
+                if [ "$name" = curl ]; then
+                    [[ "$w" =~ ^-[A-Za-z0-9]*[oHAebcuwmxDrEYyz]$ ]] && skip=true
+                else
+                    [[ "$w" =~ ^-[A-Za-z0-9]*[OoPUtTwQlARDIXa]$ ]] && skip=true
+                fi
+                ;;
+            '$'* | '`'*)
+                # A whole argument from an expansion: a URL, or options
+                # (`x='-d @f'; curl $x …`), that this analysis cannot read.
+                opaque=true
+                ;;
+            *)
+                if [[ "$w" == *://* || "$w" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(/|:|$) || "$w" =~ ^(localhost|[0-9.]+|\[[0-9a-fA-F:]+\])(/|:|$) ]]; then
+                    url=true
+                    [[ "$w" == *'$'* || "$w" == *'`'* ]] && expands=true
+                    [[ "$w" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://)?([^/@]*@)?(localhost|127\.[0-9.]+|0\.0\.0\.0|\[::1\])(:[0-9]+)?(/|\?|#|$) ]] || remote=true
+                fi
+                ;;
+            esac
+        done
+        if [ "$opaque" = false ] && [ "$url" = true ] && [ "$remote" = false ]; then
+            UPLOAD_LOCAL=true
+            return 0
+        fi
+        [ "$upload" = true ] && EXFIL="$name sends data to a remote host"
+        [ "$expands" = true ] && EXFIL="$name requests a URL built from local data"
+        [ "$opaque" = true ] && EXFIL="$name takes its URL or its options from an expansion (write them out)"
+        ;;
+    '$'* | '`'*)
+        # `c=curl; $c -d @f https://…`: the program is not readable here, the
+        # remote URL it is given is.
+        for ((k = CI + 1; k < ${#W[@]}; k++)); do
+            w="${W[k]}"
+            [[ "$w" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*:// ]] || continue
+            [[ "$w" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*://([^/@]*@)?(localhost|127\.[0-9.]+|0\.0\.0\.0|\[::1\])(:[0-9]+)?(/|\?|#|$) ]] && continue
+            EXFIL="a program named by an expansion is given a remote URL (write the command out)"
+        done
+        ;;
+    nc | ncat | netcat | socat | telnet)
+        if ws_has "<" || ws_has "<<<" || { [ "$i" -gt 0 ] && [ "${SEG_PIPED[i - 1]}" = 1 ]; }; then
+            EXFIL="$name sends what it reads to a remote host"
+        fi
+        ;;
+    scp | rsync | sftp | rclone | gsutil | s3cmd | aws | az | gh | ftp | lftp | tftp)
+        operands $((CI + 1))
+        [ "${#OPS[@]}" -gt 0 ] && last="${OPS[${#OPS[@]} - 1]}"
+        case "$name" in
+        scp | rsync)
+            [[ "$last" =~ ^[^/:[:space:]]+:.*$ || "$last" == rsync://* ]] && EXFIL="$name copies local files to a remote host"
+            ;;
+        sftp | ftp | lftp | tftp) EXFIL="$name can upload local files to a remote host" ;;
+        rclone) case "${OPS[0]:-}" in copy | copyto | sync | move | moveto | rcat) EXFIL="rclone copies local files to a remote" ;; esac ;;
+        gsutil | s3cmd | aws | az)
+            [[ "$last" =~ ^(s3|gs|az|https?)://  ]] && EXFIL="$name copies local files to cloud storage"
+            ;;
+        gh)
+            case "${OPS[0]:-} ${OPS[1]:-}" in "gist create" | "release upload") EXFIL="gh ${OPS[0]} ${OPS[1]} publishes local files" ;; esac
+            ;;
+        esac
+        ;;
+    esac
+    return 0
+}
+# A download piped into a shell runs whatever the server sends (`curl … |
+# sh`, `wget -O- … | bash`). Usage: pipe_to_shell <segment index>
+pipe_to_shell() {
+    local i="$1" name="${W[CI]##*/}" next
+    [ "${SEG_PIPED[i]}" = 1 ] || return 1
+    case "$name" in curl | wget) ;; *) return 1 ;; esac
+    [ $((i + 1)) -lt "${#SEGS[@]}" ] || return 1
+    next="${SEGS[i + 1]%%"$US"*}"
+    # (through sudo, env and other wrappers the shell is still a later word)
+    [[ "${SEGS[i + 1]}" =~ (^|$US)([^$US]*/)?(r?bash|sh|zsh|dash|ksh|fish)($US) ]] || return 1
+    [[ "${next##*/}" =~ ^(r?bash|sh|zsh|dash|ksh|fish|env|command|exec|nohup|time|nice)$ ]]
 }
 
 # --- Destructive actions (asked about; refused in strict) ---
@@ -2084,11 +2560,13 @@ DOTENV_NAMED=false
 judge_segments() {
     # The words as the analysis read them too: an ANSI-C string ($'\x2eenv')
     # names a file the text does not spell.
-    local i name interp=false lc="${T,,} ${SEGS[*],,}" need_secret=false need_dotenv=false
+    local i name interp=false lc="${T,,} ${SEGS[*],,}" need_secret=false need_dotenv=false need_cron=false
+    local w download=false cron_ok cron_seen=false cron_shell=false
     # (A glob may name a key file without spelling it: `deploy_ke?`.)
     [[ "$lc" == *key* || "$lc" == *_priv* || "$lc" == *id_* || "$lc" == *credentials* || "$lc" == *.pem* ||
         "$lc" == *[*?[]* ]] && need_secret=true
     [[ "$lc" == *.env* ]] && need_dotenv=true
+    [[ "$lc" == *crontab* ]] && need_cron=true
     [ "$need_secret" = true ] && secret_prepass
     WHERE=project
     for i in "${!SEGS[@]}"; do
@@ -2106,12 +2584,56 @@ judge_segments() {
             flatpak-spawn | host-spawn | distrobox-host-exec | journalctl | coredumpctl | podman-remote) deny ;;
         dd) dd_segment && deny ;;
         env | printenv | set | export | declare | typeset) env_dump_segment && deny ;;
+        crontab) crontab_segment && deny ;;
         git)
             git_config_segment && deny
             git_verdict "${W[@]:CI+1}"
             ;;
+        claude)
+            claude_mcp_segment &&
+                refuse_in_strict mcp-add "this changes the MCP servers Claude Code starts: programs that run in every later session"
+            ;;
+        docker | podman)
+            [ -z "$DESTRUCTIVE" ] && container_prune_segment &&
+                DESTRUCTIVE="$name prune removes every unused container, image, network and volume"
+            ;;
         python[0-9]* | python | node | nodejs | bun | deno | ruby | perl | php) interp=true ;;
         esac
+        # crontab handed to a program that may run it (`busybox crontab -`,
+        # `strace crontab f`): only commands that never run their arguments
+        # may name it (`cat /etc/crontab`, `which crontab`, `cp crontab x`).
+        if [ "$need_cron" = true ]; then
+            cron_ok=false
+            [ "$name" = crontab ] || [[ "$name" =~ $CRON_NOEXEC ]] && cron_ok=true
+            if [ "$name" = git ]; then
+                case "$GSUB" in grep | log | show | diff | add | rm | mv | blame | status | commit | tag | notes | stash | merge | checkout | restore | switch | ls-files) cron_ok=true ;; esac
+            fi
+            [[ "$name" =~ $SH_SHELL_RE || "$name" =~ $SH_CODE_RE || "$name" == eval || "$name" == source || "$name" == . ]] && cron_shell=true
+            for w in "${W[@]}"; do
+                [[ "$w" =~ $CRON_WORD ]] || continue
+                cron_seen=true
+                [ "$cron_ok" = true ] || deny
+            done
+        fi
+        if [ "$CI" -ge 0 ]; then
+            # A download piped into a shell or an interpreter, also through
+            # other filters (`curl … | tee log | sh`).
+            if [ "$download" = true ] && [ "$i" -gt 0 ] && [ "${SEG_PIPED[i - 1]}" = 1 ]; then
+                if [[ "$name" =~ $SH_SHELL_RE || "$name" =~ $SH_CODE_RE || "$name" == source || "$name" == . ]]; then
+                    refuse_in_strict pipe-to-shell "a download piped into $name runs whatever the server sends"
+                    download=false
+                fi
+            else
+                download=false
+            fi
+            case "$name" in curl | wget) [ "${SEG_PIPED[i]}" = 1 ] && download=true ;; esac
+            [ "${SEG_PIPED[i]}" = 1 ] || download=false
+            if [ "$POLICY_MODE" = strict ]; then
+                exfil_segment "$i"
+                [ -z "$EXFIL" ] ||
+                    deny_reason "$EXFIL (the strict policy refuses uploads of local data). Ask the user to run it themselves if it is really wanted." exfil
+            fi
+        fi
         if [ "$need_secret" = true ] || [ "$need_dotenv" = true ]; then
             grep_pattern_index
             [ "$need_secret" = true ] && secret_leak_segment "$i" && deny
@@ -2125,6 +2647,18 @@ judge_segments() {
         fi
     done
     [ "$SH_CODE" = true ] && program_named_in_code && deny
+    # crontab named where text is parsed again as code, or next to a shell
+    # that may be fed it (`echo 'crontab -' | sh`): any mention that is not
+    # the listing form. Named, but in no word the analysis saw (assembled by
+    # the shell): fail closed.
+    if [ "$need_cron" = true ] && [ "$cron_seen" = false ] && printf '%s' "$T" | grep -Eq "$CRON_WORD"; then
+        deny
+    fi
+    if [ "$need_cron" = true ] && { [ "$SH_CODE" = true ] || [ "$cron_shell" = true ]; } &&
+        printf '%s' "$T" | sed -E 's/(^|[^[:alnum:]_.-])crontab[[:space:]]+-l([[:space:];&|)"'"'"']|$)/\1\2/g' |
+        grep -Eq '(^|[^[:alnum:]_.-])crontab([^[:alnum:]_-]|$)'; then
+        deny
+    fi
     # Inside another language's code only an unmistakable key file counts: a
     # quoted string ending in .pem/.key (`open('server.key')`); a property
     # (`o.key`) or a dictionary key (`d['api_key']`) is code.
@@ -2141,7 +2675,7 @@ judge_segments() {
         fi
     fi
     if [ -z "$DESTRUCTIVE" ] && [ "$interp" = true ]; then
-        if printf '%s' "$CMD" | grep -Eq "$CODE_DELETE" || printf '%s' "$UNQUOTED" | grep -Eq "$CODE_DELETE"; then
+        if printf '%s' "$DATA_TEXT" | grep -Eq "$CODE_DELETE" || printf '%s' "$UNQUOTED" | grep -Eq "$CODE_DELETE"; then
             DESTRUCTIVE="this code deletes the home or the working directory recursively"
         fi
     fi
@@ -2149,26 +2683,41 @@ judge_segments() {
 }
 judge_segments
 
-# --- Verdict: hardened git, destructive actions, git push ---
+# --- Verdict: hardened git, destructive actions, questions, strict ---
 if [ -n "$GIT_FOUND_DENY" ]; then
     if [ "$GIT_HARDENING" = true ]; then
-        deny_reason "$GIT_FOUND_DENY (git hardening). Ask the user to run it themselves if it is really wanted."
+        deny_reason "$GIT_FOUND_DENY (git hardening). Ask the user to run it themselves if it is really wanted." git-hardening
     fi
     # Hardening off: a destructive action like the others.
     DESTRUCTIVE="$GIT_FOUND_DENY"
 fi
 if [ -n "$DESTRUCTIVE" ]; then
     if [ "$POLICY_MODE" = strict ]; then
-        deny_reason "$DESTRUCTIVE (a destructive action; the strict policy refuses it). Ask the user to run it themselves if it is really wanted."
+        deny_reason "$DESTRUCTIVE (a destructive action; the strict policy refuses it). Ask the user to run it themselves if it is really wanted." destructive
     fi
-    GIT_FOUND_ASK="destructive action: $DESTRUCTIVE"
+    ask_later destructive "destructive action: $DESTRUCTIVE"
 fi
-if [ -n "$GIT_FOUND_ASK" ]; then
-    _reason="$(printf '%s' "$GIT_FOUND_ASK" | tr -d '\000-\037')"
-    _reason="${_reason//\\/\\\\}"
-    _reason="${_reason//\"/\\\"}"
-    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"claude-guard: %s"}}\n' "$_reason"
+[ -z "$GIT_FOUND_ASK" ] || ask_later git "$GIT_FOUND_ASK"
+if [ -n "$ASK_RULE" ]; then
+    ask "$ASK_RULE" "$ASK_REASON"
+elif [ "$POLICY_MODE" = strict ]; then
+    # Strict: nothing runs unseen. What the rules above do not refuse is the
+    # user's call, command by command; a vendored rule that matched is named.
+    if [ -n "$STRICT_REVIEW" ]; then
+        # A vendored upload rule matched and no command was seen to send the
+        # data to this machine (the curl is assembled, or hidden in code).
+        if [ "$STRICT_UPLOAD" = true ]; then
+            if [ "$UPLOAD_LOCAL" = false ] || [ "$SH_CODE" = true ]; then
+                _rid="${STRICT_REVIEW%%:*}"
+                deny_policy "${_rid#policy/}" "${STRICT_REVIEW#*: } (the strict policy refuses uploads of local data)"
+            fi
+        fi
+        ask "${STRICT_REVIEW%%:*}" "strict policy, flagged by $STRICT_REVIEW"
+    else
+        ask "" "strict policy: every command needs your confirmation"
+    fi
 fi
 
+VERDICT_REACHED=true
 exit 0
 

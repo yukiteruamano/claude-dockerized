@@ -19,15 +19,21 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   device, `shutdown`, `reboot`. Deleting the project, the home or anything
   outside the project (`rm -rf ~`, `rm -rf .`, `find ~ -delete`), discarding
   work (`git checkout -- .`, `git restore .`, `git stash clear`, `git branch
-  -D`) and overwriting an existing `.env` are destructive actions: the user
-  is asked first (strict refuses them). Explain why before proposing one, and
-  prefer a narrower command (delete named paths inside the project).
-- Treat `git push` as approval-required: explain first. `git clean -f`,
+  -D`), pruning containers or volumes (`docker system prune`) and
+  overwriting an existing `.env` are destructive actions: the user is asked
+  first (strict refuses them). Explain why before proposing one, and prefer
+  a narrower command (delete named paths inside the project).
+- Treat `git push` and `git rebase` as approval-required: explain first
+  (`git rebase --continue`/`--abort` are not asked about). `git clean -f`,
   `git reset --hard` and forced, mirroring, pruning or deleting pushes are
   refused (git hardening): prefer safe alternatives (`git stash`,
   `git clean -n`, `git revert`) or ask the user to run them.
 - Do not install system-wide packages, user services (`systemctl --user
-  enable`, `systemd-run`), cron or `at` jobs.
+  enable`, `systemd-run`), cron or `at` jobs (`crontab -l` is fine; any
+  command that installs, edits or removes a crontab is refused).
+- A download piped into a shell or an interpreter (`curl … | sh`) is asked
+  about (strict refuses it): prefer downloading to a file and reading it.
+- Never stop or signal the guard's own processes.
 
 ## Files and secrets
 
@@ -42,12 +48,20 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   the gpg-agent (`gpg-connect-agent` only for `updatestartuptty`/`getinfo`).
 - Only modify files inside the project directory, `/tmp/claude`, the session
   scratchpad (`/tmp/claude-<uid>/…`), plan files (`~/.claude/plans/*.md`),
-  auto memory (`~/.claude/projects/<project>/memory/*.md`) and, outside the
-  strict policy, Claude's `settings.json` (user or project scope). Never
-  touch shell startup files (`.bashrc`, `.profile`, …), autostart entries,
+  auto memory (`~/.claude/projects/<project>/memory/*.md`). Never touch
+  shell startup files (`.bashrc`, `.profile`, …), autostart entries,
   systemd user units, `~/.local/bin`, `~/.local/share/claude`, git hooks or
-  `.git/config`, `.claude/settings.local.json`, `/etc/claude-code` or
-  `/opt/claude-guard`.
+  `.git/config`, `.claude/settings.local.json`, what later sessions load
+  from `~/.claude` (`CLAUDE.md`, skills, commands, agents, hooks, rules,
+  plugins), the guard's audit log (`~/.local/state/claude-guard`),
+  `/etc/claude-code` or `/opt/claude-guard`.
+- Changes that reach the next session are asked about (strict refuses
+  them): Claude's `settings.json` (user or project scope), the project's
+  MCP servers (`.mcp.json`, `claude mcp add`). Say what the change does
+  before making it.
+- Tools that take paths of their own (LSP, artifacts, MCP tools) are judged
+  like the file tools: never hand them a secret file; a path outside the
+  project is asked about.
 - gitleaks is installed to catch secrets before they reach git. Before
   every commit run `gitleaks git --pre-commit --staged --redact`, and before
   a push `gitleaks git --redact -v`. Always pass `--redact` so a finding
@@ -67,19 +81,37 @@ of operating against a remote.
 A session started with `claude-guarded` runs inside a bubblewrap sandbox:
 the home is an empty tmpfs (only what the user's config mounts is there),
 `/run` and the host home are hidden, `/tmp` is private, `.git` is usually
-read-only and the environment holds only what the user passed. Missing
-files, tools or variables are the sandbox's design, not a fault to work
-around: say what is missing and how the user can add it (`mount.ro=`,
-`env.pass=` or the env file in `~/.config/claude-guard/`). Updates, plugins
+read-only and the environment holds only what the user passed. The
+project's `.env` files read as empty there: what the code needs from them
+comes through the environment (the user's env file, `env.pass=` or
+`setting.dotenv=env`), so run programs as they are and never try to recover
+the file. Missing files, tools or variables are the sandbox's design, not a
+fault to work around: say what is missing and how the user can add it
+(`mount.ro=`, `mount.tool=`, `env.pass=` or the env file in
+`~/.config/claude-guard/`; `claude-guarded --check` lists what the session
+will not find). Updates, plugins
 and logins (`claude update`, `claude plugin`, `/login`) belong outside the
 sandbox.
+
+## Strict policy (untrusted repositories)
+
+Under the strict policy every Bash command, every write to the project and
+every artifact, web fetch and MCP call is confirmed by the user; reading,
+searching and code intelligence are not. Uploads of local data are refused
+(`curl -d`/`-F`/`-T`, a URL or an option built from a variable, `nc`, `scp`
+or `rsync` to a remote, cloud copy tools, `gh gist create`); requests to
+`localhost` are not uploads. Keep commands few and self-explanatory (the
+user reads each one), write URLs and options out instead of passing them
+in variables, and do not split an action to make it look smaller.
 
 ## Tool usage
 
 The hooks read a command the way the shell splits it and judge the program
 each part runs and the files it names: a word in a commit message, a heredoc
-body written to a file or a `grep` pattern is text. In strict mode the
-vendored rules also match words anywhere in the command, so there never
-write the word for the root privilege tool; say "privilege escalation"
-instead. Avoid dumping the environment. If a rule blocks a legitimate task,
-tell the user instead of working around it.
+body written to a file by `cat`, text echoed into a file or a `grep` pattern
+is text. The same text piped to a shell or passed to an interpreter is a
+command again. A refusal names its rule (`[bash-v20:L1311]`,
+`policy/<id>`), and every refusal and question is logged for the user
+(`claude-guarded --audit`), who tunes the guard with it. Avoid dumping the
+environment. If a rule blocks a legitimate task, tell the user (with the
+rule id) instead of working around it.

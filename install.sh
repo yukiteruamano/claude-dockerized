@@ -7,7 +7,8 @@ set -e # Exit on first error
 #
 # Everything is root-owned, so the session (which runs as the user) cannot
 # rewrite its own guard:
-#   /opt/claude-guard/                       hooks, guard-eval.js, policies/,
+#   /opt/claude-guard/                       hooks, guard-log.sh, guard-eval.js,
+#                                            guard-audit.js, policies/,
 #                                            hook-path, policy-mode, homes,
 #                                            bin/claude-guarded, system.conf,
 #                                            config.example, manifests
@@ -22,6 +23,9 @@ set -e # Exit on first error
 #   ~/.config/claude-guard/auto.conf         detected PATH tools and variables
 #                                            (rewritten by every `user`)
 #   ~/.config/claude-guard/config, env       yours (created once, kept)
+# The hooks write their audit log (every refusal and question) to
+# ~/.local/state/claude-guard/audit.jsonl of the homes recorded here; read it
+# with `claude-guarded --audit`. Nothing here creates or removes it.
 #
 # Usage: ./install.sh [install|check|uninstall|user] [options]
 #   --policy MODE      strict | balanced (default) | none
@@ -62,7 +66,7 @@ REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/ui-lib.sh
 source "$REPO_ROOT/lib/ui-lib.sh"
 
-HOOK_FILES=(claude-guard-bash.sh claude-guard-file.sh guard-eval.js)
+HOOK_FILES=(claude-guard-bash.sh claude-guard-file.sh guard-log.sh guard-eval.js guard-audit.js)
 POLICY_FILES=(unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION)
 MARKER=".installed-by-claude-guard"
 # Hash lists of the install, read by claude-guarded before every launch.
@@ -423,7 +427,8 @@ check_ancestors() {
 # Run an installed hook on PAYLOAD; prints its exit code.
 smoke() {
     local hook="$1" payload="$2" rc=0
-    printf '%s' "$payload" | env -i HOME="${HOMES[0]}" CLAUDE_PROJECT_DIR="$SMOKE_PROJECT" \
+    # (The session id marks the call as a self-test: the audit log skips it.)
+    printf '%s' "{\"session_id\":\"claude-guard-selftest\",${payload#\{}" | env -i HOME="${HOMES[0]}" CLAUDE_PROJECT_DIR="$SMOKE_PROJECT" \
         "$HOOK_DIR/$hook" >/dev/null 2>&1 || rc=$?
     printf '%s' "$rc"
 }
@@ -482,7 +487,7 @@ do_check() {
         print_error "$PROBLEMS problem(s) in the guard installed in $HOOK_DIR"
         exit 1
     fi
-    print_success "Guard in $HOOK_DIR is intact (policy: $POLICY, guard v$(grep -oE 'GUARD_VERSION=[0-9]+' "$HOOK_DIR/claude-guard-bash.sh" | cut -d= -f2))"
+    print_success "Guard in $HOOK_DIR is intact (policy: $POLICY, guard v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$HOOK_DIR/claude-guard-bash.sh" | cut -d= -f2))"
 }
 
 do_uninstall() {
@@ -597,8 +602,13 @@ detect_auto_conf() {
     # GOPATH pointed at ~/Documents) is left out.
     local spec tool gopath="${GOPATH:-}"
     gopath="${gopath%%:*}"
+    # rustup's toolchains (rust-analyzer and clippy are components there, and a
+    # rust-toolchain.toml makes cargo download one) and uv's interpreters and
+    # tools (`uv sync` fetches the Python a project pins; a project's .venv
+    # links to it) are toolchain homes too.
     for spec in "cargo:${CARGO_HOME:-$HOME_REAL/.cargo}" "go:${gopath:-$HOME_REAL/go}" \
-        "bun:${BUN_INSTALL:-$HOME_REAL/.bun}" "pnpm:${PNPM_HOME:-$HOME_REAL/.local/share/pnpm}/store"; do
+        "bun:${BUN_INSTALL:-$HOME_REAL/.bun}" "pnpm:${PNPM_HOME:-$HOME_REAL/.local/share/pnpm}/store" \
+        "rustup:${RUSTUP_HOME:-$HOME_REAL/.rustup}" "uv:${XDG_DATA_HOME:-$HOME_REAL/.local/share}/uv"; do
         tool="${spec%%:*}"
         d="${spec#*:}"
         [[ "$d" == /* ]] || continue
@@ -606,7 +616,8 @@ detect_auto_conf() {
         under_home "$d" || continue
         if [ -d "$d" ]; then
             [ -z "$(ls -A "$d")" ] || [ -d "$d/bin" ] || [ -d "$d/pkg" ] || [ -d "$d/registry" ] ||
-                [ -d "$d/install" ] || [ "$tool" = pnpm ] || {
+                [ -d "$d/install" ] || [ -d "$d/toolchains" ] || [ -d "$d/python" ] || [ -d "$d/tools" ] ||
+                [ "$tool" = pnpm ] || {
                 skipped+=("$(tilde "$d") for $tool (does not look like its home)")
                 continue
             }
@@ -626,6 +637,34 @@ detect_auto_conf() {
         done
         return 1
     }
+
+    # Version managers: their shims and the versions' own bin directories are
+    # on PATH, but a shim is a script that looks into the manager's home and
+    # a runtime needs its lib directory next to bin: the whole home is
+    # mounted, read-only (a version is installed outside the session). Only a
+    # directory the manager has really made (its marker directory exists).
+    local marker
+    for spec in "pyenv:${PYENV_ROOT:-$HOME_REAL/.pyenv}:versions" "nvm:${NVM_DIR:-$HOME_REAL/.nvm}:versions" \
+        "volta:${VOLTA_HOME:-$HOME_REAL/.volta}:tools" \
+        "mise:${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/mise}:installs" \
+        "asdf:${ASDF_DATA_DIR:-$HOME_REAL/.asdf}:installs" "sdkman:${SDKMAN_DIR:-$HOME_REAL/.sdkman}:candidates"; do
+        IFS=: read -r tool d marker <<<"$spec"
+        [[ "$d" == /* ]] || continue
+        d="$(realpath -m "$d")"
+        under_home "$d" && [ -d "$d/$marker" ] || continue
+        if is_protected "$d"; then
+            skipped+=("$(tilde "$d") for $tool (protected location)")
+            continue
+        fi
+        [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
+    done
+    # pipenv keeps every project's virtualenv in one directory of the home:
+    # read-write, so `pipenv install` works in the session.
+    local -a rw=()
+    d="$(realpath -m "${WORKON_HOME:-${XDG_DATA_HOME:-$HOME_REAL/.local/share}/virtualenvs}")"
+    if under_home "$d" && [ -d "$d" ] && command -v pipenv >/dev/null 2>&1; then
+        if tool_home_ok "$d"; then rw+=("$d"); else skipped+=("$(tilde "$d") for pipenv (protected location)"); fi
+    fi
 
     # PATH: system directories stay (the root is there read-only), home
     # directories are mounted read-only, anything hidden in the sandbox is
@@ -710,6 +749,10 @@ detect_auto_conf() {
     printf '# toolbox. Their program directories (bin) are read-only: install tools\n'
     printf '# there yourself, outside the session.\n'
     for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
+    if [ "${#rw[@]}" -gt 0 ]; then
+        printf '\n# Virtualenvs kept in the home (pipenv): read-write.\n'
+        for d in "${rw[@]}"; do printf 'mount.rw=%s\n' "$(tilde "$d")"; done
+    fi
     printf '\n# Variables passed by name from the shell that starts claude-guarded\n'
     printf '# (~/.claude.json references, exported *_API_KEY/_TOKEN, ANTHROPIC_*,\n'
     printf '# CLAUDE_CODE_*). Values are read at each launch, never stored here.\n'

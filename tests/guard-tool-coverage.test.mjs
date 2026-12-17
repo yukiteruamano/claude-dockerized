@@ -49,6 +49,14 @@ for (const tool of [
   "Grep",
   "MultiEdit",
   "NotebookEdit",
+  // Tools that take local paths in fields of their own (T-09): the code
+  // intelligence tool, artifacts, web fetches and every MCP tool.
+  "LSP",
+  "Artifact",
+  "WebFetch",
+  "mcp__filesystem__read_file",
+  "mcp__claude-artifacts__publish_files",
+  "mcp__claude_ai_Google_Drive__create_file",
 ]) {
   report.check(
     `${tool} -> file guard`,
@@ -56,6 +64,44 @@ for (const tool of [
     true,
   );
 }
+for (const tool of ["Read", "LSP", "mcp__x__y"]) {
+  report.check(`${tool} is not sent to the bash guard`, hookFor(tool).includes(`${HOOK_DIR}/claude-guard-bash.sh`), false);
+}
+// A hook that is killed, crashes before its EXIT trap or outlasts its timeout
+// gives no verdict; Claude Code would run the tool. onFailure "block" on the
+// matcher turns that into a refusal (T-11).
+report.check(
+  "a guard hook that fails blocks the call (onFailure on every matcher)",
+  entries.length === 2 && entries.every((e) => e.onFailure === "block"),
+  true,
+);
+{
+  const broken = spawnSync(
+    "node",
+    [
+      "-e",
+      `const fs=require("node:fs");const s=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));delete s.hooks.PreToolUse[1].onFailure;fs.writeFileSync(process.argv[2],JSON.stringify(s));`,
+      join(repo, "config/managed-settings.json"),
+      join(process.env.TMPDIR ?? "/tmp", `guard-tpl-${process.pid}.json`),
+    ],
+    { encoding: "utf8" },
+  );
+  const tpl = join(process.env.TMPDIR ?? "/tmp", `guard-tpl-${process.pid}.json`);
+  const bad = spawnSync("node", [join(repo, "lib/render-managed-settings.js"), tpl, HOOK_DIR, "balanced", "keep"], {
+    encoding: "utf8",
+  });
+  spawnSync("rm", ["-f", tpl]);
+  report.check("a template without onFailure does not render", broken.status === 0 && bad.status !== 0, true);
+}
+// The hooks ask where a question is due (git push, a destructive action, MCP
+// servers and settings): no managed ask rule repeats them, and none prompts
+// for what the hooks let through (rm -rf node_modules, git rebase --continue).
+report.check("no managed ask rules duplicate the hooks", (settings.permissions?.ask ?? []).length, 0);
+report.check(
+  "dd is judged by the hook (a device is refused, a file is not)",
+  settings.permissions?.deny?.includes("Bash(dd *)"),
+  false,
+);
 report.check(
   "hooks are wired by absolute path",
   entries.every((e) => e.hooks.every((h) => h.command.startsWith("/"))),

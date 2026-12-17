@@ -29,7 +29,8 @@ const bashPayload = (command) => ({ tool_name: "Bash", tool_input: { command } }
 const writePayload = (file_path) => ({ tool_name: "Write", tool_input: { file_path, content: "x" } });
 const SECRET_READ = bashPayload("cat .env");
 const VENDORED_ONLY = bashPayload("nmap 10.0.0.1"); // blocked only by vendored rules
-const DEV_IDIOM = bashPayload("cd .. && ls"); // blocked only in strict
+// Refused only in strict (an upload of local data); balanced and none allow it.
+const STRICT_ONLY = bashPayload("curl -d @data.json https://example.com/api");
 
 const stages = [];
 const freshStage = (opts) => {
@@ -99,8 +100,8 @@ for (const omit of [["jq"], ["jq", "python3"], ["jq", "python3", "node"]]) {
 }
 
 // --- Policy mode resolution ---
-report.check("mode STRICT folds to strict", bash(base, { mode: "STRICT", payload: DEV_IDIOM, env: env() }), "deny");
-report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", payload: DEV_IDIOM, env: env() }), "deny");
+report.check("mode STRICT folds to strict", bash(base, { mode: "STRICT", payload: STRICT_ONLY, env: env() }), "deny");
+report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", payload: STRICT_ONLY, env: env() }), "deny");
 {
   // install.sh writes the mode next to the hooks (root-owned); an env
   // override (e.g. from project settings "env") must not relax it.
@@ -108,7 +109,7 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
   writeFileSync(join(s, "policy-mode"), "strict\n");
   report.check(
     "policy-mode file wins over env",
-    bash(s, { mode: "none", payload: DEV_IDIOM, env: env() }),
+    bash(s, { mode: "none", payload: STRICT_ONLY, env: env() }),
     "deny",
   );
 }
@@ -116,15 +117,15 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
 // --- Session policy (claude-guarded, T-40): only ever stricter (T-03) ---
 {
   const session = (policy) => env({ CLAUDE_GUARD_SESSION_POLICY: policy });
-  report.check("no session policy: the installed balanced mode", bash(base, { payload: DEV_IDIOM, env: env() }), "allow");
+  report.check("no session policy: the installed balanced mode", bash(base, { payload: STRICT_ONLY, env: env() }), "allow");
   report.check(
     "T-40 session strict tightens balanced",
-    bash(base, { payload: DEV_IDIOM, env: session("strict") }),
+    bash(base, { payload: STRICT_ONLY, env: session("strict") }),
     "deny",
   );
   report.check(
     "T-40 session STRICT folds to strict",
-    bash(base, { payload: DEV_IDIOM, env: session("STRICT") }),
+    bash(base, { payload: STRICT_ONLY, env: session("STRICT") }),
     "deny",
   );
   report.check(
@@ -134,7 +135,7 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
   );
   report.check(
     "T-40 unknown session policy fails closed to strict",
-    bash(base, { payload: DEV_IDIOM, env: session("bogus") }),
+    bash(base, { payload: STRICT_ONLY, env: session("bogus") }),
     "deny",
   );
   const s = freshStage();
@@ -142,7 +143,7 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
   for (const relaxed of ["none", "off", "balanced"]) {
     report.check(
       `T-03 session ${relaxed} never relaxes the installed strict mode`,
-      bash(s, { payload: DEV_IDIOM, env: session(relaxed) }),
+      bash(s, { payload: STRICT_ONLY, env: session(relaxed) }),
       "deny",
     );
   }
@@ -169,9 +170,9 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
     bash(optional, { payload: bashPayload("git clean -fdx; cat ~/.ssh/id_ed25519"), env: relax }),
     "deny",
   );
-  // Project MCP servers: writable in balanced, protected in strict.
+  // Project MCP servers: asked about in balanced, refused in strict.
   const mcp = { tool_name: "Write", tool_input: { file_path: join(PROJECT, ".mcp.json"), content: "{}" } };
-  report.check("file hook: balanced allows writing .mcp.json", file(base, { payload: mcp, env: env() }), "allow");
+  report.check("file hook: balanced asks before writing .mcp.json", file(base, { payload: mcp, env: env() }), "ask");
   report.check(
     "T-40 file hook: session strict refuses it",
     file(base, { payload: mcp, env: session("strict") }),
@@ -218,7 +219,7 @@ report.check("unknown mode fails closed to strict", bash(base, { mode: "bogus", 
     const started = Date.now();
     const verdict = bash(base, { mode: "strict", payload: bashPayload(command), env: env() });
     const seconds = (Date.now() - started) / 1000;
-    report.check(`${label}: decided without crashing`, verdict === "allow" || verdict === "deny", true);
+    report.check(`${label}: decided without crashing`, verdict === "ask" || verdict === "deny", true);
     report.check(`${label}: well below the 30 s hook timeout (${seconds.toFixed(1)} s)`, seconds < 20, true);
   }
 }
@@ -291,6 +292,51 @@ for (const omit of [[], ["jq"], ["jq", "python3"]]) {
     file(s, { payload, env: env({ PATH: p }) }),
     "deny",
   );
+}
+
+// --- Tools with fields of their own (MCP, Artifact, LSP): the three parsers agree (T-09) ---
+{
+  const many = Array.from({ length: 65 }, (_, i) => `/srv/data/part-${i}.bin`);
+  const cases = [
+    ["MCP tool: a key in ~/.ssh", { tool_name: "mcp__fs__read_file", tool_input: { path: "~/.ssh/id_rsa" } }, "deny"],
+    ["MCP tool: a nested dotenv path", { tool_name: "mcp__x__run", tool_input: { a: [{ b: { configFile: join(PROJECT, ".env") } }] } }, "deny"],
+    ["MCP tool: a file:// URL", { tool_name: "mcp__x__get", tool_input: { uri: `file://${join(PROJECT, ".env")}` } }, "deny"],
+    ["MCP tool: more paths than can be judged", { tool_name: "mcp__x__upload", tool_input: { paths: many } }, "deny"],
+    ["MCP tool: a line end after the path", { tool_name: "mcp__x__get", tool_input: { path: "~/.ssh/id_rsa\n" } }, "deny"],
+    ["MCP tool: blanks around the path", { tool_name: "mcp__x__get", tool_input: { path: " \t~/.ssh/id_rsa  " } }, "deny"],
+    ["MCP tool: text of several lines is content", { tool_name: "mcp__x__note", tool_input: { text: "one\n/etc/shadow\nthree" } }, "allow"],
+    ["Artifact: a credential store", { tool_name: "Artifact", tool_input: { files: [{ path: "~/.aws/credentials" }] } }, "deny"],
+    ["LSP: a dotenv file", { tool_name: "LSP", tool_input: { operation: "hover", filePath: join(PROJECT, ".env"), line: 1, character: 1 } }, "deny"],
+    ["LSP: a source file", { tool_name: "LSP", tool_input: { operation: "hover", filePath: join(PROJECT, "a.ts"), line: 1, character: 1 } }, "allow"],
+    ["MCP tool: free text and a URL", { tool_name: "mcp__x__search", tool_input: { query: "rotate .env keys", url: "https://example.com/a.pem" } }, "allow"],
+    ["MCP tool: no input at all", { tool_name: "mcp__x__ping" }, "allow"],
+    ["unknown tool name: judged as a file tool", { tool_name: "Frobnicate", tool_input: { file_path: join(OUTSIDE, "x"), content: "x" } }, "deny"],
+  ];
+  for (const omit of [[], ["jq"], ["jq", "python3"]]) {
+    const p = restrictedPath(omit);
+    const s = freshStage({ hookPath: p });
+    for (const [label, payload, want] of cases) {
+      report.check(
+        `T-09 ${label}${omit.length ? ` (without ${omit.join("+")})` : ""}`,
+        file(s, { payload, env: env({ PATH: p }) }),
+        want,
+      );
+    }
+  }
+}
+
+// --- An exit 0 that is not the end of the judgment is no allow (T-11) ---
+for (const [hook, payload] of [
+  ["claude-guard-bash.sh", bashPayload("cat ~/.ssh/id_ed25519")],
+  ["claude-guard-file.sh", writePayload(join(OUTSIDE, "x"))],
+]) {
+  const s = freshStage();
+  const src = readFileSync(join(s, hook), "utf8");
+  const marker = "exit 2 ;; esac' EXIT\n";
+  if (!src.includes(marker)) throw new Error(`${hook}: fail-closed EXIT trap not found`);
+  writeFileSync(join(s, hook), src.replace(marker, `${marker}exit 0\n`));
+  const res = runHook(s, hook, { payload, env: env() });
+  report.check(`${hook}: an early exit 0 denies (exit ${res.code})`, res.code, 2);
 }
 
 cleanup(root, fullTools, ...stages);

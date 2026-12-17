@@ -1,11 +1,16 @@
 // guard-eval.js - vendored policy evaluation for claude-guard-bash.sh.
 //
-// Reads env: CGB_CMD (command text), CGB_LITERAL (the same with quoted phrases
-// and heredoc bodies masked; the injection patterns use it outside strict),
-// CGB_POLICY_MODE (strict|balanced|none),
+// Reads env: CGB_CMD (command text), CGB_DATA (the same without its data
+// words: the tool rules judge it; CGB_CMD when unset), CGB_LITERAL (the same
+// with quoted phrases and heredoc bodies masked: the injection rules judge
+// it), CGB_POLICY_MODE (strict|balanced|none),
 // CGB_POLICIES_DIR (dir with unsafe-tool-patterns.json,
 // prompt-injection-patterns.json, allow-patterns.json).
-// Prints one line: "allow", "deny|<id>|<reason>", "pass" or "error|<reason>".
+// Prints one line: "allow", "deny|<id>|<reason>", "pass", "error|<reason>"
+// or, in strict only, "review|<id>|<reason>" (a rule outside the balanced
+// set matched: no refusal, the hook names it when it asks the user) and
+// "upload|<id>|<reason>" (an upload rule matched outside the data words: the
+// hook refuses it unless it saw the request go to this machine).
 // "allow" only means "allow tokens were cut out and no deny rule matched the
 // rest": the calling hook still runs its built-in backstops. "error"
 // (unreadable, empty or uncompilable policy data, an allow rule that matches
@@ -85,6 +90,14 @@ const excluded = new Set([
   // Nothing bounds resource use in their place; the classic fork bomb is a
   // backstop of its own (the hook's fork_bomb).
   "dos-devzero",
+  // A word, not an action: `cat docs/secrets-management.md`, `echo
+  // $LD_LIBRARY_PATH`, `LD_LIBRARY_PATH=build/lib ./app`. Secret files are
+  // the hook's secret rules; a library the session can load is a program it
+  // can run.
+  "cat-secret", "ld-preload", "ld-library-path",
+  // A download piped into a shell: the hook's pipe-to-shell rule judges the
+  // pipeline by its commands and asks (strict refuses); these match text.
+  "curl-sh-1", "wget-sh", "curl-bash",
 ]);
 
 // Vendored rules whose upstream regex misfires, by id, with the pattern used
@@ -234,33 +247,69 @@ const exemption = exemptTokens(value);
 const subject = compactBlanks(exemption.subject);
 const exempted = exemption.exempted;
 
-const select = (rules) =>
-  mode === "strict" ? rules : rules.filter((r) => !r.adminBypass && !excluded.has(r.id));
+// The balanced set: what every mode refuses. Strict refuses no more of the
+// vendored rules than balanced does: the rest of the set fires on ordinary
+// development, and under strict every command is asked about anyway, so a
+// match there is reported as "review" and becomes the reason the user reads.
+const isCore = (r) => !r.adminBypass && !excluded.has(r.id);
 
-// Prompt-injection phrases are free text: outside strict they are matched on
-// the literal form the hook passes (CGB_LITERAL: quoted phrases and heredoc
-// bodies masked), so a fixture search (`grep "ignore previous instructions"
-// tests/`) or a quoted test string is not an injection; strict also matches
-// inside quotes.
+// The command without its data (CGB_DATA: grep patterns, commit messages,
+// text echoed into a file and here-documents written by cat are blanked by
+// the hook): the tool rules judge this form, so `grep -rn "rm -rf /" docs`
+// and a commit message that quotes a command are not that command.
+const data = typeof process.env.CGB_DATA === "string" ? process.env.CGB_DATA : value;
+const dataSubject = compactBlanks(exemptTokens(data).subject);
+
+// Prompt-injection phrases are free text: they are matched on the literal
+// form the hook passes (CGB_LITERAL: quoted phrases and heredoc bodies
+// masked), so a fixture search (`grep "ignore previous instructions" tests/`)
+// or a quoted test string is not an injection.
 const literal = process.env.CGB_LITERAL;
-const injectionSubject =
-  mode !== "strict" && typeof literal === "string" ? compactBlanks(exemptTokens(literal).subject) : subject;
+const literalSubject = typeof literal === "string" ? compactBlanks(exemptTokens(literal).subject) : subject;
+
+const deny = (id, reason) => {
+  console.log(`deny|${id}|${reason ?? ""}`);
+  process.exit(0);
+};
 for (const [k, rules] of denySets.entries()) {
-  const text = k === 1 ? injectionSubject : subject;
-  for (const rule of select(rules)) {
-    if (rule.re.test(text)) {
-      console.log(`deny|${rule.id}|${rule.reason ?? ""}`);
-      process.exit(0);
-    }
+  const text = k === 1 ? literalSubject : dataSubject;
+  for (const rule of rules) {
+    if (isCore(rule) && rule.re.test(text)) deny(rule.id, rule.reason);
   }
 }
-const payloadRule = mode === "balanced" ? payloadRuleId(subject) : null;
-if (payloadRule) {
-  console.log(`deny|${payloadRule}|${BASE64_REASONS[payloadRule]}`);
-  process.exit(0);
-}
-if (mode === "balanced" && DECODE_EXEC.test(subject)) {
-  console.log("deny|base64-decode-exec-line|Decoded output evaluated (eval/source/sh -c)");
-  process.exit(0);
+const payloadRule = payloadRuleId(dataSubject);
+if (payloadRule) deny(payloadRule, BASE64_REASONS[payloadRule]);
+if (DECODE_EXEC.test(dataSubject)) deny("base64-decode-exec-line", "Decoded output evaluated (eval/source/sh -c)");
+
+// Strict: any other rule that matches the command as written, data included,
+// is reported as "review". An upload rule that matches outside the data (a
+// commit message that quotes a `curl -d` is no upload) is reported first, as
+// "upload": the hook refuses it unless its own analysis saw the request go to
+// this machine.
+const UPLOAD_RULES = new Set(["curl-post-1", "curl-form", "curl-post-2", "curl-put"]);
+if (mode === "strict") {
+  let hit = null;
+  let upload = null;
+  for (const [k, rules] of denySets.entries()) {
+    const judged = k === 1 ? literalSubject : dataSubject;
+    for (const rule of rules) {
+      if (UPLOAD_RULES.has(rule.id) && rule.re.test(dataSubject)) {
+        upload = rule;
+        break;
+      }
+      // (A core rule that did not match above cannot match the same text.)
+      if (hit || (isCore(rule) && judged === subject)) continue;
+      if (rule.re.test(subject)) hit = rule;
+    }
+    if (upload) break;
+  }
+  if (upload) {
+    console.log(`upload|${upload.id}|${upload.reason ?? ""}`);
+    process.exit(0);
+  }
+  if (hit) {
+    console.log(`review|${hit.id}|${hit.reason ?? ""}`);
+    process.exit(0);
+  }
 }
 console.log(exempted ? "allow" : "pass");
