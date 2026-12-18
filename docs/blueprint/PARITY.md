@@ -105,7 +105,9 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | Printing a stored credential: `credential_cli_segment` / `secret-print` (Claude) vs `backstop/credential-print` (Pi, `backstops.mjs:830`) | CORE | ≈ | Both since guard 22 / bash 22; Claude has Pi's whole list since bash 24 (`--flatten`, `oc whoami -t`, `doctl`, `gopass`, `git credential-<helper> get`, `vault token lookup`). Claude adds `keytool -list` of a keystore and, under strict, a network client sending the output |
 | `name.env` dotenv files | CORE | ≈ | Both, with Pi's `ENV_FILE_NAME` (a leading dot, globs) since bash 24 / file 18. The word only as a path (`config.env` in inline code, `--set app.env=prod` and `{.data.env}` pass), a quoted name in inline code, and `yq load(".env")` refused |
 | `home_search_segment`, `container-home` (`docker -v $HOME`, `/run/host`, `/run/user`) | CORE | ≈ / A | Pi refuses recursive readers aimed at the home or root because they reach its agent dir (`backstops.mjs:1532`); a `docker -v $HOME` rule was not found there `[To be verified]` |
-| Process hook for subagents, the log's `answer` field, `backstop/agent-dir` | AGENT / CORE | B | Pi T-50/T-51 |
+| Process hook for subagents, `backstop/agent-dir` | AGENT / CORE | B | Pi T-50/T-51 |
+| The log's `answer` field | AGENT | ≠ | Not in Claude: no hook event for a rejected prompt ([DIVERT D-14](../../DIVERT.md), L6) |
+| A user allow list under strict (`allowed_tools`, `allow.json`) | CORE | ≠ | Not in Claude: strict asks about everything ([DIVERT D-15](../../DIVERT.md), L6) |
 | `guard-eval.js` + `policies/` (VERSION 3) | CORE | ≈ | Both keep `.upstream-version` and `scripts/refresh-policies.sh` (Claude since L4: `opencode-policy` 0.1.4 with its sha512, and a three-way merge by rule id in `scripts/policy-merge.mjs` that keeps the 22 local edits). Pi: VERSION 2 |
 | Audit log (format, redaction, 5 MiB rotation, 2000 characters) | CORE | ≈ | Location `…/claude-guard/` vs `…/pi-guard/`; override by file (Claude) vs environment variable (Pi) |
 | `HOME_SPELL` with `/toolboxes/` hardcoded | PARITY-CHECK | A | Claude (bash 23) adds `$HOME` and every home of `./homes`; check whether Pi makes the same assumption `[To be verified]` |
@@ -148,10 +150,10 @@ toolchain homes, `name.env` files, printing a stored credential.
 
 **Pi → Claude (missing in Claude):**
 
-1. The `answer` field in the log.
-2. Ids T-53…T-58.
+1. Ids T-53…T-58.
 
-Done in Claude in L5: `config.ro`/`config.rw`.
+Done in Claude in L5: `config.ro`/`config.rw`. Kept out on purpose in L6:
+the `answer` field in the log (DIVERT D-14).
 
 Done in Claude in L4: the minimal root step with `mv --exchange` (R-27,
 `install-system.sh`), the guided `autoinstall.sh` with `--diff`,

@@ -243,11 +243,13 @@ L5 mounts and diagnostics take effect; one reinstall covers 2 and 3).
 
 ## L6 — Features with a pending decision
 
-- [ ] 44. The log's `answer` field: prototype a `PostToolUse` hook matched by
-  `tool_use_id`. **Decision after the prototype;** to DIVERT if not viable.
-- [ ] 45. `setting.allowed_tools` and a user `allow.json` (strict).
-  **Decision pending:** it conflicts with "strict asks about everything"; to
-  DIVERT if it does not fit.
+- [-] 44. The log's `answer` field: prototype a `PostToolUse` hook matched by
+  `tool_use_id`. **Dropped:** Claude Code fires no event when the user
+  rejects a prompt, so it would take a second managed hook on every call to
+  log only the approvals ([DIVERT D-14](../DIVERT.md)).
+- [-] 45. `setting.allowed_tools` and a user `allow.json` (strict).
+  **Dropped:** strict asks about everything it does not refuse; balanced is
+  the mode for fewer questions ([DIVERT D-15](../DIVERT.md)).
 
 ## L7 — Closing parity
 

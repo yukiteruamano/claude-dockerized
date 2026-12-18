@@ -46,6 +46,8 @@ Rules:
 | D-11 | The environment filtered to the agent's prefix | `env \| grep ^CLAUDE_` refused | `env \| grep ^PI_` allowed |
 | D-12 | `hide=` inside the agent's directory | refused for all of `~/.claude` and `~/.claude.json` | re-applied over the agent binds, refused only for what the session is judged by |
 | D-13 | Install verification project | a private `mktemp -d` in `$TMPDIR` | `~/.cache/pi-guard/verify.*` |
+| D-14 | The user's answer to a question | not logged: the log keeps the question | logged (`answer`) |
+| D-15 | A user allow list under strict | none: strict asks about everything | `[To be verified]` |
 
 ## D-1 — Install modes `[AGENT-SPECIFIC]`
 
@@ -227,3 +229,29 @@ inside `~/.cache` (and every dot-directory of their list), and an
 exception for one subdirectory would loosen a rule the sessions rely on and
 sit inside `CACHE_HIDDEN`. Cost: a host process of the same user can see the
 empty directory for the seconds it exists; nothing secret is put there.
+
+## D-14 — The log does not record the answer to a question `[AGENT-SPECIFIC]`
+
+Pi's guard asks the user itself, so its audit log records what the user
+answered (`answer`). Here a `PreToolUse` hook returns `ask` and Claude Code
+shows the prompt; the hook never learns the outcome. Claude Code's hooks
+reference documents no event for a rejected prompt (`PermissionDenied` is
+for auto-mode denials only, `PostToolUseFailure` not for permission
+denials); an approved call only shows up later as `PostToolUse` or
+`PostToolUseFailure` with the same `tool_use_id`. A prototype (L6 step 44)
+would have needed a second managed hook on every tool call to tell
+"approved" from "rejected or never run". Decided for v0.1.0 (L6): not done.
+The log keeps the question (`verdict: "ask"`, rule, input), which is what
+tuning the rules needs. Cost: none for security; `claude-guarded --audit`
+cannot say how often a question was approved. To revisit if Claude Code
+adds an event for the user's answer.
+
+## D-15 — No user allow list under strict `[CORE]`
+
+The roadmap proposed `setting.allowed_tools` and a user `allow.json` that
+would let named commands through under strict without a question (L6
+step 45). It contradicts the strict policy's contract: what is not refused
+is asked about, never allowed silently (AGENTS.md, security invariants).
+Decided for v0.1.0 (L6): not done. A user who wants fewer questions in a
+trusted repository uses the balanced mode; strict stays for untrusted ones.
+Cost: none for security. Whether Pi keeps such a list is checked in L7.
