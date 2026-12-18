@@ -85,9 +85,9 @@ the reason, or moved to DIVERT).
   `~/.claude`; reads under `/run/host`; `WebFetch` to a cloud metadata
   endpoint (already denied by the managed policy; the hook should agree).
 
-## L2 — Hooks: behaviour parity with Pi guard 22
+## L2 — Hooks: behaviour parity with Pi guard 22 (bash v23→v24, file v17→v18)
 
-- [ ] 13. Pi's false-positive fixes: `gh pr|issue|release|discussion` titles
+- [x] 13. Pi's false-positive fixes: `gh pr|issue|release|discussion` titles
   and bodies as data; `find -name '.env*'` without an action; `yq` field
   paths, and refuse `yq load()`; `*.env` only as a path word; GitHub MCP
   search tools as network tools; also `shutdown` as a script argument, the
@@ -95,7 +95,12 @@ the reason, or moved to DIVERT).
   `env | grep ^CLAUDE_` goes to DIVERT: `CLAUDE_CODE_OAUTH_TOKEN` is a
   credential), `DOCKER_HOST`, secret names as words in appended text,
   `process.exit` in inline node, copying out of `~/.claude/skills`.
-- [ ] 13a. Behaviour Pi has and Claude lacks (shared corpus, `ROADMAP L2
+  **Decided:** `env | grep ^CLAUDE_` stays refused ([DIVERT D-11](../DIVERT.md#d-11--the-environment-filtered-to-the-agents-prefix-agent-specific));
+  one named variable passes. *Done (bash v24, `guard-eval.js` excludes
+  `node-e-json`, `env-direct-3`, `curl-upload-1/2` in balanced like Pi);
+  GitHub MCP searches stay allowed because a prose query only names files
+  by their paths.*
+- [x] 13a. Behaviour Pi has and Claude lacks (shared corpus, `ROADMAP L2
   step 13a` entries): `name.env` files everywhere (`.prod.env`, `*.env`
   globs, reads from inline node/python/ruby, `curl -F f=@prod.env`, MCP
   search tools aimed at dotenv files); command text in the fields of a
@@ -103,20 +108,32 @@ the reason, or moved to DIVERT).
   about; writes to what later sessions load from the project
   (`.claude/commands`, `agents`, `skills`, `workflows`) asked about,
   refused in strict; the agent changing itself from the session
-  (`claude update`, `claude plugin install`); **decide:** a nested
-  `claude --bare`, and deleting a package's config under `~/.config`
-  (refuse like Pi, or keep asking).
-- [ ] 14. More credential CLIs: `az`, `oc`, `heroku`, `fly`,
+  (`claude update`, `claude plugin install`). **Decided:** a nested
+  `claude --bare` is refused in every mode (a plain `claude -p` stays, the
+  managed policy judges it), and deleting a package's config under
+  `~/.config` is refused like Pi. *Done (bash v24, file v18): Pi's
+  `ENV_FILE_NAME`; MCP command values go through the Bash hook, short
+  values naming a dotenv file are refused, tools that delete are asked
+  about; `~/.config/claude-guard` is protected with Pi's package dirs.*
+- [x] 14. More credential CLIs: `az`, `oc`, `heroku`, `fly`,
   `docker-credential-*`, `npm config get _authToken`,
   `gh auth status --show-token`, `aws ecr get-login-password`,
   `kubectl create token`, `vault print token`; a redirect to a file stays
-  allowed.
-- [ ] 15. The false positive of step 4: the write-verb rule must not see a
-  redirect inside a quoted string (drop the `known_gap` markers).
-- [ ] 16. The shared corpus without L1/L2 xfail entries; what remains is
+  allowed. *Done (bash v24): most were already there; added
+  `config view --flatten`, `oc whoami -t`, `doctl`, `gopass show`,
+  `git credential-<helper> get`, `vault token lookup`, `keytool -list` of a
+  keystore, and under strict a network client sending the output.*
+- [x] 15. The false positive of step 4: the write-verb rule must not see a
+  redirect inside a quoted string (drop the `known_gap` markers). *Done
+  (bash v24): `write_match` judges the redirections the scanner saw; `>|`,
+  `&>`, quoted targets and brace lists still count.*
+- [x] 16. The shared corpus without L1/L2 xfail entries; what remains is
   justified in DIVERT. A Pi corpus refresh before the tag (re-run
   `scripts/import-pi-corpus.mjs`, triage with
-  `GUARD_SHARED_CORPUS_BASELINE`).
+  `GUARD_SHARED_CORPUS_BASELINE`). *Done: 174 → 35 entries, all DIVERT
+  (D-2: 24, D-3: 6, D-4: 2, D-11: 3). Pi's `solo-guard` is still at
+  `215c4eb` (fetched 2026-12-17), so the corpus is current; repeat the
+  refresh at L8.*
 
 ⟳ **Reinstall 1.**
 

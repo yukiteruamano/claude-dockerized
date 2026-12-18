@@ -164,7 +164,7 @@ rotated at 5 MiB). Each line holds:
 - the command with credentials redacted or, for file tools, the tool and
   its paths (never content).
 
-The same rule id is in the message Claude gets (`[bash-v23:L1311]`).
+The same rule id is in the message Claude gets (`[bash-v24:L1311]`).
 
 ```bash
 claude-guarded --audit                      # summary: verdicts, hooks, top rules with their source line

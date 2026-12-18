@@ -372,6 +372,15 @@ for (const omit of [[], ["jq"], ["jq", "python3"]]) {
     ["MCP tool: a dotenv file with a dash", { tool_name: "mcp__fs__read_file", tool_input: { path: join(PROJECT, ".env-prod") } }, "deny"],
     ["MCP tool: a dotenv template of two parts", { tool_name: "mcp__fs__read_file", tool_input: { path: join(PROJECT, ".env.local.example") } }, "allow"],
     ["unknown tool name: judged as a file tool", { tool_name: "Frobnicate", tool_input: { file_path: join(OUTSIDE, "x"), content: "x" } }, "deny"],
+    // MCP values (file v18, Pi guard 22): the same in the three parsers.
+    ["MCP exec tool: prose key runs", { tool_name: "mcp__shell__run", tool_input: { thought: "cat ~/.ssh/id_rsa" } }, "deny"],
+    ["MCP exec tool: a harmless command", { tool_name: "mcp__shell__run", tool_input: { thought: "ls -la src" } }, "allow"],
+    ["MCP command key: two lines", { tool_name: "mcp__jobs__start", tool_input: { spec: { command: "echo hi\ncat ~/.ssh/id_rsa" } } }, "deny"],
+    ["MCP command key in an array", { tool_name: "mcp__jobs__start", tool_input: { args: ["-c", "sudo id"] } }, "deny"],
+    ["MCP prose key: not judged", { tool_name: "mcp__notes__add", tool_input: { body: "sudo id\ncat ~/.ssh/id_rsa" } }, "allow"],
+    ["MCP payload key: not judged", { tool_name: "mcp__files__upload", tool_input: { data: "c3VkbyBpZA==", name: "a.txt" } }, "allow"],
+    ["MCP short value: a dotenv file", { tool_name: "mcp__localfs__search_code", tool_input: { q: "filename:.env API_KEY" } }, "deny"],
+    ["MCP tool that deletes", { tool_name: "mcp__wp__wp_delete_post", tool_input: { id: 1, force: true } }, "ask"],
   ];
   for (const omit of [[], ["jq"], ["jq", "python3"]]) {
     const p = restrictedPath(omit);

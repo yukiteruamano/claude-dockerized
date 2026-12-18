@@ -107,6 +107,13 @@ const excluded = new Set([
   // (decoding is no exfiltration; a decoded payload that runs is DECODE_EXEC
   // and the pipe-to-shell rule, a secret file the hook's reader rules).
   "env-direct-4", "echo-secret", "cat-idrsa", "base64-pipe-1",
+  // Pi guard 22's balanced set (L2 step 13): a line ending in `set` (`echo
+  // set`; a bare `set` is env_dump_segment), any `node -e` naming
+  // JSON.stringify and process (`process.exit(0)`; the environment itself is
+  // the hook's process.env rules), and local file uploads (`curl -T`,
+  // `--upload-file`: routine for media and CI, credential files stay the
+  // hook's secret and dotenv rules, strict's upload catalogue refuses them).
+  "env-direct-3", "node-e-json", "curl-upload-1", "curl-upload-2",
 ]);
 
 // Vendored rules whose upstream regex misfires, by id, with the pattern used

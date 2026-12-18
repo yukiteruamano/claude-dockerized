@@ -43,6 +43,7 @@ Rules:
 | D-8 | Where the policy lives | managed settings + session rules | `site.json` + `AGENTS.md` + the extension |
 | D-9 | Agent flags refused by the launcher | Claude Code's | Pi's |
 | D-10 | Agent paths in the shared corpus | `~/.claude`, `.claude/`, `.mcp.json` | `~/.pi/agent`, `.pi/`, `.agents/` |
+| D-11 | The environment filtered to the agent's prefix | `env \| grep ^CLAUDE_` refused | `env \| grep ^PI_` allowed |
 
 ## D-1 — Install modes `[AGENT-SPECIFIC]`
 
@@ -188,3 +189,12 @@ their depth, so a `..` still lands on the same kind of file:
 Pi package paths (`rpiv-*`) have no counterpart and are skipped. Where the
 same kind of file gets another verdict on purpose, the case is listed in the
 corpus's xfail file with its entry here.
+
+## D-11 — The environment filtered to the agent's prefix `[AGENT-SPECIFIC]`
+
+Both guards refuse an environment dump and allow it filtered to one named
+variable (`printenv | grep '^PATH'`). Pi also allows it filtered to its own
+prefix (`env | grep ^PI_`): nothing secret is named that way there. Claude
+refuses `env | grep ^CLAUDE_`, because that prefix holds
+`CLAUDE_CODE_OAUTH_TOKEN`, the session's own login (decided for v0.1.0, L2
+step 13).

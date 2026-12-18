@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=23
+# CLAUDE_GUARD_VERSION=24
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -68,7 +68,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
 # with the file hook) writes one JSON line per verdict to the audit log and
 # prints the "ask" answer.
 GUARD_HOOK=bash
-GUARD_VERSION=23
+GUARD_VERSION=24
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -436,10 +436,47 @@ jq_filter_index() {
     done
     [ "$first" -ge 0 ] || return 0
     if [ "$name" = yq ]; then
-        [ "$count" -ge 2 ] || return 0
-        case "${W[first]}" in *load*) return 0 ;; esac
+        # One positional is the filter when the input comes on stdin (`cat
+        # ci.yml | yq '.env'`, `yq '.a' < f`); otherwise yq may take it for a
+        # file.
+        [ "$count" -ge 2 ] || [ "$SEG_STDIN" = 1 ] || ws_has "<" || return 0
+        # load() of a dotenv file reads it (Pi guard 22); of another file
+        # (`load("values.yaml")`) the filter stays a program.
+        [[ "${W[first],,}" == *load*.env* ]] && return 0
     fi
     GPI="$first"
+}
+SEG_STDIN=0 # the segment being judged reads a pipe (set by its caller)
+
+# Usage: gh_data_words: GHD = the indices in W of the text a `gh pr|issue|
+# release|discussion` command posts (titles, bodies, notes, comments): prose
+# about files, never a file it reads (Pi guard 22). `--body-file` and
+# `--notes-file` name files and stay judged; a value with an expansion is
+# never data (the caller skips tainted words).
+GHD=()
+gh_data_words() {
+    local k w sub=""
+    GHD=()
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        w="${W[k]}"
+        if [ -z "$sub" ]; then
+            case "$w" in
+            -R | --repo) k=$((k + 1)) ;;
+            -*) ;;
+            pr | issue | release | discussion) sub="$w" ;;
+            *) return 0 ;;
+            esac
+            continue
+        fi
+        case "$w" in
+        -t | --title | -b | --body | -n | --notes | -m | --message)
+            [ $((k + 1)) -lt "${#W[@]}" ] && GHD+=($((k + 1)))
+            k=$((k + 1))
+            ;;
+        --title=* | --body=* | --notes=* | --message=*) GHD+=("$k") ;;
+        esac
+    done
+    return 0
 }
 
 # Usage: jq_names_env <word>: a jq filter that reads the whole environment
@@ -604,6 +641,8 @@ sh_mark_data() {
     for idx in "${segidx[@]}"; do [ "$idx" = x ] && alone=false; done
     W=("${seg[@]}")
     CI="$i"
+    SEG_STDIN=0
+    [ "${#SEG_PIPED[@]}" -ge 2 ] && [ "${SEG_PIPED[-2]}" = 1 ] && SEG_STDIN=1
     # The file the command writes (`> f`, `>> f`, tee's first file): what it
     # writes there is judged after all when the same command runs that file
     # or reads names from it (reread_written).
@@ -651,6 +690,10 @@ sh_mark_data() {
             done
             ;;
         esac
+        ;;
+    gh)
+        gh_data_words
+        data+=("${GHD[@]}")
         ;;
     echo | printf)
         if [ "$alone" = true ]; then
@@ -732,6 +775,36 @@ sh_record() {
     SEG_NESTED+=("$nested")
 }
 
+# Usage: code_runs_inline <interpreter> <words after it...>: the interpreter
+# runs code written in the command (`python -c`, `node -e`, `perl -ne`, `php
+# -r`, awk's program, SQL clients, code on stdin), not a script file with
+# arguments (`python manage.py shutdown`, `node server.js`, `python -m x`):
+# those arguments are data to the script, not code (Pi guard 22).
+code_runs_inline() {
+    local base="$1" w
+    shift
+    case "$base" in
+    awk | gawk | mawk | nawk)
+        for w; do [ "$w" = -f ] || [[ "$w" == --file* ]] && return 1; done
+        return 0
+        ;;
+    sqlite3 | psql | mysql | osascript | R) return 0 ;;
+    esac
+    for w; do
+        case "$w" in
+        "<<<" | -) return 0 ;;
+        -c | -e | -E | -r | -p | --eval | --eval=* | --print | --print=* | --command | --command=* | --execute | -x) return 0 ;;
+        -m) case "$base" in python*) return 1 ;; esac ;;
+        -[A-Za-z]*[ceEr]) return 0 ;; # clusters: python -Ic, perl -lne, ruby -ne
+        eval | repl) [ "$base" = deno ] && return 0 ;;
+        -*) ;;
+        ">" | ">>" | "<") ;;
+        *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
 # Command lines a recorded segment runs itself, scanned as nested segments.
 # Usage: sh_follow <depth> <words...>
 sh_follow() {
@@ -760,7 +833,7 @@ sh_follow() {
     done
     base="${w[ci]##*/}"
     case "${w[ci]}" in '$'*) SH_CODE=true ;; esac
-    [[ "$base" =~ $SH_CODE_RE ]] && SH_CODE=true
+    [[ "$base" =~ $SH_CODE_RE ]] && code_runs_inline "$base" "${w[@]:ci+1}" && SH_CODE=true
     # A here-string read by a shell or sourced (`bash <<< 'cmd'`, `. /dev/stdin
     # <<< 'cmd'`) is a command line.
     if [[ "$base" =~ $SH_SHELL_RE ]] || [ "$base" = source ] || [ "${w[ci]}" = . ]; then
@@ -1673,7 +1746,15 @@ match '\.local/share/containers([/[:space:]"'"'"';|&)]|$)' && deny
 # the host's systemd and the secret services; re-pointing a client at the real
 # socket, or the rootless podman API socket, reaches the host again.
 match 'org\.freedesktop\.(Flatpak|portal\.Flatpak|systemd1|secrets)([^[:alnum:]_-]|$)|(^|[^[:alnum:]_])HostCommand|org\.kde\.kwalletd|org\.gnome\.keyring' && deny
-match '(^|[^[:alnum:]_])DBUS_SESSION_BUS_ADDRESS[[:space:]]*=|(^|[^[:alnum:]_])(CONTAINER_HOST|DOCKER_HOST)[[:space:]]*=' && deny
+match '(^|[^[:alnum:]_])DBUS_SESSION_BUS_ADDRESS[[:space:]]*=|(^|[^[:alnum:]_])CONTAINER_HOST[[:space:]]*=' && deny
+# DOCKER_HOST: a remote engine (`tcp://build.example:2376`, `ssh://ci`) is a
+# remote flow; a socket, a variable or this machine (the toolbox shares the
+# host's network) reaches the host's engine.
+if match '(^|[^[:alnum:]_])DOCKER_HOST[[:space:]]*='; then
+    printf '%s' "$T" | grep -oE '(^|[^[:alnum:]_])DOCKER_HOST[[:space:]]*=[^[:space:];&|)]*' | sed -E 's/^[^D]*DOCKER_HOST[[:space:]]*=//; s/^["'"'"']//' |
+        grep -qvE '^(tcp|ssh):/+([[:alnum:]_.-]+@)?[[:alnum:]][[:alnum:].-]*[[:alnum:]](:[0-9]+)?/?["'"'"']?$' && deny
+    printf '%s' "$T" | grep -qiE 'DOCKER_HOST[[:space:]]*=[[:space:]]*["'"'"']?(tcp|ssh):/+([[:alnum:]_.-]+@)?(localhost|127\.|0\.0\.0\.0|0x|[0-9]+(:|/|["'"'"']?$|["'"'"']?[[:space:]])|\[|::|host\.containers\.internal|host\.docker\.internal)' && deny
+fi
 match '/run/(host/run/)?user/[0-9]+/(bus|podman/podman\.sock|systemd/private)([^[:alnum:]_.-]|$)|XDG_RUNTIME_DIR\}?/(bus|podman|systemd)([^[:alnum:]_.-]|$)' && deny
 match '(^|[^[:alnum:]_])(docker|podman)[[:space:]]+([^|;&]*[[:space:]])?(-H|--(remote|url|connection|host))([=[:space:]]|$)' && deny
 match '(^|[;&|(`{!]|\$\()[[:space:]]*(pkexec|doas|run0|su)([[:space:]]|$)' && deny
@@ -1752,6 +1833,12 @@ P="$(printf '%s' "$T" | sed -E 's#[^[:space:]"'"'"'|;&<>]*(\.pub|public-keys\.d[
 pmatch() { printf '%s' "$P" | grep -Eq "$1"; }
 pmatchi() { printf '%s' "$P" | grep -Eiq "$1"; }
 pmatchi "${LEAKW}[^|;&]*\.(p12|pfx|jks)([^[:alnum:]_.]|$)" && deny
+# keytool listing or exporting what a keystore holds (`keytool -list -keystore
+# release.jks`, Pi guard 22 reads the .jks as a key file; L2 step 14).
+# Creating one (-genkeypair) or printing a public certificate (-printcert)
+# stays.
+match '(^|[^[:alnum:]_.-])keytool([[:space:]][^|;&]*)?[[:space:]]-(list|exportcert|export|importkeystore)([[:space:]][^|;&]*)?[[:space:]]-(keystore|srckeystore|cacerts)([[:space:]=]|$)' && deny
+match '(^|[^[:alnum:]_.-])keytool([[:space:]][^|;&]*)?[[:space:]]-(keystore|srckeystore)([[:space:]][^|;&]*)?[[:space:]]-(list|exportcert|export|importkeystore)([[:space:]]|$)' && deny
 pmatch "${LEAKW}[^|;&]*(\.(bash|zsh|python|node_repl|psql|mysql|sqlite|rediscli|irb)_history|fish_history|\.claude\.json)([^[:alnum:]_.]|$)" && deny
 # Key files (*.pem, *.key), key-like names (deploy_key, id_rsa, apikey) and
 # `credentials` printed or copied: judged word by word (secret_name_leak,
@@ -1874,7 +1961,39 @@ pmatchi "(^|[^[:alnum:]_.-])find[[:space:]][^|;&]*${FINDSEC}[^;&]*(-(exec|execdi
 # Edit deny rules do not cover Bash, so redirects and write verbs are matched here.
 # User and project settings.json are only protected in strict: balanced and none
 # keep them writable (the file hook and the rendered managed policy agree).
-WRITEV='(>>?|(^|[^[:alnum:]_.-])(tee|cp|mv|ln|install|truncate|touch|chmod|chown|rm|dd|rsync|sed[[:space:]]+-[a-zA-Z]*i[^|;&]*)[[:space:]])'
+WRITEV_CMD='(^|[^[:alnum:]_.-])(tee|cp|mv|ln|install|truncate|touch|chmod|chown|rm|dd|rsync|sed[[:space:]]+-[a-zA-Z]*i[^|;&]*)[[:space:]]'
+# A redirection is judged where the shell makes one (L2 step 15): a quoted
+# `->` (`echo "shfmt -> $HOME/.golang/bin/shfmt"`) writes nothing. REDIRS
+# holds `> target` for every redirection the analysis saw (nested commands
+# too), with the path words normalized; the literal form (quoted phrases
+# masked) is matched as well, for the spellings it does not take apart.
+# Where text is parsed again as code, every `>` of the text counts.
+REDIRS=""
+for _i in "${!SEGS[@]}"; do
+    sh_load "$_i"
+    for ((_k = 1; _k < ${#W[@]}; _k++)); do
+        case "${W[_k - 1]}" in ">" | ">>") REDIRS+="> ${W[_k]}"$'\n' ;; esac
+    done
+done
+W=()
+# (brace lists as the shell expands them: `> ~/.{bashrc,x}`)
+while IFS= read -r _bw; do
+    _bpre="${_bw%%\{*}"
+    _brest="${_bw#*\{}"
+    _bsuf="${_brest#*\}}"
+    IFS=, read -r -a _balts <<<"${_brest%%\}*},"
+    for _ba in "${_balts[@]}"; do REDIRS+="> $_bpre$_ba$_bsuf"$'\n'; done
+done < <(printf '%s' "$REDIRS" | sed -n 's/^> //p' | grep -E '\{[^{}]*,[^{}]*\}' | head -n 256)
+REDIRS="$REDIRS$(normalize_path_words "$REDIRS")"
+# Usage: write_match <regex>: a write verb, or a redirection, names it.
+write_match() {
+    match "${WRITEV_CMD}[^|;&]*$1" && return 0
+    if [ "$SH_CODE" = true ]; then
+        match ">>?[^|;&]*$1"
+        return
+    fi
+    printf '%s\n%s' "$LITERAL" "$REDIRS" | grep -Eq ">>?[^|;&]*$1"
+}
 SETTINGS_STRICT=''
 if [ "$POLICY_MODE" = strict ]; then SETTINGS_STRICT='|\.claude/settings\.json'; fi
 PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings\.local\.json'"$SETTINGS_STRICT"'|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$)'
@@ -1918,17 +2037,70 @@ PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:spac
 # commands, agents, hooks, rules, output styles, workflows, plugins and key
 # bindings (a project's own .claude/commands and agents are project files),
 # and the guard's audit log.
-PROTECTED="$PROTECTED"'|'"$HOME_SPELL"'/\.claude/(CLAUDE\.md|commands|agents|hooks|rules|output-styles|workflows|plugins|keybindings\.json)([/[:space:]"'"'"';|&)]|$)|\.local/state/claude-guard([/[:space:]"'"'"';|&)]|$))'
-match "${WRITEV}[^|;&]*${PROTECTED}" && deny
+PROTECTED="$PROTECTED"'|'"$HOME_SPELL"'/\.claude/(CLAUDE\.md|commands|agents|hooks|rules|output-styles|workflows|plugins|keybindings\.json)([/[:space:]"'"'"';|&)]|$)|\.local/state/claude-guard([/[:space:]"'"'"';|&)]|$)'
+# ... and the settings of the guard's launcher (mounts, environment and
+# policy of the next claude-guarded session) and, as Pi guard 22 does, of the
+# Pi packages (rpiv-*, ponytail, qmd): written or deleted, never by a session.
+PROTECTED="$PROTECTED"'|\.config/(claude-guard|ponytail|qmd|rpiv-[[:alnum:]_-]+)([/[:space:]"'"'"';|&)]|$))'
+# A copy out of them only reads (`cp ~/.claude/skills/x/SKILL.md ./notes/`,
+# Pi guard 22): excused when every simple command that names a protected path
+# is a cp, install or rsync whose destination (the last operand) is not one,
+# with no target-directory option, no link made in its place and no source
+# removed, and no text is parsed again as code.
+# Usage: copy_out_only <regex>: true when the paths the regex names are only
+# read that way.
+copy_out_only() {
+    local re="$1" i k w seen=false last
+    local -a ops=()
+    [ "$SH_CODE" = false ] || return 1
+    for i in "${!SEGS[@]}"; do
+        sh_load "$i"
+        printf '%s ' "${W[@]}" | grep -Eq "$re" || continue
+        cmd_index
+        [ "$CI" -ge 0 ] || return 1
+        case "${W[CI]##*/}" in cp | install | rsync) ;; *) return 1 ;; esac
+        ops=()
+        for ((k = CI + 1; k < ${#W[@]}; k++)); do
+            w="${W[k]}"
+            case "$w" in
+            ">" | ">>" | "<" | "<<<" | "<>" | [0-9]">"*) return 1 ;;
+            # Options that move the destination or touch the source: cp and
+            # install -t/-s/-l/-b/-S, rsync's long forms (its -l/-t/-b/-S
+            # copy links, times, … into the destination only).
+            --target-directory* | --link | --symbolic-link | --remove-source-files | --backup* | --suffix*) return 1 ;;
+            -[!-]*)
+                [ "${W[CI]##*/}" != rsync ] && [[ "$w" =~ [tslbS] ]] && return 1
+                ;;
+            -*) ;;
+            *) ops+=("$w") ;;
+            esac
+        done
+        [ "${#ops[@]}" -ge 2 ] || return 1
+        last="${ops[${#ops[@]} - 1]}"
+        printf '%s ' "$last" | grep -Eq "$re" && return 1
+        [[ "$last" == *'$'* || "$last" == *'`'* ]] && return 1
+        seen=true
+    done
+    [ "$seen" = true ]
+}
+write_match "$PROTECTED" && ! copy_out_only "$PROTECTED" && deny
+# The project's own agent files (L2 step 13a, Pi guard 22's `.pi/extensions`,
+# `.pi/agents`): commands, agents, skills and workflows that later sessions
+# load as instructions. Asked about, refused in strict (the file hook does the
+# same for Write and Edit); reading or copying them out stays allowed.
+PROJECT_AGENT_RE='(^|[/[:space:]"'"'"'=])\.claude/(commands|agents|skills|workflows)([/[:space:]"'"'"';|&)]|$)'
+if write_match "$PROJECT_AGENT_RE" && ! copy_out_only "$PROJECT_AGENT_RE"; then
+    refuse_in_strict project-agent-files "this writes the project's .claude commands, agents, skills or workflows: instructions every later session loads"
+fi
 # MCP servers and Claude Code settings written from the shell (T-03): a
 # server in .mcp.json or ~/.claude.json is a program every later session
 # starts, and settings.json holds the permissions, the environment and the
 # helper commands of later sessions. Asked about, like the file hook does;
 # refused in strict (settings.json is in PROTECTED there).
-if match "${WRITEV}[^|;&]*(^|[/[:space:]\"'=])\\.mcp\\.json([^[:alnum:]_.-]|\$)"; then
+if write_match "(^|[/[:space:]\"'=])\\.mcp\\.json([^[:alnum:]_.-]|\$)"; then
     refuse_in_strict mcp-config "this writes .mcp.json: the MCP servers in it are programs later sessions start"
 fi
-if [ "$POLICY_MODE" != strict ] && match "${WRITEV}[^|;&]*\\.claude/settings\\.json([^[:alnum:]_.-]|\$)"; then
+if [ "$POLICY_MODE" != strict ] && write_match "\\.claude/settings\\.json([^[:alnum:]_.-]|\$)"; then
     ask_later claude-settings "this writes Claude Code's settings.json: permissions, environment and helper commands of later sessions"
 fi
 # Downloads written straight into them (curl -o/-O/--output, wget -O/-P).
@@ -2083,6 +2255,73 @@ env_dump_segment() {
     }
     return 1
 }
+# Usage: env_narrowed <segment index>: the env/printenv dump in W is piped
+# straight into a grep that keeps only lines by a literal name prefix
+# (`printenv | grep '^PATH'`, Pi guard 22). Not narrowed: `-v`, a broad
+# pattern (`grep KEY`), `env -0` (one line), a prefix named like a credential,
+# and the agent's own prefix `CLAUDE_`, which holds the session's OAuth token
+# (DIVERT D-11).
+env_narrowed() {
+    local i="$1" k w ci=-1 n pat
+    local -a g=() pats=()
+    [ "${SEG_PIPED[i]}" = 1 ] || return 1
+    for w in "${W[@]:CI+1}"; do
+        [ "$w" = --null ] || [[ "$w" =~ ^-[^-]*0 ]] && return 1
+    done
+    IFS="$US" read -r -d '' -a g <<<"${SEGS[i + 1]:-}" || true
+    [ "${#g[@]}" -gt 0 ] && [ "${g[-1]}" = $'\n' ] && unset 'g[-1]'
+    n=${#g[@]}
+    for ((k = 0; k < n; k++)); do
+        case "${g[k]##*/}" in grep | egrep | fgrep | rg)
+            ci="$k"
+            break
+            ;;
+        esac
+        [[ "${g[k]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || return 1
+    done
+    [ "$ci" -ge 0 ] || return 1
+    # The patterns (-e, --regexp, else the first operand); any other operand
+    # is a file grep would read too (`env | grep '^PATH' ~/.netrc`).
+    local ends=false eflag=false
+    local -a ops=()
+    for ((k = ci + 1; k < n; k++)); do
+        w="${g[k]}"
+        if [ "$ends" = false ]; then
+            [ "$w" = --invert-match ] || [[ "$w" =~ ^-[^-]*v ]] && return 1
+            # -f reads the patterns from a file, -o/-z/-P change the match.
+            [[ "$w" =~ ^-[^-]*[fozP] ]] || [[ "$w" =~ ^--(file|only-matching|null-data|perl-regexp) ]] && return 1
+            case "$w" in
+            -e | --regexp | -[!-]*e)
+                pats+=("${g[k + 1]:-}")
+                eflag=true
+                k=$((k + 1))
+                continue
+                ;;
+            --regexp=*)
+                pats+=("${w#--regexp=}")
+                eflag=true
+                continue
+                ;;
+            --)
+                ends=true
+                continue
+                ;;
+            ">" | ">>" | "<" | "<<<" | [0-9]">"* | "&>"*) return 1 ;;
+            -*) continue ;;
+            esac
+        fi
+        ops+=("$w")
+    done
+    [ "$eflag" = true ] || { [ "${#ops[@]}" -gt 0 ] && pats+=("${ops[0]}") && ops=("${ops[@]:1}"); }
+    [ "${#ops[@]}" -eq 0 ] || return 1
+    [ "${#pats[@]}" -gt 0 ] || return 1
+    for pat in "${pats[@]}"; do
+        [[ "$pat" =~ ^\^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+        [[ "${pat^^}" =~ ^\^CLAUDE ]] && return 1
+        [[ "${pat^^}" =~ (TOKEN|SECRET|PASSW|API_?KEY|_KEY$|CREDENTIAL|AUTH|_PAT) ]] && return 1
+    done
+    return 0
+}
 # Printing a credential (T-19): echo/printf/print expanding a variable named
 # like one (an upper-case name ending in TOKEN, SECRET, PASSWORD, API_KEY…),
 # quoted or braced too (`echo "$GITHUB_TOKEN"`, `printf '%s' "${OPENAI_API_KEY}"`).
@@ -2181,24 +2420,30 @@ credential_cli_segment() {
         ;;
     az) [[ "$a" == *" account get-access-token "* ]] && CRED_CLI="az account get-access-token" ;;
     kubectl | oc)
-        [[ "$a" == *" config view "* && "$a" == *" --raw "* ]] && CRED_CLI="$name config view --raw"
+        [[ "$a" == *" config view "* && "$a" =~ \ --(raw|flatten)\  ]] && CRED_CLI="$name config view --${BASH_REMATCH[1]}"
         [[ "$a" == *" create token "* ]] && CRED_CLI="$name create token"
+        [[ "$a" == *" whoami "* && "$a" =~ \ (-t|--show-token|--show-token=true)\  ]] && CRED_CLI="$name whoami --show-token"
         [[ "$a" =~ \ get\ (secret|secrets|secret/[^\ ]*)\  ]] && [ "$out" = true ] && CRED_CLI="$name get secret -o …"
         ;;
     heroku) [[ "$a" == *" auth:token "* ]] && CRED_CLI="heroku auth:token" ;;
-    fly | flyctl) [[ "$a" == " auth token "* ]] && CRED_CLI="$name auth token" ;;
+    fly | flyctl | doctl) [[ "$a" == " auth token "* ]] && CRED_CLI="$name auth token" ;;
+    gopass) [[ "$a" == " show "* && ! "$a" =~ \ (-c|--clip)\  ]] && CRED_CLI="gopass show" ;;
+    git-credential-*) [[ "$a" == " get "* ]] && CRED_CLI="$name get" ;;
     doppler) [[ "$a" =~ \ secrets\ (get|download)\  ]] && CRED_CLI="doppler secrets ${BASH_REMATCH[1]}" ;;
     op)
         [[ "$a" == " read "* ]] && CRED_CLI="op read"
         [[ "$a" == " item get "* && "$a" == *" --reveal "* ]] && CRED_CLI="op item get --reveal"
         ;;
     bw) [[ "$a" =~ ^\ get\ (password|item|totp|notes)\  ]] && CRED_CLI="bw get ${BASH_REMATCH[1]}" ;;
-    vault) [[ "$a" =~ ^\ (read|kv\ get|print\ token)\  ]] && CRED_CLI="vault ${BASH_REMATCH[1]}" ;;
+    vault) [[ "$a" =~ ^\ (read|kv\ get|print\ token|token\ lookup)\  ]] && CRED_CLI="vault ${BASH_REMATCH[1]}" ;;
     npm | pnpm | yarn)
         [[ "$a" =~ \ config\ get\ [^\ ]*(auth|token|password) ]] && CRED_CLI="$name config get (a registry credential)"
         ;;
     docker-credential-*) [[ "$a" == " get "* ]] && CRED_CLI="$name get" ;;
-    git) [ "$GSUB" = credential ] && [[ "$a" == *" fill "* ]] && CRED_CLI="git credential fill" ;;
+    git)
+        [ "$GSUB" = credential ] && [[ "$a" == *" fill "* ]] && CRED_CLI="git credential fill"
+        [[ "$GSUB" == credential-* ]] && [[ "$a" == *" get "* ]] && CRED_CLI="git $GSUB get"
+        ;;
     esac
     [ -n "$CRED_CLI" ]
 }
@@ -2214,7 +2459,37 @@ match '(^|[^[:alnum:]_])printenv[[:space:]]+[^|;&]*(KEY|SECRET|TOKEN|PASSWORD|PA
 # can never be complete; it only removes the obvious ones (see YELLOW.md).
 ENVARG='[^[:space:];&|()`<>]'
 CMDPOS='(^|[;&|(`{!]|\$\()[[:space:]]*((command|exec|builtin|nohup|time|nice|setsid|stdbuf|xargs)[[:space:]]+(-[^[:space:]]*[[:space:]]+)*)*'
-match "${CMDPOS}(${ENVARG}*/)?(env|printenv)([[:space:]]+(-[uC][[:space:]]+${ENVARG}+|--(unset|chdir)[[:space:]]+${ENVARG}+|-${ENVARG}*|[A-Za-z_][A-Za-z0-9_]*=${ENVARG}*))*[[:space:]]*([;&|)\`<>]|[0-9]+>|\$)" && deny
+# Excused only when the scanner found each dump and every one is piped into a
+# grep keeping one name prefix (env_narrowed), and no text is code again.
+env_dumps_narrowed() {
+    local i k found=false
+    [ "$SH_CODE" = false ] || return 1
+    for i in "${!SEGS[@]}"; do
+        sh_load "$i"
+        cmd_index
+        # A bare `env` runs nothing, so cmd_index finds no command: take the
+        # env word itself (`env | grep`, `nohup env`).
+        if [ "$CI" -lt 0 ]; then
+            for ((k = 0; k < ${#W[@]}; k++)); do
+                case "${W[k]##*/}" in env | printenv)
+                    CI="$k"
+                    break
+                    ;;
+                esac
+            done
+        fi
+        [ "$CI" -ge 0 ] || continue
+        case "${W[CI]##*/}" in
+        env | printenv)
+            env_dump_segment || continue
+            env_narrowed "$i" || return 1
+            found=true
+            ;;
+        esac
+    done
+    [ "$found" = true ]
+}
+match "${CMDPOS}(${ENVARG}*/)?(env|printenv)([[:space:]]+(-[uC][[:space:]]+${ENVARG}+|--(unset|chdir)[[:space:]]+${ENVARG}+|-${ENVARG}*|[A-Za-z_][A-Za-z0-9_]*=${ENVARG}*))*[[:space:]]*([;&|)\`<>]|[0-9]+>|\$)" && ! env_dumps_narrowed && deny
 # ps with the BSD `e` flag prints every process's environment (ps eww, ps auxe)
 # (first argument in BSD syntax, or a lone e/eww anywhere: ps -p 1 e)
 match '(^|[^[:alnum:]_.-])ps[[:space:]]+[acfhjlmrsuvwxST]*e[acefhjlmrsuvwxST]*([[:space:];&|)]|$)' && deny
@@ -2619,18 +2894,34 @@ is_dotenv_text() {
 # (after an option's `=`, each side of a `:`): code such as `process.env.X`,
 # `Bun.env` inside a script or `import.meta.env` is no file name.
 # Usage: is_named_env <word>
+# Pi guard 22's ENV_FILE_NAME: the base name may start with a dot
+# (`.prod.env`) and a glob may stand for the stem (`*.env`, `pro[d].env`); the
+# path is what follows the last `=`, `@`, `:`, `,`, `<` or `>` (`--env-file=
+# prod.env`, `-F f=@prod.env`, `host:prod.env`). Never an option, a URL or a
+# language's environment object (`process.env`, `import.meta.env`).
+ENV_STEM_RE='[][a-z0-9_*?-]+'
+ENV_NAME_RE="^\\.?${ENV_STEM_RE}(\\.${ENV_STEM_RE})*\\.env\$"
 is_named_env() {
-    local w="${1,,}" p b
-    local -a parts=()
+    local w="${1,,}" b
     [[ "$w" == *.env* ]] || return 1
-    w="${w##*=}"
-    IFS=: read -r -a parts <<<"$w"
-    for p in "${parts[@]}"; do
-        b="${p##*/}"
-        [[ "$b" =~ ^[a-z0-9_-][a-z0-9_.-]*\.env$ ]] || continue
-        [[ "${b%.env}" =~ (^|[._-])($DOTENV_TEMPLATES)([._-]|$) ]] && continue
-        return 0
-    done
+    [[ "$w" == -* && "$w" != *=* ]] && return 1
+    [[ "$w" == *://* ]] && return 1
+    w="${w##*[=@:,<>]}"
+    b="${w##*/}"
+    [[ "$b" =~ $ENV_NAME_RE ]] || return 1
+    [[ "$b" =~ ^(process|import\.meta|deno|bun|rails)\.env$ ]] && return 1
+    [[ "${b%.env}" =~ (^|[._-])($DOTENV_TEMPLATES)([._-]|$) ]] && return 1
+    return 0
+}
+# The same name as a string of another language's code (`open('config/prod
+# .env')`, `File.read("prod.env")`): `config.env` unquoted is a property there.
+# Usage: named_env_quoted_text <text>
+named_env_quoted_text() {
+    local c
+    while IFS= read -r c; do
+        c="${c:1:${#c}-2}"
+        is_named_env "$c" && return 0
+    done < <(printf '%s' "$1" | grep -oiE "[\"'\`][^\"'\`[:space:]]*\\.env[\"'\`]")
     return 1
 }
 # Usage: is_dotenv_word <word>: a word that names a dotenv file either way.
@@ -2644,7 +2935,7 @@ is_dotenv_word() { is_dotenv "$1" || is_named_env "$1"; }
 # Usage: dotenv_read <segment index>
 dotenv_read() {
     local i="$1" k w name last
-    local -a hits=() rest=() targets=() args=()
+    local -a hits=() rest=() args=()
     for ((k = 0; k < ${#W[@]}; k++)); do
         [[ "${W[k],,}" == *.env* ]] && is_dotenv_word "${W[k]}" && hits+=("$k")
     done
@@ -2661,21 +2952,42 @@ dotenv_read() {
             ;;
         esac
     fi
+    GHD=()
+    [ "$name" = gh ] && gh_data_words
     for k in "${hits[@]}"; do
         [ "$k" -gt 0 ] && { [ "${W[k - 1]}" = ">" ] || [ "${W[k - 1]}" = ">>" ]; } && continue
-        [ "$k" -eq "$GPI" ] && continue
+        # A jq/yq filter is no file, unless yq may read it as one: a file of
+        # that name here, or a `cd` before that the analysis cannot follow.
+        [ "$k" -eq "$GPI" ] && ! { [ "$name" = yq ] && { [ "$WHERE" != project ] || [ -e "${W[k]}" ]; }; } && continue
+        [[ " ${GHD[*]} " == *" $k "* ]] && continue
         rest+=("$k")
     done
     [ "${#rest[@]}" -gt 0 ] || return 1
     ws_has "<" && return 0
     case "$name" in
     echo | printf)
+        # Text written to a file is prose (`echo 'never commit .env' >>
+        # CONTRIBUTING.md`); a command that runs that file or reads names from
+        # it gets the text judged (reread_written). Piped or nested, it may
+        # feed a reader.
         [ "${SEG_PIPED[i]}" = 1 ] || [ "${SEG_NESTED[i]}" = 1 ] && return 0
-        for ((k = 1; k < ${#W[@]}; k++)); do
-            [ "${W[k - 1]}" = ">" ] || [ "${W[k - 1]}" = ">>" ] && targets+=("${W[k]}")
+        return 1
+        ;;
+    find)
+        # `find . -name '.env*'` lists names: the dotenv words are its
+        # patterns. A find that runs something on what it finds, or whose
+        # names reach another command, reads them.
+        [ "${SEG_PIPED[i]}" = 1 ] || [ "${SEG_NESTED[i]}" = 1 ] && return 0
+        for ((k = CI + 1; k < ${#W[@]}; k++)); do
+            case "${W[k]}" in
+            -exec | -execdir | -ok | -okdir | -fprint* | -fls | -delete) return 0 ;;
+            esac
         done
-        for w in "${targets[@]}"; do
-            [[ "${w##*/}" =~ [Ii][Gg][Nn][Oo][Rr][Ee]$ ]] || is_dotenv_word "$w" || return 0
+        for k in "${rest[@]}"; do
+            case "${W[k - 1]:-}" in
+            -name | -iname | -path | -ipath | -wholename | -iwholename | -regex | -iregex | -lname | -ilname) ;;
+            *) return 0 ;;
+            esac
         done
         return 1
         ;;
@@ -2792,6 +3104,55 @@ claude_mcp_segment() {
         --settings | --mcp-config | --model | --permission-mode | --add-dir | -p | --print) ;;
         -*) ;;
         *) return 1 ;;
+        esac
+    done
+    return 1
+}
+# Usage: claude_self_segment: the claude in W changes Claude Code itself or
+# starts it without the guard (Pi guard 22's `pi install|update`, `pi
+# --no-extensions`): the subcommands update, upgrade, install,
+# migrate-installer, plugin and plugins (run them outside the session), and
+# --bare or a permission bypass for a nested session (`claude --bare -p`
+# skips hooks and the session rules). With -p/--print the words are the
+# prompt (`claude -p update` asks about "update"). CLAUDE_SELF names it.
+CLAUDE_SELF=""
+claude_self_segment() {
+    local k w print=false
+    CLAUDE_SELF=""
+    for ((k = CI + 1; k < ${#W[@]}; k++)); do
+        w="${W[k]}"
+        case "$w" in
+        --bare | --dangerously-skip-permissions | --allow-dangerously-skip-permissions)
+            CLAUDE_SELF="claude $w"
+            return 0
+            ;;
+        --permission-mode=bypassPermissions)
+            CLAUDE_SELF="claude $w"
+            return 0
+            ;;
+        --permission-mode)
+            [ "${W[k + 1]:-}" = bypassPermissions ] && CLAUDE_SELF="claude $w bypassPermissions" && return 0
+            k=$((k + 1))
+            ;;
+        -p | --print) print=true ;;
+        --settings | --mcp-config | --model | --add-dir | --output-format | --input-format | \
+            --allowedTools | --allowed-tools | --disallowedTools | --disallowed-tools | --append-system-prompt | \
+            --system-prompt | --resume | -r | --session-id | --agents | --fallback-model | --max-turns)
+            k=$((k + 1))
+            ;;
+        -*) ;;
+        *)
+            [ "$print" = true ] && continue
+            case "$w" in
+            update | upgrade | install | migrate-installer | plugin | plugins)
+                CLAUDE_SELF="claude $w"
+                return 0
+                ;;
+            esac
+            # Another subcommand (mcp, config, doctor) or the prompt: only
+            # the options before it start the session.
+            case "$w" in mcp | config | doctor | setup-token) return 1 ;; esac
+            ;;
         esac
     done
     return 1
@@ -3365,6 +3726,8 @@ judge_segments() {
     for i in "${!SEGS[@]}"; do
         sh_load "$i"
         cmd_index
+        SEG_STDIN=0
+        [ "$i" -gt 0 ] && [ "${SEG_PIPED[i - 1]}" = 1 ] && SEG_STDIN=1
         name=""
         [ "$CI" -ge 0 ] && name="${W[CI]##*/}"
         GSUB="" GSUB_AT=-1
@@ -3387,7 +3750,8 @@ judge_segments() {
                 deny_reason "this plants a link inside ~/.claude, which the file tools write through and later sessions load from" claude-home-link
             ;;
         dd) dd_segment && deny ;;
-        env | printenv | set | export | declare | typeset) env_dump_segment && deny ;;
+        env | printenv) env_dump_segment && ! env_narrowed "$i" && deny ;;
+        set | export | declare | typeset) env_dump_segment && deny ;;
         echo | printf | print)
             secret_print_segment "$i" &&
                 deny_reason "this prints a credential into the conversation. Test it with \${VAR:+set} or \${#VAR}, or hand the variable to the program that needs it." secret-print
@@ -3396,7 +3760,8 @@ judge_segments() {
                 case "$w" in *'$('* | *'`'*) output_consumed "$i" || print_subst=true ;; esac
             done
             ;;
-        gh | glab | gcloud | aws | az | kubectl | oc | heroku | fly | flyctl | doppler | op | bw | vault | npm | pnpm | yarn | docker-credential-*)
+        gh | glab | gcloud | aws | az | kubectl | oc | heroku | fly | flyctl | doctl | doppler | op | bw | gopass | vault | \
+            npm | pnpm | yarn | docker-credential-* | git-credential-*)
             credential_cli_segment && cred_cli_verdict "$i"
             ;;
         jq | gojq | jaq | yq)
@@ -3414,6 +3779,8 @@ judge_segments() {
             git_verdict "${W[@]:CI+1}"
             ;;
         claude)
+            claude_self_segment &&
+                deny_reason "$CLAUDE_SELF changes Claude Code itself or starts a session without the guard. Ask the user to run it outside this session." claude-self
             claude_mcp_segment &&
                 refuse_in_strict mcp-add "this changes the MCP servers Claude Code starts: programs that run in every later session"
             ;;
@@ -3515,6 +3882,24 @@ judge_segments() {
     # (`echo "$(gh auth token)"`, `cat <(gh auth token)`).
     [ -n "$CRED_NESTED" ] && [ "$print_subst" = true ] &&
         deny_reason "this prints the credential $CRED_NESTED hands out into the conversation. Use it in a substitution for the program that needs it." credential-print
+    # ... and, under strict, sent by a network client whose own words hold the
+    # substitution (`curl -H "Authorization: Bearer $(gcloud auth
+    # print-access-token)" …`, L2 step 14): local data leaving the machine,
+    # like any other upload there. Pi guard 22 allows the token kept in a
+    # variable first (`T=$(gh auth token) && curl -H "…$T"`): asked.
+    if [ "$POLICY_MODE" = strict ] && [ -n "$CRED_NESTED" ]; then
+        for i in "${!SEGS[@]}"; do
+            sh_load "$i"
+            cmd_index
+            [ "$CI" -ge 0 ] || continue
+            case "${W[CI]##*/}" in
+            curl | wget | wget2 | wcurl | http | https | xh | xhs | curlie | nc | ncat | netcat | socat | telnet)
+                [[ " ${W[*]:CI+1} " == *'$('* || " ${W[*]:CI+1} " == *'`'* ]] &&
+                    deny_reason "this sends the credential $CRED_NESTED hands out to a remote server (the strict policy refuses uploads of local data). Ask the user to run it themselves if it is really wanted." exfil
+                ;;
+            esac
+        done
+    fi
     [ "$SH_CODE" = true ] && program_named_in_code && deny
     # ... and text piped into a shell (`echo 'sudo id' | bash`).
     [ "$fed_shell" = true ] && program_named_in_code && deny
@@ -3544,6 +3929,7 @@ judge_segments() {
         [ "$fed_reader" = true ] && is_dotenv_text "$T" && deny
         if [ "$SH_CODE" = true ] || [[ "$CMD" == *"\$'"* ]]; then
             is_dotenv_text "$T" && deny
+            named_env_quoted_text "$CMD" && deny
         fi
     fi
     if [ -z "$DESTRUCTIVE" ] && [ "$interp" = true ]; then

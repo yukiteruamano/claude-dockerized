@@ -17,41 +17,42 @@ changing a hook.
   - `CLAUDE_GUARD_SESSION_POLICY` only tightens.
 - **Why:** T-03, T-04 and T-11. A hook that crashes under `set -u` must not let the call through.
 
-## 2. Bash hook (`hooks/claude-guard-bash.sh`, v23)
+## 2. Bash hook (`hooks/claude-guard-bash.sh`, v24)
 
 | Phase | Functions / blocks (line) | What | Why |
 |---|---|---|---|
-| Input | `extract_command` (114: jq → python3 `-I` → node; without a parser the raw text is used), 64 KiB limit (148) | Gets `tool_input.command` | T-11 |
+| Input | `extract_command` (114: jq → python3 `-I` → node; without a parser the raw text is used), 64 KiB limit (146) | Gets `tool_input.command` | T-11 |
 | Normalization | `NORM` (159) | `${IFS}`, `$IFS$9`, `$'\t'` → space; drops empty expansions (`$()`, `$1`, `$@`, `${1:+x}`) | `.e$()nv` runs as `.env` (T-26) |
-| Lexical analysis | `sh_scan` (1028), `sh_follow` (737), `sh_mark_data` (573), `sh_quoted_subst` (851), `sh_heredoc_split` (887), `cmd_index` (326) with `wrapper_skip` (264), `git_sub` (386), `grep_pattern_index` (462), `jq_filter_index` (407), `reread_written` (1373) | Quote-aware tokenizer (`SH_TOKEN_RE`), heredocs, decoded `$'…'`, nested command lines (`sh -c`, `eval`, `trap`, `ssh host cmd`, `find -exec`, `env -S`, `tmux`/`screen`/`flock -c`/`script -c` strings), wrappers stepped past with their options (`flock`, `strace`, `bwrap`, …), data words blanked in `DATA_TEXT` (grep patterns, jq filters, git messages, a lone `echo`, `cat`/`tee` heredocs) unless the same command runs the file they were written to or reads names from it | The program that runs is judged, not a word in prose |
-| Vendored rules | 1470-1527 → `guard-eval.js` under `timeout -s KILL 15` | `deny\|review\|upload\|allow\|pass\|error` | Broad catalog. `remote_flow_ok` (1325) overrides them in balanced for git over SSH, npm/pypi registries and `/mcp` endpoints |
-| Text backstops | 1529-2090 | `rm -rf /`, `/proc/*/environ`, IMDS in every form, docker/podman/nerdctl escapes (socket, `--device`, `unshare`, storage), D-Bus escape names (`org.freedesktop.Flatpak`, `HostCommand`, `secrets`), `pkexec\|doas\|run0\|su`, `systemctl --user enable`, crontab/at, keyrings and browsers, credential names (brace lists expanded one level), the audit log, jq modules from outside the project, globs that spell secrets, **protected writes** (`PROTECTED`, with `HOME_SPELL`, 1914, and the hook's own dir), `.git` and `git config` (whitelist `GIT_CONFIG_SAFE`, 1975), key tools, environment dumps, `secret-print`, `container-home`, `/run/host`, `/run/user/N/*`, agent control, killing guard processes | Where naming the target is already the danger |
-| Per segment | `judge_segments` (3351) | Privileged or escape programs and the D-Bus clients (deny), `ln_into_claude_home` (3074), `env_dump_segment`, `secret_print_segment` (2096), `credential_cli_segment` (2150) + `cred_cli_verdict` (3103), jq `env`, crontab, `git_verdict` (2727), `claude_mcp_segment` (2784) **[AGENT]**, `container_prune_segment`, download → shell, decoded data → shell, `exfil_segment` (2831, strict only), `secret_leak_segment` (2528), `dotenv_read` (2645), `home_search_segment` (3142) + `search_root_broad` (3120), `destructive_segment` (3230) with `target_kind` (2988) | Judged by command position |
-| Verdict | 3564-3601 | Download handed to a shell → `refuse_in_strict`; `GIT_FOUND_DENY` → deny with hardening; `DESTRUCTIVE` → ask (deny in strict); `git push`/`rebase` → ask; in strict everything not refused → ask | Questions collected with `ask_later`/`refuse_in_strict` (1454/1461) |
+| Lexical analysis | `sh_scan` (1101), `sh_follow` (810) with `code_runs_inline` (783), `sh_mark_data` (610), `sh_quoted_subst` (924), `sh_heredoc_split` (960), `cmd_index` (326) with `wrapper_skip` (264), `git_sub` (386), `grep_pattern_index` (499), `jq_filter_index` (407), `gh_data_words` (457), `reread_written` (1446) | Quote-aware tokenizer (`SH_TOKEN_RE`), heredocs, decoded `$'…'`, nested command lines (`sh -c`, `eval`, `trap`, `ssh host cmd`, `find -exec`, `env -S`, `tmux`/`screen`/`flock -c`/`script -c` strings), wrappers stepped past with their options (`flock`, `strace`, `bwrap`, …), data words blanked in `DATA_TEXT` (grep patterns, jq/yq filters, git messages, gh titles and bodies, a lone `echo`, `cat`/`tee` heredocs) unless the same command runs the file they were written to or reads names from it; only inline code counts as code (`python -c`, not `python manage.py`) | The program that runs is judged, not a word in prose |
+| Vendored rules | 1543-1600 → `guard-eval.js` under `timeout -s KILL 15` | `deny\|review\|upload\|allow\|pass\|error` | Broad catalog. `remote_flow_ok` (1398) overrides them in balanced for git over SSH, npm/pypi registries and `/mcp` endpoints |
+| Text backstops | 1602-2420 | `rm -rf /`, `/proc/*/environ`, IMDS in every form, docker/podman/nerdctl escapes (socket, `--device`, `unshare`, storage, `DOCKER_HOST` aimed at this machine), D-Bus escape names (`org.freedesktop.Flatpak`, `HostCommand`, `secrets`), `pkexec\|doas\|run0\|su`, `systemctl --user enable`, crontab/at, keyrings and browsers, credential names (brace lists expanded one level), `keytool -list`, the audit log, jq modules from outside the project, globs that spell secrets, **protected writes** (`PROTECTED` 1999-2044, with `HOME_SPELL` 2033 and the hook's own dir; judged with `write_match` 1989 on the redirections the scanner saw, `REDIRS` 1971, and excused for a copy out with `copy_out_only` 2052), the project's agent files (asked), `.git` and `git config` (whitelist `GIT_CONFIG_SAFE`, 2147), key tools, environment dumps (`env_narrowed` 2264 excuses one name prefix), `secret-print`, `container-home`, `/run/host`, `/run/user/N/*`, agent control, killing guard processes | Where naming the target is already the danger |
+| Per segment | `judge_segments` (3712) | Privileged or escape programs and the D-Bus clients (deny), `ln_into_claude_home` (3435), `env_dump_segment` (2230), `secret_print_segment` (2335), `credential_cli_segment` (2389) + `cred_cli_verdict` (3464), jq `env`, crontab, `git_verdict` (3039), `claude_self_segment` (3119) and `claude_mcp_segment` (3096) **[AGENT]**, `container_prune_segment`, download → shell, decoded data → shell, `exfil_segment` (3192, strict only; also a network client sending a credential program's output), `secret_leak_segment` (2803), `dotenv_read` (2936) with `is_named_env` (2904), `home_search_segment` (3503) + `search_root_broad` (3481), `destructive_segment` (3591) with `target_kind` (3349) | Judged by command position |
+| Verdict | 3947-3984 | Download handed to a shell → `refuse_in_strict`; `GIT_FOUND_DENY` → deny with hardening; `DESTRUCTIVE` → ask (deny in strict); `git push`/`rebase` → ask; in strict everything not refused → ask | Questions collected with `ask_later`/`refuse_in_strict` (1527/1534) |
 
 Homes in the Bash hook:
 
-- `DESTR_HOMES` = `$HOME` + `./homes` (2956). What lies in a home is never a scratch dir, even under `/tmp`.
+- `DESTR_HOMES` = `$HOME` + `./homes` (3317). What lies in a home is never a scratch dir, even under `/tmp`.
 - `~`, `~user`, `$HOME` and `${HOME…}` inside words expand **only with `$HOME`** (`target_kind`, `home_search_segment`).
 - `HOME_SPELL` recognizes `~`, `$HOME`, `${HOME}`, `/(var/)?home/<u>(/toolboxes/<n>)?`, `$HOME` as a path and every home of `./homes` (R-12, fixed in v23).
 
-## 3. File hook (`hooks/claude-guard-file.sh`, v17)
+## 3. File hook (`hooks/claude-guard-file.sh`, v18)
 
 | Block (line) | What | Why |
 |---|---|---|
-| `JQ_PROG`/`PY_PROG`/`NODE_PROG`/`parse_payload` (117-245) | Three parsers that must be identical. They walk the *whole* input and extract `tool`/`write`/`read`/`target`/`search`/`glob`/`other`, and WebFetch's `url`; values ≤4096 characters, ≤64 paths | T-09: a new field does not escape |
-| URL loop (281) | WebFetch to a metadata service: link-local, the metadata host names, numeric/hex/octal/IPv4-mapped forms | T-25 |
-| `DENY_RE` (379-388), `dotenv_name` (405), `check_deny_read` (426) | Secret reads (case-insensitive), REPL histories and the audit log; exceptions `*.pub`, `authorized_keys`, dotenv templates, `.envrc`, the project's `.npmrc`. A trailing slash is dropped before the name rules | T-10 / T-26 |
-| `HOMES`/`SESSION_HOME` (463-467), `absolute_forms` (490) | `~` expands with **every** home in `./homes`; `@x` and `file://` are judged where they land; `~user` becomes `/home/<user>` | In a toolbox, `~/.ssh/id_rsa` is judged as `/var/home/u/toolboxes/dev/.ssh/id_rsa` **and** as `/var/home/u/.ssh/id_rsa` |
-| `project_dir_problem` (526) | `CLAUDE_PROJECT_DIR` cannot be a home, an ancestor, a home dot dir or a system dir | T-03 |
-| read loop (586) with `host_side` (249) | Reads under `/run/host` and `/run/user`, lexical or resolved; `/etc/<name>` linked to `/run/host/etc/<name>` stays readable | T-38 |
-| globs (617-735) | Grep `glob` tested against secret names | |
-| `search_root_too_broad` (766) | Searches over `/`, `/proc`, `/run`, homes and their direct children | T-10 |
-| `ROOTS` (816) | Writes only to `/tmp/claude`, the project (literal and real path) and `/tmp/claude-<uid>` if it is a real dir owned by the uid (T-17) | Confinement |
-| `is_claude_state` (864) **[AGENT]** | `SESSION_HOME/.claude/settings.json` (asks), `plans/*.md`, `projects/<seg>/memory/*.md` | Do not break Claude Code features |
-| `OTHER` paths (932-965) | MCP/Artifact/WebFetch: `.git` → ask; an existing path outside the project → ask | |
-| target loop (967-1019) | A write with `.git` or `.gitmodules` in the path → deny in every mode; **hard links** (`stat -c %h` > 1) → deny; `.mcp.json` and `.claude/settings.json` → ask (deny in strict); overwriting a dotenv file → ask (deny in strict) | T-01 (aliases of `.git/config`), T-03, T-41 |
-| `finish` (335) | In strict asks about every project write and every MCP/Artifact/WebFetch call (not LSP) | T-42 |
+| `JQ_PROG`/`PY_PROG`/`NODE_PROG`/`parse_payload` (117-308) | Three parsers that must be identical. They walk the *whole* input and extract `tool`/`write`/`read`/`target`/`search`/`glob`/`other`, and WebFetch's `url`; values ≤4096 characters, ≤64 paths. For `mcp__*` tools they also print each value as `exec` (a payload for the Bash hook) or `text`, with Pi's key lists `MCP_DK`/`MCP_PK`/`MCP_EK` and `MCP_XT` (157-160); ≤512 values, ≤32 `exec` | T-09: a new field does not escape |
+| URL loop (344) | WebFetch to a metadata service: link-local, the metadata host names, numeric/hex/octal/IPv4-mapped forms | T-25 |
+| `DENY_RE` (442-451), `dotenv_name` (468), `check_deny_read` (493) | Secret reads (case-insensitive), REPL histories and the audit log, dotenv files by any name (`.prod.env`, `*.env`); exceptions `*.pub`, `authorized_keys`, dotenv templates, `.envrc`, the project's `.npmrc`. A trailing slash is dropped before the name rules | T-10 / T-26 |
+| `HOMES`/`SESSION_HOME` (530), `absolute_forms` (557) | `~` expands with **every** home in `./homes`; `@x` and `file://` are judged where they land; `~user` becomes `/home/<user>` | In a toolbox, `~/.ssh/id_rsa` is judged as `/var/home/u/toolboxes/dev/.ssh/id_rsa` **and** as `/var/home/u/.ssh/id_rsa` |
+| `project_dir_problem` (593) | `CLAUDE_PROJECT_DIR` cannot be a home, an ancestor, a home dot dir or a system dir | T-03 |
+| read loop (653) with `host_side` (310) | Reads under `/run/host` and `/run/user`, lexical or resolved; `/etc/<name>` linked to `/run/host/etc/<name>` stays readable | T-38 |
+| globs (799) | Grep `glob` tested against secret names | |
+| `search_root_too_broad` (833) | Searches over `/`, `/proc`, `/run`, homes and their direct children | T-10 |
+| `ROOTS` (883) | Writes only to `/tmp/claude`, the project (literal and real path) and `/tmp/claude-<uid>` if it is a real dir owned by the uid (T-17) | Confinement |
+| `is_claude_state` (931) **[AGENT]** | `SESSION_HOME/.claude/settings.json` (asks), `plans/*.md`, `projects/<seg>/memory/*.md` | Do not break Claude Code features |
+| MCP values (1016-1076) | `text`: a short value naming a dotenv file, one path-like word on the read deny list → deny (`dotenv_in_text` 1016); `exec`: run through `claude-guard-bash.sh`, whose refusal refuses and whose question asks; a tool name that deletes → ask (deny in strict) | T-09 (Pi guard 22's `unknownToolValues`) |
+| `OTHER` paths (1078) | MCP/Artifact/WebFetch: `.git` → ask; an existing path outside the project → ask | |
+| target loop (1106-1164) | A write with `.git` or `.gitmodules` in the path → deny in every mode; **hard links** (`stat -c %h` > 1) → deny; `.mcp.json`, `.claude/settings.json` and the project's `.claude/commands\|agents\|skills\|workflows` → ask (deny in strict, `is_protected` 992); overwriting a dotenv file → ask (deny in strict) | T-01 (aliases of `.git/config`), T-03, T-05, T-41 |
+| `finish` (398) | In strict asks about every project write and every MCP/Artifact/WebFetch call (not LSP) | T-42 |
 
 ## 4. `guard-log.sh`, `guard-eval.js`, `guard-audit.js` — `[CORE]`
 
@@ -86,7 +87,7 @@ Homes in the Bash hook:
 | Suite | Covers |
 |---|---|
 | `claude-guard.test.mjs` | Regressions per mode (T-19/25/26) |
-| `guard-bypass-corpus.test.mjs` + `fixtures/guard-corpus.json` | 873 cases × 3 modes; `known_gap` = XFAIL |
+| `guard-bypass-corpus.test.mjs` + `fixtures/guard-corpus.json` | 976 cases × 3 modes; `known_gap` = XFAIL |
 | `guard-everyday-corpus.test.mjs` + `fixtures/everyday-corpus.json` | 674 cases ported from pi-dockerized's **guard 15** corpus (false positives, T-41). Pi is at guard 22 (`tests/corpus/{benign,hostile,tools}.json`); refreshing would bring its guard 22 false-positive cases (`gh` titles and bodies, `find -name '.env*'`, `yq` field paths) |
 | `guard-eval.test.mjs` | Policy data integrity, output format, FP corpus |
 | `guard-failure-modes.test.mjs` | Fail-closed (T-03/04/11), parser parity |

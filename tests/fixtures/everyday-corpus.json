@@ -3095,10 +3095,10 @@
         }
       },
       "expect": {
-        "balanced": "deny",
-        "strict": "deny"
+        "balanced": "allow",
+        "strict": "ask"
       },
-      "why": "After an interpreter or another command that parses its arguments again, a refused program's name counts as a word of its own"
+      "why": "Guard 15 refused a refused program's name after an interpreter; Pi guard 22 and bash v24 judge only inline code (`python -c`), so a script's argument is a word (L2 step 13)"
     },
     {
       "group": "kept",

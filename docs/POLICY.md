@@ -25,7 +25,11 @@ policy modes differ. The rules for changing them are in
   shell startup files, autostart entries, systemd user units, cron/`at`,
   `authorized_keys`, `~/.local/bin`, the Claude Code binaries,
   `/etc/claude-code`, `/opt/claude-guard`, the toolbox's container storage,
+  the launcher's settings (`~/.config/claude-guard`),
   `flatpak-spawn --host`, `pkexec`, `su`, the root privilege tool.
+- **Claude Code changing itself from a session:** `claude update`,
+  `claude install`, `claude plugin …`, and a nested `claude --bare` or
+  `--dangerously-skip-permissions` (a plain `claude -p` passes).
 - **Exfiltration patterns** from the vendored rules (uploads, reverse
   shells, DNS exfiltration, encoded payloads) and Docker escapes.
 - **File tools writing** outside the project, `/tmp/claude`, the session
@@ -33,6 +37,11 @@ policy modes differ. The rules for changing them are in
 - **A secret handed to a tool with path fields of its own:** LSP,
   artifacts, `WebFetch`, any MCP tool (`{"path": "~/.ssh/id_ed25519"}`,
   `files[].path`, a `file://` URL, nested anywhere in the input).
+- **An MCP tool told to run what Bash would refuse:** a value under a
+  command-like key (`command`, `code`, `script`, `args`…) or any value of a
+  tool whose name says it executes (`run_command`, `shell_exec`) is judged
+  by the Bash hook; a short value naming a dotenv file
+  (`filename:.env API_KEY`) is refused.
 - **Stopping the guard:** `pkill`/`killall`/`kill $(pgrep …)` aimed at its
   processes; installing, editing or removing a crontab in any spelling
   (`crontab -l` passes).
@@ -40,7 +49,10 @@ policy modes differ. The rules for changing them are in
 ## Asked about (refused in `strict`)
 
 - Changes that reach the next session: `.mcp.json`, `claude mcp add`,
-  Claude's `settings.json`.
+  Claude's `settings.json`, the project's `.claude/commands`, `agents`,
+  `skills` and `workflows` (Write, Edit or the shell; reading or copying
+  them out passes).
+- An MCP tool whose name says it deletes (`wp_delete_post`, `removeFile`).
 - A download piped into a shell or an interpreter (`curl … | sh`).
 - `docker`/`podman system prune`.
 - A path outside the project handed to an artifact or MCP tool.
@@ -107,8 +119,8 @@ of everyday and hostile calls is `tests/fixtures/everyday-corpus.json`.
 
 ## Hook version notes
 
-The hooks carry `CLAUDE_GUARD_VERSION` (bash hook 23, file hook 17 today).
-The message Claude gets names it with the rule (`[bash-v23:L1311]`).
+The hooks carry `CLAUDE_GUARD_VERSION` (bash hook 24, file hook 18 today).
+The message Claude gets names it with the rule (`[bash-v24:L1311]`).
 
 **Bash v17** (from pi-dockerized's guard 15): judged by command position
 after a quote-aware analysis, as described above.
@@ -216,3 +228,33 @@ after a quote-aware analysis, as described above.
   no longer hides a secret name (`~/.npmrc/`), and WebFetch refuses the
   cloud metadata services in their other spellings too.
 - The hooks' `python3` fallback parser runs isolated (`-I`).
+
+**Bash v24, file v18** (L2 of [the v0.1.0 roadmap](ROADMAP-v0.1.0.md)):
+
+- These pass now: the title, body and notes of `gh pr|issue|release`,
+  `find -name '.env*'` that only lists, text appended to a file
+  (`echo 'never commit .env' >> CONTRIBUTING.md`), a `yq` field read from a
+  pipe and `yq load()` of a non-dotenv file, a script's arguments
+  (`python manage.py shutdown`: only inline code is code), a remote
+  `DOCKER_HOST`, `printenv | grep '^PATH'` (one name prefix; `^CLAUDE_`
+  stays refused, [DIVERT D-11](../DIVERT.md)), copying out of
+  `~/.claude/skills`, `node -e` with `process.exit`, a quoted `->`, and
+  `curl -T` of a build artifact (strict still refuses the upload).
+- A dotenv file by any name: `.prod.env`, `*.env`, `pro[d].env`,
+  `--include='*.env'`, `-F f=@prod.env`, and a quoted name inside inline
+  code (`open('config/prod.env')`).
+- Refused: `claude update`/`plugin`/`--bare`, writing or deleting
+  `~/.config/claude-guard` (and Pi's package settings), `keytool -list` of a
+  keystore, and more programs that print a credential
+  (`kubectl config view --flatten`, `oc whoami -t`, `doctl auth token`,
+  `git credential-<helper> get`, `vault token lookup`, `gopass show`).
+- Strict refuses a network client that sends a credential program's output
+  (`curl -H "Authorization: Bearer $(gcloud auth print-access-token)"`).
+  The token kept in a variable first (`T=$(gh auth token) && curl …`) is
+  asked about, like Pi.
+- Redirections are judged where the shell makes them, so a quoted `->` is
+  text and `>|`, `&>`, a quoted target or a brace list still count.
+- MCP tools: command-like values go through the Bash hook, short values
+  naming a dotenv file are refused, tools that delete are asked about.
+- Writes to the project's `.claude/commands|agents|skills|workflows` are
+  asked about (refused in strict).

@@ -22,7 +22,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=17
+# CLAUDE_GUARD_VERSION=18
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -49,7 +49,7 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
 # Verdicts and the audit log (see guard-log.sh): the message names the rule,
 # this hook's version and the line that refused (`file-v14:L412`).
 GUARD_HOOK="file"
-GUARD_VERSION=17
+GUARD_VERSION=18
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -138,9 +138,40 @@ if type != "object" then error("not an object") else . end
     (if $tool == "WebFetch" then ($ti.url | s | clean | "url\t\(.)") else empty end),
     ([$ti | paths(type == "string") as $p | {k: ([$p[] | select(type == "string")] | last // ""), v: (getpath($p) | trimmed)}
       | select(.k as $k | .v | shaped($k)) | .v] | unique
-      | if length > 64 then error("too many paths") else .[] end | "read\t\(.)")
+      | if length > 64 then error("too many paths") else .[] end | "read\t\(.)"),
+    (if $tool | test("^mcp__") then
+      ([mv($ti; ($tool | test($XT; "i")); 0)] | unique) as $vals
+      | if ($vals | length) > 512 or ([$vals[] | select(.exec)] | length) > 32 then error("too many values") else . end
+      | $vals[]
+      | if .exec then "exec\t\({tool_name: $tool, session_id: $sid, tool_input: {command: .value}} | tojson)"
+        else "text\t\(.value | gsub("[\u0000-\u001f]"; " "))" end
+     else empty end)
   end)
 '
+# The values of an MCP tool's input (Pi guard 22's unknownToolValues): every
+# string, each marked `exec` when it may run (under a key in EXEC_KEYS, or
+# anywhere in a tool whose name says it executes), except prose and payloads
+# (DATA_KEYS, PAYLOAD_KEYS: a post's body, a thought, base64 data), which are
+# never judged. A tool that executes runs its own top-level values, prose
+# keys included. Keys are compared lower-cased without `_` and `-`.
+MCP_DK='content contenthtml contentmarkdown rawcontent body bodyhtml html markdown text title excerpt summary description caption message comment note notes subject headline subtitle alt alttext thought thoughts thinking reasoning rationale explanation observation observations question answer feedback prompt instructions'
+MCP_PK='contentbase64 filebase64 imagebase64 base64 data dataurl blob bytes filedata filecontent imagedata binary encoded sha256'
+MCP_EK='command commands cmd cmds code script scripts args argv input stdin keys shell exec program expression expr function line lines interpreter run statement'
+MCP_XT='(^|[^A-Za-z0-9])(exec\w*|execute\w*|shell|bash|sh|zsh|terminal|console|command|cmd|run\w*|process|script|eval\w*|ssh|docker|podman|kube\w*|tmux|repl|python|node|interpreter|sandbox)([^A-Za-z0-9]|$)'
+# shellcheck disable=SC2016 # jq program, not a shell expansion
+JQ_PROG='
+def mv($v; $x; $d):
+  if ($v | type) == "string" then {value: $v, exec: $x}
+  elif ($v | type) == "array" then $v[] as $e | mv($e; $x; $d + 1)
+  elif ($v | type) == "object" then
+    $v | to_entries[] | (.key | ascii_downcase | gsub("[_-]"; "")) as $k | .value as $e
+    | ((($e | type) == "string") or (($e | type) == "array" and all($e[]; type == "string"))) as $prose
+    | if ($prose and any($PK | split(" ")[]; . == $k) and ($x | not))
+         or ($prose and any($DK | split(" ")[]; . == $k) and (($x and $d == 0) | not)) then empty
+      else mv($e; ($x or any($EK | split(" ")[]; . == $k)); $d + 1) end
+  else empty end;
+(.session_id | if type == "string" then .[0:120] else "" end) as $sid
+| '"$JQ_PROG"
 PY_PROG='import json,sys
 def bad(): sys.exit(3)
 try:
@@ -188,6 +219,28 @@ else:
     out.append("other\t1")
     if tool=="WebFetch" and isinstance(ti.get("url"),str): out.append("url\t"+clean(ti["url"]))
     out+=["read\t"+v for v in sorted(acc)]
+    if tool.startswith("mcp__"):
+        DK,PK,EK=(set(a.split()) for a in sys.argv[1:4])
+        vals={}
+        def mv(v,x,dp):
+            if isinstance(v,str): vals[(v,x)]=1
+            elif isinstance(v,list):
+                for e in v: mv(e,x,dp+1)
+            elif isinstance(v,dict):
+                for k,e in v.items():
+                    nk=k.lower().replace("_","").replace("-","")
+                    prose=isinstance(e,str) or (isinstance(e,list) and all(isinstance(s,str) for s in e))
+                    if (prose and nk in PK and not x) or (prose and nk in DK and not (x and dp==0)): continue
+                    mv(e,x or nk in EK,dp+1)
+        try:
+            mv(ti,bool(re.search(sys.argv[4],tool,re.I|re.A)),0)
+        except RecursionError:
+            bad()
+        if len(vals)>512 or sum(1 for _,x in vals if x)>32: bad()
+        sid=d.get("session_id") if isinstance(d.get("session_id"),str) else ""
+        for v,x in vals:
+            if x: out.append("exec\t"+json.dumps({"tool_name":tool,"session_id":sid[:120],"tool_input":{"command":v}}))
+            else: out.append("text\t"+re.sub(r"[\x00-\x1f]"," ",v))
 print("\n".join(out))'
 NODE_PROG='let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
 const bad=()=>process.exit(3);let d;try{d=JSON.parse(s)}catch{bad()}
@@ -211,20 +264,28 @@ if(acc.size>64)bad();
 out.push("other\t1");
 if(tool==="WebFetch"&&typeof ti.url==="string")out.push("url\t"+clean(ti.url));
 for(const v of [...acc].sort())out.push("read\t"+v);
+if(tool.startsWith("mcp__")){
+const [DK,PK,EK]=process.argv.slice(1,4).map(a=>new Set(a.split(" ")));const vals=new Map();
+const mv=(v,x,dp)=>{if(typeof v==="string"){vals.set(JSON.stringify([v,x]),[v,x])}else if(Array.isArray(v)){for(const e of v)mv(e,x,dp+1)}else if(v&&typeof v==="object"){for(const[k,e]of Object.entries(v)){const nk=k.toLowerCase().replace(/[_-]/g,"");const prose=typeof e==="string"||(Array.isArray(e)&&e.every(s=>typeof s==="string"));if((prose&&PK.has(nk)&&!x)||(prose&&DK.has(nk)&&!(x&&dp===0)))continue;mv(e,x||EK.has(nk),dp+1)}}};
+try{mv(ti,new RegExp(process.argv[4],"i").test(tool),0)}catch{bad()}
+const list=[...vals.values()];if(list.length>512||list.filter(([,x])=>x).length>32)bad();
+const sid=typeof d.session_id==="string"?d.session_id.slice(0,120):"";
+for(const[v,x]of list)out.push(x?"exec\t"+JSON.stringify({tool_name:tool,session_id:sid,tool_input:{command:v}}):"text\t"+v.replace(/[\u0000-\u001f]/g," "));
+}
 }
 console.log(out.join("\n"))})'
 
 parse_payload() {
     if command -v jq >/dev/null 2>&1; then
-        jq -r "$JQ_PROG" 2>/dev/null <<<"$INPUT" || return 3
+        jq -r --arg DK "$MCP_DK" --arg PK "$MCP_PK" --arg EK "$MCP_EK" --arg XT "$MCP_XT" "$JQ_PROG" 2>/dev/null <<<"$INPUT" || return 3
         return 0
     fi
     if command -v python3 >/dev/null 2>&1; then
-        python3 -I -c "$PY_PROG" 2>/dev/null <<<"$INPUT" || return 3
+        python3 -I -c "$PY_PROG" "$MCP_DK" "$MCP_PK" "$MCP_EK" "$MCP_XT" 2>/dev/null <<<"$INPUT" || return 3
         return 0
     fi
     if command -v node >/dev/null 2>&1; then
-        node -e "$NODE_PROG" 2>/dev/null <<<"$INPUT" || return 3
+        node -e "$NODE_PROG" "$MCP_DK" "$MCP_PK" "$MCP_EK" "$MCP_XT" 2>/dev/null <<<"$INPUT" || return 3
         return 0
     fi
     return 4
@@ -252,7 +313,7 @@ host_side() {
 }
 
 TOOL="" WRITES=false OTHER=false
-READS=() TARGETS=() SEARCHES=() GLOBS=() URLS=()
+READS=() TARGETS=() SEARCHES=() GLOBS=() URLS=() EXECS=() TEXTS=()
 while IFS=$'\t' read -r key value; do
     # A trailing slash names the same file to the name rules (`~/.npmrc/`,
     # `.netrc//`): they judge the last component and anchor at its end.
@@ -271,6 +332,8 @@ while IFS=$'\t' read -r key value; do
     search) [ -n "$value" ] && SEARCHES+=("$value") ;;
     glob) [ -n "$value" ] && GLOBS+=("$value") ;;
     url) [ -n "$value" ] && URLS+=("$value") ;;
+    exec) EXECS+=("$value") ;;
+    text) [ -n "$value" ] && TEXTS+=("$value") ;;
     esac
 done <<<"$PARSED"
 
@@ -414,14 +477,18 @@ dotenv_name() {
         return 0
         ;;
     esac
-    # A name ending in .env (prod.env, staging.env), not a template of one
-    # (example.env, prod.sample.env).
-    if [[ "$b" =~ ^[a-z0-9_-][a-z0-9_.-]*\.env$ ]]; then
+    # A name ending in .env (prod.env, staging.env, .prod.env, a glob such as
+    # *.env or pro[d].env: Pi guard 22's ENV_FILE_NAME), not a template of
+    # one (example.env, prod.sample.env). A path handed to a file tool is a
+    # file, `deploy/process.env` too.
+    if [[ "$b" =~ $ENV_NAME_RE ]]; then
         [[ "${b%.env}" =~ (^|[._-])($DOTENV_TEMPLATES)([._-]|$) ]] && return 1
         return 0
     fi
     return 1
 }
+ENV_STEM_RE='[][a-z0-9_*?-]+'
+ENV_NAME_RE="^\\.?${ENV_STEM_RE}(\\.${ENV_STEM_RE})*\\.env\$"
 
 check_deny_read() {
     local p="$1" base="${1##*/}" lc tail
@@ -924,7 +991,8 @@ deny_outside() {
 # writable (review their diffs: they run on the host or in later sessions).
 is_protected() {
     case "$1" in
-    */.git/hooks/* | */.git/config | */.gitmodules | */.mcp.json | */.claude/settings.json | */.claude/settings.local.json | */.claude/commands/* | */.claude/agents/*) return 0 ;;
+    */.git/hooks/* | */.git/config | */.gitmodules | */.mcp.json | */.claude/settings.json | */.claude/settings.local.json | \
+        */.claude/commands/* | */.claude/agents/* | */.claude/skills/* | */.claude/workflows/*) return 0 ;;
     esac
     return 1
 }
@@ -936,6 +1004,92 @@ is_protected() {
 # the user is asked. A path that exists nowhere here (`/wiki/spaces/X` of a
 # remote API: neither it nor its directory exists; `/help`: only the root
 # would be its directory) is not a local path.
+# --- What an MCP tool is told (L2 step 13a, Pi guard 22) ---
+# A value that names a secret file (Pi's scanTargets): in a short value (one
+# or two words: a file name, a query) a dotenv name anywhere
+# (`filename:.env API_KEY`); in prose (three words or more: a search
+# question, a prompt) only its path-like words count, so "how to load .env
+# in vite" or `filename:.env org:example` for a GitHub search say a word. One
+# word that reads like a path is also judged by the read deny list (an
+# all-caps identifier such as API_KEY is a name).
+# Usage: dotenv_in_text <text>
+dotenv_in_text() {
+    local c
+    while IFS= read -r c; do
+        c="${c#[^.]}"
+        [[ "$c" == */ ]] && continue
+        dotenv_name "$c" && return 0
+    done < <(printf '%s' "$1" | grep -oiE "(^|[[:space:]'\"=:(/@,<>-])\\.env[[:alnum:]_.-]*/?")
+    return 1
+}
+for _t in "${TEXTS[@]}"; do
+    read -r -a _parts <<<"$_t"
+    # One word that is a remote URL (`https://example.com/a.pem`) or a
+    # JSONPath (`$.data.key`) names no local file (Pi: scanUrl).
+    # An absolute route whose first directory does not exist here
+    # (`/api/.env`, `/v1/users/42/credentials`) is the server's, as in the
+    # read loop above.
+    if [ "${#_parts[@]}" -eq 1 ]; then
+        [[ "${_t,,}" =~ ^[a-z][a-z0-9+.-]*:// && "${_t,,}" != file://* ]] && continue
+        [[ "$_t" =~ ^\$([.\[]|$) ]] && continue
+        if [[ "$_t" == /* ]]; then
+            _top="$(lexical_path "$_t")"
+            _top="${_top#/}"
+            _top="/${_top%%/*}"
+            [ "$_top" = / ] || [ -e "$_top" ] || continue
+        fi
+    fi
+    _subjects=()
+    if [ "${#_parts[@]}" -ge 3 ]; then
+        for _p in "${_parts[@]}"; do
+            [[ "$_p" == */* || "$_p" == "~"* ]] && _subjects+=("$_p")
+        done
+    else
+        _subjects=("$_t")
+    fi
+    for _s in "${_subjects[@]}"; do
+        dotenv_in_text "$_s" && deny_reason "the $TOOL tool is handed a dotenv file: $_t" secret-path
+    done
+    if [ "${#_parts[@]}" -eq 1 ] && [[ ! "$_t" =~ ^[A-Z0-9_]+$ ]] && [[ "$_t" == */* || "$_t" == *.* || "$_t" == "~"* || "$_t" == id_* ]]; then
+        check_deny_read "$_t" && deny_reason "the $TOOL tool is handed a secret file: $_t" secret-path
+    fi
+done
+# A value the tool may run (a command-like key, or a tool whose name says it
+# executes: `run_command`, `shell_exec`): judged by the Bash hook, as if the
+# session ran it. Its refusal is this call's refusal; its question, a
+# question. Anything else from it (a crash, a missing hook) refuses.
+for _x in "${EXECS[@]}"; do
+    _res="$({ printf '%s' "$_x" | bash -p "$HOOK_DIR/claude-guard-bash.sh"; printf '\n%s' "$?"; } 2>&1)"
+    _rc="${_res##*$'\n'}"
+    _res="${_res%$'\n'*}"
+    case "$_rc" in
+    0)
+        if [[ "$_res" == *'"permissionDecision":"ask"'* ]] && [ "$POLICY_MODE" != strict ]; then
+            _r="${_res##*claude-guard: }"
+            ask_later mcp-command "the $TOOL tool is given a command the Bash rules ask about: ${_r%\"\}\}}"
+        fi
+        ;;
+    2) deny_reason "the $TOOL tool is given a command the Bash rules refuse: ${_res#Blocked by claude-guard security policy }" mcp-command ;;
+    *) deny_reason "the $TOOL tool's command could not be judged" mcp-command ;;
+    esac
+done
+# A tool whose name says it deletes (`wp_delete_post`, `removeFile`,
+# `drop_table`; Pi guard 22's destructive tools): a destructive action, asked
+# about and refused in strict.
+if [[ "$TOOL" == mcp__* ]]; then
+    read -r -a _wl <<<"$(printf '%s' "$TOOL" | sed -E 's/([a-z0-9])([A-Z])/\1_\2/g' | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' ' ')"
+    for _w in "${_wl[@]}"; do
+        case "$_w" in
+        delete | remove | destroy | drop | purge)
+            [ "$POLICY_MODE" = strict ] &&
+                deny_reason "the tool $TOOL deletes what it is given (destructive actions are refused in strict mode)" destructive
+            ask_later destructive "destructive action: the tool $TOOL deletes what it is given"
+            break
+            ;;
+        esac
+    done
+fi
+
 if [ "$OTHER" = true ]; then
     for target in "${READS[@]}"; do
         while IFS= read -r abs_target; do
@@ -997,6 +1151,12 @@ for target in "${TARGETS[@]}"; do
                 ;;
             */.claude/settings.json)
                 ask_later claude-settings "this writes $target: permissions, environment and helper commands of later sessions"
+                ;;
+            # The project's commands, agents, skills and workflows: instructions
+            # every later session loads (Pi guard 22 asks about `.pi/agents`
+            # and `.pi/extensions` the same way).
+            */.claude/commands/* | */.claude/agents/* | */.claude/skills/* | */.claude/workflows/*)
+                ask_later project-agent-files "this writes $target: instructions every later session loads"
                 ;;
             esac
         done

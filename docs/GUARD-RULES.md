@@ -54,7 +54,7 @@
   for what they ask about. A plain `git push` in any spelling asks; an
   alias configured earlier (`git config alias.p push`) still evades it.
 - **Every refusal names its rule and is logged** [T-15]. `deny` records the
-  line of the hook that refused (`[bash-v23:L1311]`, shown to Claude and
+  line of the hook that refused (`[bash-v24:L1311]`, shown to Claude and
   written to the audit log), `deny_reason <reason> <rule>` and
   `deny_policy <id> <reason>` a named rule. `hooks/guard-log.sh` appends one
   JSON line per refusal and per question (never the strict policy's blanket
