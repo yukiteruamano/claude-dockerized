@@ -34,6 +34,7 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 | [blueprint/SANDBOX-EXTRAS.md](blueprint/SANDBOX-EXTRAS.md) | SSH, GnuPG, passwd and ssh_config workarounds; read-only git; dotenv masking |
 | [blueprint/HOOKS.md](blueprint/HOOKS.md) | The hook layer (bash, file, log, evaluator, audit reader) and tests/CI |
 | [blueprint/PARITY.md](blueprint/PARITY.md) | `[CORE]` / `[AGENT-SPECIFIC]` / `[PARITY-CHECK]` classification against `pi-guarded`, drift in both directions, Toolbx vs bare host |
+| [blueprint/PI-HANDOFF.md](blueprint/PI-HANDOFF.md) | What pi-dockerized lacks, for its agent after the tag, and the questions it answers back |
 | [blueprint/RISKS.md](blueprint/RISKS.md) | Blind spots and risks R-1…R-31, how this was verified, what is pending |
 | [../DIVERT.md](../DIVERT.md) | Intended divergences from pi-dockerized (D-1 install modes, …) |
 | [ROADMAP-v0.1.0.md](ROADMAP-v0.1.0.md) | The steps to the `v0.1.0` release |

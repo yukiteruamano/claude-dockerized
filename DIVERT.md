@@ -48,6 +48,7 @@ Rules:
 | D-13 | Install verification project | a private `mktemp -d` in `$TMPDIR` | `~/.cache/pi-guard/verify.*` |
 | D-14 | The user's answer to a question | not logged: the log keeps the question | logged (`answer`) |
 | D-15 | A user allow list under strict | none: strict asks about everything | `[To be verified]` |
+| D-16 | Small launcher and installer choices | the stricter one of each (below) | `[To be verified]` |
 
 ## D-1 — Install modes `[AGENT-SPECIFIC]`
 
@@ -254,4 +255,31 @@ step 45). It contradicts the strict policy's contract: what is not refused
 is asked about, never allowed silently (AGENTS.md, security invariants).
 Decided for v0.1.0 (L6): not done. A user who wants fewer questions in a
 trusted repository uses the balanced mode; strict stays for untrusted ones.
-Cost: none for security. Whether Pi keeps such a list is checked in L7.
+Cost: none for security. Whether Pi keeps such a list is asked in
+[PI-HANDOFF.md](docs/blueprint/PI-HANDOFF.md) §5.
+
+## D-16 — Small launcher and installer choices `[PARITY-CHECK]`
+
+Four differences of L7 step 47, settled on Claude's side without Pi's code
+at hand (the sandbox hides the sibling checkout); in each Claude keeps the
+stricter choice. Pi's side is asked in
+[PI-HANDOFF.md](docs/blueprint/PI-HANDOFF.md) §5; where Pi turns out to do
+the same, the entry is dropped.
+
+- **Unknown agent-dir entries.** Pi's `install.sh user` adds `agent.rw` for
+  every entry of its agent dir it does not know. Claude's
+  (`readonly_claude_entries`) only lists them as comments in `auto.conf`:
+  an entry a newer Claude Code adds may be something later sessions load,
+  so it stays read-only until the user names it (`agent.rw=NAME`).
+- **The test seam.** Claude's launcher takes a staged tree only with
+  `CLAUDE_GUARD_TEST=1` and `CLAUDE_GUARD_TEST_ROOT`, never for root, never
+  for a root-owned launcher and never for the installed one: an `.envrc`
+  cannot turn the checks of the real launcher off.
+- **`install.sh check`** exits 1 on any problem it reports, so scripts and
+  `autoinstall.sh` can stop on it.
+- **Nested `.git`.** Claude scans 4 levels deep (`GIT_SCAN_DEPTH`) and binds
+  at most 64 nested repositories read-only (`GIT_MOUNT_MAX`), the project's
+  own `.git` outside the cap; beyond it a warning at start and the report at
+  exit (R-17, accepted).
+
+Decided for v0.1.0 (L7). Cost: none for security.

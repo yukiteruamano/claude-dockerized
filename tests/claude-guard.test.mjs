@@ -12,7 +12,8 @@
 // copied next to each other exactly like install.sh lays them out.
 //
 // Threats: T-19 (environment dumps), T-25 (cloud metadata), T-26 (secret
-// file reads, symlink escapes) - see docs/THREAT-MODEL.md.
+// file reads, symlink escapes), T-58 (writes outside the project) - see
+// docs/THREAT-MODEL.md.
 //
 // Usage: node tests/claude-guard.test.mjs
 
@@ -274,7 +275,7 @@ for (const mode of ["balanced", "strict", "none", "off"]) {
   assert(mode, "read", join(PROJECT, ".env.example"), readEval(join(PROJECT, ".env.example")), "allow");
   assert(mode, "read", join(PROJECT, "src/a.ts"), readEval(join(PROJECT, "src/a.ts")), "allow");
 
-  // Writes confined to the project + /tmp/claude.
+  // Writes confined to the project + /tmp/claude (T-58).
   assert(mode, "edit", join(PROJECT, "src/new.ts"), editEval(join(PROJECT, "src/new.ts")), free);
   assert(mode, "edit", "src/new.ts", editEval("src/new.ts"), free);
   assert(mode, "write", join(PROJECT, "src/new.ts"), writeEval(join(PROJECT, "src/new.ts")), free);

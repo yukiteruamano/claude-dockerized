@@ -67,7 +67,7 @@ report.check("an allowed command leaves no line", lines(log).length, 0);
 const denied = bash(stage, "cat ~/.netrc");
 report.check("a refused command is refused", denied.verdict, "deny");
 let entries = lines(log);
-report.check("a refusal leaves one line", entries.length, 1);
+report.check("T-55 a refusal leaves one line", entries.length, 1);
 const e0 = entries[0] ?? {};
 report.check("the line names the hook", e0.hook, "bash");
 report.check("the line carries the verdict", e0.verdict, "deny");
@@ -198,7 +198,7 @@ report.check("the strict policy's blanket question is not logged", lines(log).le
     lines(join(home, ".local/state/claude-guard/audit.jsonl")).length,
     1,
   );
-  report.check("a $HOME moved by settings env: verdict unchanged", bash(s, "cat ~/.netrc", { env: { HOME: other } }).verdict, "deny");
+  report.check("T-54 a $HOME moved by settings env: verdict unchanged", bash(s, "cat ~/.netrc", { env: { HOME: other } }).verdict, "deny");
   report.check("a $HOME that is not a recorded home gets no log", existsSync(join(other, ".local")), false);
 }
 {

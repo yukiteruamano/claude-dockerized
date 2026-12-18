@@ -112,48 +112,32 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | Audit log (format, redaction, 5 MiB rotation, 2000 characters) | CORE | ≈ | Location `…/claude-guard/` vs `…/pi-guard/`; override by file (Claude) vs environment variable (Pi) |
 | `HOME_SPELL` with `/toolboxes/` hardcoded | PARITY-CHECK | A | Claude (bash 23) adds `$HOME` and every home of `./homes`; check whether Pi makes the same assumption `[To be verified]` |
 | Guard dir under `install.sh --prefix` | AGENT-SPECIFIC | — | Claude (bash 23): the renderer adds the `Edit(…)` deny rule and `PROTECTED` names the hook's own dir (R-14); Pi installs to its own fixed places |
-| Threat ids | PARITY-CHECK | ≠ | Only Claude: T-03, T-04, T-08, T-17. Only Pi: T-50…T-58 (T-53 dotenv, T-54 wrong home, T-55 log, T-58 writes outside the project also apply to Claude). Pi's T-10 and T-53 now name the `*.env` spelling and the whole-tree mask |
+| Threat ids | PARITY-CHECK | ≈ | Only Claude: T-03, T-04, T-08, T-17. T-53 (dotenv), T-54 (wrong home), T-55 (log) and T-58 (writes outside the project) are in Claude's matrix since L7; T-50/T-51 and T-52/T-57 point to DIVERT D-2 and D-8; Pi's T-56 `[To be verified]` ([PI-HANDOFF.md](PI-HANDOFF.md) §5) |
 | Everyday corpus | PARITY-CHECK | ≈ | Claude keeps guard 15's as a regression suite and imports guard 22's (`benign`, `hostile`, `tools`) as the shared corpus (`scripts/import-pi-corpus.mjs`); the differences are listed in `shared-corpus-xfail.json` |
 | `CHANGELOG.md` | — | B | Pi keeps one per guard version; Claude relies on commit messages |
 
 ### 1.3 Pending drift in each direction
 
-**Claude → Pi (missing in Pi):**
-
-1. `exec_clean` through fd 7 with no values on argv (`5a6ecf5`; R-20).
-2. `claude-guard` in Pi's `CACHE_HIDDEN` (R-21).
-3. Absolute `TIMEOUT_BIN` in the SSH/GPG agents.
-4. A complete `dotenv_key_forbidden` for provider keys (R-22).
-5. `HUP`/`TERM` traps in every mode (L3, R-19): before the session they
-   end the launcher (the `EXIT` trap removes the session cache); during it
-   they only record the signal, so the git, `~/.claude.json` and
-   `settings.json` reports still run, are kept in the state dir and shown by
-   the next start. Pi sets only `trap remove_session_cache EXIT` (L1507).
-   (`claude-guarded.test.sh` checks it with a stub `bwrap` that sends `HUP`
-   to the launcher.)
-9. L3: `validate_home` (R-9: `HOME` against passwd and the recorded homes,
-   `XDG_CONFIG_HOME` ignored, the config files' owner), `DISTROBOX_HOST_HOME`
-   only when it holds `$HOME`, `GPG_TTY` only as a terminal device, and the
-   `bwrap_features` preflight.
-6. `docker -v $HOME`/`/run/user` rules of bash v22, if Pi lacks them
-   `[To be verified]`.
-7. The upload catalogue of bash v23 (`wget2`, `wcurl`, `svn`, interpreter
-   code that sends a body) and the wrapper arity tables (`wrapper_skip`).
-8. Bash v24: `DOCKER_HOST` aimed at this machine (`tcp://127.0.0.1`,
-   `localhost`), `keytool -list` of a keystore, a strict refusal of a
-   network client that sends a credential program's output, the launcher's
-   own settings dir as a protected path, and a credential-named prefix in
-   a narrowed `env | grep` (`^GITHUB_TOKEN`).
+**Claude → Pi (missing in Pi):** the full list, in porting order and with
+the commits, functions and tests to read, is
+[PI-HANDOFF.md](PI-HANDOFF.md) (L7 step 50): `exec_clean` through fd 7
+(R-20), a complete `dotenv_key_forbidden` (R-22), `claude-guard` in
+`CACHE_HIDDEN` (R-21), an absolute `TIMEOUT_BIN`, `validate_home` (R-9),
+`HUP`/`TERM` traps (R-19), `bwrap_features`, `tool_homes=cache`,
+`config.ro`/`config.rw`, the L5 diagnostics and detection, the toolbox
+fixture, node 22/24, the bash v23 upload catalogue and wrapper tables, the
+bash v24 rules, and the bash v22 `docker -v $HOME`/`/run/user` rules
+`[To be verified]`.
 
 Done in Pi since `c6e3165`: `setting.cache=session|persist`, read-only
 toolchain homes, `name.env` files, printing a stored credential.
 
-**Pi → Claude (missing in Claude):**
-
-1. Ids T-53…T-58.
-
-Done in Claude in L5: `config.ro`/`config.rw`. Kept out on purpose in L6:
-the `answer` field in the log (DIVERT D-14).
+**Pi → Claude (missing in Claude):** nothing left. Done in Claude in L7: the
+threat ids T-53, T-54, T-55 and T-58 (T-56 `[To be verified]`). Done in L5:
+`config.ro`/`config.rw`. Kept out on purpose in L6: the `answer` field in
+the log (DIVERT D-14). The small differences of L7 step 47 are settled; Pi confirms them in its
+answers ([PI-HANDOFF.md](PI-HANDOFF.md) §5); Claude's choices are in
+[DIVERT D-16](../../DIVERT.md).
 
 Done in Claude in L4: the minimal root step with `mv --exchange` (R-27,
 `install-system.sh`), the guided `autoinstall.sh` with `--diff`,

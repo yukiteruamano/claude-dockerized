@@ -161,12 +161,18 @@ the launcher generates.
 | `hide=` (dir / file) | tmpfs / mask | — | secrets under other names | 1482-1490, 1606 |
 | test `GUARD_DIR`, `MANAGED_DIR` | RO | staging tree | `TEST_MODE` only | 1499-1502 |
 
-What stays **visible read-only** through `--ro-bind / /` and is worth knowing (R-7):
+What stays **visible read-only** through `--ro-bind / /` and is worth knowing
+(R-7, checked with `findmnt -R /` in the reference Toolbx in L7):
 
-- `/sys`.
-- The toolbox's `/etc` (files readable by the user).
-- Other directories of `/var/home/*` (other users' homes, if their permissions allow).
-- Any mount Toolbx brings from the host outside the hidden list.
+- `/sys` (tracefs and bpf keep their root-only modes).
+- The toolbox's `/etc` (files readable by the user), with the host's
+  `/etc/machine-id` and `/etc/profile.d/toolbox.sh`.
+- The mounts Toolbx brings from the host outside the hidden list:
+  `/var/lib/flatpak` (system-wide apps, no user data) and `/usr/bin/toolbox`.
+- On a plain host or another container tool, other directories of
+  `/var/home/*` (other users' homes, if their permissions allow). Toolbx
+  binds only the user's own home, and the host's `/var/home` is under the
+  hidden `/run/host`.
 
 ## 5. Environment, exec_clean and file descriptors
 

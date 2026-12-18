@@ -253,17 +253,22 @@ L5 mounts and diagnostics take effect; one reinstall covers 2 and 3).
 
 ## L7 — Closing parity
 
-- [ ] 46. Threat ids T-53, T-54, T-55 and T-58 in
+- [x] 46. Threat ids T-53, T-54, T-55 and T-58 in
   [THREAT-MODEL.md](THREAT-MODEL.md) and the threat matrix; T-50, T-51,
-  T-52 and T-57 point to DIVERT.
-- [ ] 47. Small differences: `agent.rw` detection for unknown `~/.claude`
+  T-52 and T-57 point to DIVERT. (Pi's T-56 is not named in Claude's docs:
+  asked in [PI-HANDOFF.md](blueprint/PI-HANDOFF.md) §5.)
+- [x] 47. Small differences: `agent.rw` detection for unknown `~/.claude`
   entries, the test seam, `check`'s exit code, the nested `.git` cap. Each
-  is aligned or moved to DIVERT.
-- [ ] 48. R-7 (run by the maintainer): `claude-guarded --shell` and
+  is aligned or moved to DIVERT. (Claude keeps the stricter choice of each,
+  [DIVERT D-16](../DIVERT.md); Pi's side is asked in PI-HANDOFF §5.)
+- [x] 48. R-7 (run by the maintainer): `claude-guarded --shell` and
   `findmnt -R /` in the toolbox; hide what is exposed for no reason.
-- [ ] 49. Accepted risks recorded as such in RISKS.md: R-1, R-3, R-4, R-5,
+  (Nothing exposed for no reason: what stays readable is recorded and
+  accepted in [RISKS.md](blueprint/RISKS.md) R-7.)
+- [x] 49. Accepted risks recorded as such in RISKS.md: R-1, R-3, R-4, R-5,
   R-6, R-8, R-15, R-17, R-28.
-- [ ] 50. The Pi list (for the pi-dockerized agent, after the tag):
+- [x] 50. The Pi list (for the pi-dockerized agent, after the tag), in
+  [blueprint/PI-HANDOFF.md](blueprint/PI-HANDOFF.md):
   `exec_clean` through fd 7, `claude-guard` in `CACHE_HIDDEN`, absolute
   `TIMEOUT_BIN`, a complete `dotenv_key_forbidden`, `HUP`/`TERM` traps,
   `docker -v $HOME` and `/run/user` rules, the `settings.json` report (as
