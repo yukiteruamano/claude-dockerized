@@ -322,11 +322,18 @@
 - **Toolchain homes run outside too.** `mount.tool` homes are read-only in
   every policy mode (`TOOL_HOMES_MODE`), token files masked: a toolchain,
   package or crate the session installs there would run later outside the
-  sandbox. `setting.tool_homes=rw` is the user's choice to let downloads
+  sandbox. Under `cache` (default) only the download directories
+  (`TOOL_DOWNLOADS`, a pnpm store) follow `setting.cache`; never add a
+  directory that holds programs (rustup's toolchains, uv's tools) to that
+  list. `setting.tool_homes=rw` is the user's choice to let downloads
   and build caches land there; then `bin/` (and any PATH directory inside)
   stays read-only, and so do the files a shell sources at start-up or the
   tool reads as configuration (`TOOL_STARTUP`: `env`, `nvm.sh`,
   `config.toml`…).
+- **`~/.config` by name only.** `config.ro`/`config.rw` take one plain
+  name; extend `CONFIG_NEVER` (logins, autostart) and `CONFIG_RW_NEVER`
+  (what configures a program run outside) rather than special-casing a
+  caller, and mask new token file names through `CONFIG_SECRETS`.
 - **A session cache starts empty and goes with the session.**
   `setting.cache=session` (the default under strict, `resolve_cache_mode`)
   binds a directory of the session's (`session_bind`, in the state dir, on

@@ -121,7 +121,7 @@ Checked against Claude Code 2.1.346 in a toolbox:
 | Session scratchpad (`/tmp/claude-<uid>/…`): artifact HTML, screenshots, task outputs | works |
 | Plan mode (`~/.claude/plans/*.md`) and auto memory (`~/.claude/projects/<project>/memory/*.md`) | works |
 | MCP tools (artifacts, connectors), `WebFetch` and the LSP tool | work; the file hook judges the local paths in their input: a secret is refused, a path outside the project is asked about. An MCP server started by a sandboxed session needs its command and variables there (`claude-guarded --check` tells) |
-| Compilers, package managers and virtualenvs (`uv`, `pipenv`, `poetry`, `cargo`, `go`, `pnpm`, …) | work; in a sandboxed session the toolchain homes must be mounted (`install.sh user` detects them, `--check` lists what is missing) |
+| Compilers, package managers and virtualenvs (`uv`, `pipenv`, `poetry`, `cargo`, `go`, `pnpm`, …) | work; in a sandboxed session the toolchain homes must be mounted (`install.sh user` detects them, `--check` lists what is missing). They are read-only; what they download into (crates, Go modules, the pnpm store) follows `setting.cache` (`setting.tool_homes`) |
 | `.env` files | never readable by the session (hooks); under `claude-guarded` they read as empty and their values come through the environment (`setting.dotenv`) |
 | `git commit` with a heredoc message, `gh pr create` | works; a plain `git push` asks for confirmation |
 | `git clean -f`, `git reset --hard`, `git push --force` (and `--force-with-lease`, `--mirror`, `--delete`, `--prune`, `+ref`, `:ref`) | refused (git hardening): run them yourself; `--dry-run`/`-n` works |

@@ -370,14 +370,40 @@ DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 CACHE_HIDDEN=(claude-guard claude claude-cli-nodejs pi-guard emacs mozilla chromium google-chrome
     BraveSoftware microsoft-edge vivaldi thumbnails)
 # Toolchain homes (mount.tool; `install.sh user` detects Cargo's, Go's, Bun's
-# and the pnpm store): read-only by default (TOOL_HOMES_MODE, in every policy
-# mode), token files masked. With setting.tool_homes=rw they are writable,
-# downloads and build caches included, but their bin/ and any other
-# directory of theirs on PATH hold programs that run outside the sandbox
-# too: read-only (TOOL_BINS), so a session can run them but never replace or
-# add one. Installing a tool is done outside the session.
+# and the pnpm store), token files masked, by TOOL_HOMES_MODE:
+#   cache (default)  read-only, but the directories a tool downloads into
+#                    (TOOL_DOWNLOADS) follow setting.cache: writable and kept
+#                    (persist), or empty and thrown away (session)
+#   ro               read-only, downloads included
+#   rw               writable, but their bin/ and any other directory of
+#                    theirs on PATH hold programs that run outside the
+#                    sandbox too: read-only (TOOL_BINS), so a session can run
+#                    them but never replace or add one
+# Installing a tool is done outside the session.
 TOOL_HOMES=()
 TOOL_BINS=()
+# What a toolchain downloads into, relative to its home: Cargo's crate index
+# and sources, Go's module cache, Bun's package cache. A pnpm store is a
+# download directory as a whole. rustup's toolchains and uv's interpreters
+# and tools are programs: never in this list.
+TOOL_DOWNLOADS=(registry git pkg/mod install/cache)
+# Subdirectories of ~/.config the user config may expose (config.ro=NAME,
+# config.rw=NAME): ~/.config as a whole stays hidden (credentials, desktop
+# autostart, the launcher's own config). Never: what holds credentials or
+# runs at login. Never writable: what configures a program that runs outside
+# the sandbox with what it reads there (shells, editors, git, package
+# managers that run hooks or scripts).
+CONFIG_RO=()
+CONFIG_RW=()
+CONFIG_NEVER=(claude-guard pi-guard claude autostart systemd environment.d user-dirs.dirs dconf
+    gh hub glab gcloud op 1Password "Bitwarden CLI" rbw gopass sops age rclone doctl hcloud netlify
+    stripe ngrok tailscale helm containers docker keepassxc KeePassXC kwalletrc evolution
+    google-chrome chromium BraveSoftware microsoft-edge vivaldi mozilla Code "Code - OSS" VSCodium
+    Cursor Signal discord Slack Element keybase yubico configstore git-credential-manager)
+CONFIG_RW_NEVER=(git fish nvim vim emacs doom bash zsh direnv starship tmux kitty alacritty wezterm
+    composer npm pnpm yarn pip pypoetry uv go cargo)
+# Files of an exposed ~/.config directory that hold a token: masked.
+CONFIG_SECRETS=(auth.json credentials credentials.json credentials.toml hosts.yml token .token)
 # Files of a toolchain home that hold a registry token: masked.
 TOOL_SECRETS=(credentials credentials.toml)
 # Files of a toolchain home that run or configure programs outside the
@@ -411,11 +437,12 @@ AUTODETECT=true
 #            join the session environment (the env file wins over them)
 #   visible  left as they are (the hooks still refuse to read them)
 DOTENV=mask
-# Toolchain homes (mount.tool): ro (default, every policy mode) or rw
-# (setting.tool_homes=rw). Read-only, nothing the session does there runs
+# Toolchain homes (mount.tool): cache (default, every policy mode), ro or rw
+# (setting.tool_homes). With cache and ro nothing the session does there runs
 # later outside the sandbox: no toolchain, package or crate it installs or
-# replaces, but no download into the home either (registry, module cache).
-TOOL_HOMES_MODE=ro
+# replaces. cache lets it download (registry, module cache) as setting.cache
+# says; ro does not.
+TOOL_HOMES_MODE=cache
 # The home's caches (~/.cache and ~/.npm, the default MOUNT_RW entries):
 #   persist  the toolbox's own, shared with what runs outside the sandbox: a
 #            session does not download and compile everything again, but
@@ -494,13 +521,13 @@ setting_defaults() {
         setting.autoupdate=false \
         setting.network=host \
         setting.dotenv=mask \
-        setting.tool_homes=ro \
+        setting.tool_homes=cache \
         setting.cache=@policy \
         "setting.env_file=~/.config/claude-guard/env" \
         "setting.path=~/.local/bin:/usr/local/bin:/usr/bin:/bin"
 }
 # shellcheck disable=SC2034 # read by autoinstall.sh --diff and the tests
-CONFIG_LIST_KEYS=(env.pass mount.ro mount.rw mount.tool agent.rw agent.tmp hide)
+CONFIG_LIST_KEYS=(env.pass mount.ro mount.rw mount.tool config.ro config.rw agent.rw agent.tmp hide)
 
 # Usage: load_config_file <file>
 load_config_file() {
@@ -535,8 +562,8 @@ load_config_file() {
             esac
             ;;
         setting.tool_homes)
-            case "$value" in ro | rw) TOOL_HOMES_MODE="$value" ;;
-            *) die "$E_CONFIG" "$where: tool_homes must be ro or rw" ;;
+            case "$value" in ro | cache | rw) TOOL_HOMES_MODE="$value" ;;
+            *) die "$E_CONFIG" "$where: tool_homes must be ro, cache or rw" ;;
             esac
             ;;
         setting.cache)
@@ -550,6 +577,8 @@ load_config_file() {
         mount.ro) MOUNT_RO+=("$value") ;;
         mount.rw) MOUNT_RW+=("$value") ;;
         mount.tool) TOOL_HOMES+=("$value") ;;
+        config.ro) CONFIG_RO+=("$value") ;;
+        config.rw) CONFIG_RW+=("$value") ;;
         agent.rw) AGENT_RW+=("$value") ;;
         agent.tmp) AGENT_TMP+=("$value") ;;
         hide) HIDE+=("$value") ;;
@@ -1817,6 +1846,90 @@ add_file_masks() {
     return 0
 }
 
+# Usage: config_name_refused <name> <ro|rw>: true when ~/.config/NAME may not
+# be exposed that way (not one plain name, CONFIG_NEVER, or CONFIG_RW_NEVER
+# for rw). Prints the reason.
+config_name_refused() {
+    local name="$1" how="$2" n
+    if ! [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._@+-]*$ ]]; then
+        printf 'it must be the name of one directory of ~/.config'
+        return 0
+    fi
+    for n in "${CONFIG_NEVER[@]}"; do
+        if [ "$name" = "$n" ]; then
+            printf '%s holds credentials or runs at login: it is never shown' "\$HOME/.config/$name"
+            return 0
+        fi
+    done
+    [ "$how" = rw ] || return 1
+    for n in "${CONFIG_RW_NEVER[@]}"; do
+        if [ "$name" = "$n" ]; then
+            printf '%s configures programs that run outside the sandbox: config.ro=%s shows it read-only' "\$HOME/.config/$name" "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Usage: config_mount_dir <name> <ro|rw>: sets CONFIG_MOUNT to ~/.config/NAME,
+# or fails (a missing one is skipped with a warning); a refused one is a
+# config error.
+config_mount_dir() {
+    local name="$1" how="$2" why dir part p
+    local -a parts=()
+    CONFIG_MOUNT=""
+    if why=$(config_name_refused "$name" "$how"); then
+        die "$E_CONFIG" "config.$how '$name': $why"
+    fi
+    dir="$HOME_REAL/.config/$name"
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ "$(canonical "$dir")" != "$dir" ]; }; then
+        die "$E_CONFIG" "config.$how '$name': ~/.config/$name is a link; only a directory of ~/.config itself is shown"
+    fi
+    if [ ! -d "$dir" ]; then
+        warn "config.$how '$name': ~/.config/$name does not exist: not mounted"
+        return 1
+    fi
+    if [ "$how" = rw ]; then
+        IFS=: read -r -a parts <<<"$SANDBOX_PATH"
+        for part in "${parts[@]}"; do
+            [ -n "$part" ] || continue
+            p=$(canonical "$(expand_tilde "$part")")
+            within "$p" "$dir" &&
+                die "$E_CONFIG" "config.rw '$name': $p is on the sandbox PATH; programs there run outside the sandbox too: config.ro=$name"
+        done
+    fi
+    CONFIG_MOUNT="$dir"
+}
+
+# Usage: tool_download_dirs <home>: the directories of toolchain home $1 its
+# tool downloads into, one per line (made when missing): TOOL_DOWNLOADS that
+# fit the home (Cargo's registry/ and git/ in a home with cargo's marks, Go's
+# pkg/mod where pkg/ is, Bun's install/cache where install/ is); a pnpm store
+# as a whole.
+tool_download_dirs() {
+    local home="$1" rel want
+    if [ "${home##*/}" = store ] || compgen -G "$home/v[0-9]*" >/dev/null; then
+        printf '%s\n' "$home"
+        return 0
+    fi
+    for rel in "${TOOL_DOWNLOADS[@]}"; do
+        want=false
+        case "$rel" in
+        registry | git)
+            { [ -d "$home/registry" ] || [ -x "$home/bin/cargo" ] || [ -f "$home/.crates.toml" ] ||
+                [ -f "$home/.crates2.json" ]; } && want=true
+            ;;
+        */*) [ -d "$home/${rel%%/*}" ] && want=true ;;
+        *) [ -d "$home/$rel" ] && want=true ;;
+        esac
+        [ "$want" = true ] || continue
+        if [ -L "$home/$rel" ]; then continue; fi
+        [ -d "$home/$rel" ] || mkdir -p "$home/$rel" 2>/dev/null || continue
+        printf '%s\n' "$home/$rel"
+    done
+    return 0
+}
+
 # Home content: toolchain homes, read-only mounts, read-write mounts, then
 # what stays hidden inside them. Collected in MOUNT_MODE and bound parent
 # before child, so a mount inside another keeps its own mode (a read-only
@@ -1836,13 +1949,20 @@ add_home_mounts() {
         protected_source "$src" && die "$E_CONFIG" "mount.tool '$src' is a protected location"
         persistence_fixed "$src" dir &&
             die "$E_CONFIG" "mount.tool '$src': the shell, desktop or a plain claude run what is there"
-        # Token files are masked in either mode.
-        if [ "$TOOL_HOMES_MODE" = ro ]; then
+        # Token files are masked in every mode.
+        if [ "$TOOL_HOMES_MODE" != rw ]; then
             [ -d "$src" ] || continue
             MOUNT_MODE[$src]=ro
             for p in "${TOOL_SECRETS[@]}"; do
                 [ -f "$src/$p" ] && MOUNT_MODE[$src/$p]=mask
             done
+            # cache: what the tool downloads into follows setting.cache.
+            if [ "$TOOL_HOMES_MODE" = cache ]; then
+                while IFS= read -r p; do
+                    [ -n "$p" ] || continue
+                    if [ "$CACHE_MODE" = session ]; then MOUNT_MODE[$p]=session; else MOUNT_MODE[$p]=rw; fi
+                done < <(tool_download_dirs "$src")
+            fi
             continue
         fi
         # One its tool has not made yet (cargo before its first download):
@@ -1903,6 +2023,26 @@ add_home_mounts() {
         else
             MOUNT_MODE[$src]=rw
         fi
+    done
+    # Directories of ~/.config, by name; their token files masked. config.ro
+    # wins over config.rw for the same name.
+    for i in "${CONFIG_RW[@]}"; do
+        config_mount_dir "$i" rw || continue
+        MOUNT_MODE[$CONFIG_MOUNT]=rw
+    done
+    for i in "${CONFIG_RO[@]}"; do
+        config_mount_dir "$i" ro || continue
+        MOUNT_MODE[$CONFIG_MOUNT]=ro
+    done
+    for i in "${CONFIG_RO[@]}" "${CONFIG_RW[@]}"; do
+        src="$HOME_REAL/.config/$i"
+        [ -n "${MOUNT_MODE[$src]:-}" ] || continue
+        for p in "${CONFIG_SECRETS[@]}"; do
+            [ -f "$src/$p" ] || continue
+            # A link is masked at its target, when the mount shows it.
+            p=$(canonical "$src/$p")
+            within "$p" "$src" && MOUNT_MODE[$p]=mask
+        done
     done
 
     # The programs of a toolchain home, unless a mount above names the
@@ -2416,14 +2556,24 @@ summary() {
     info "Git:      read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
     info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"
     info "Dotenv:   $DOTENV ($([ "$DOTENV" = visible ] && echo 'not masked' || echo "${#DOTENV_FILES[@]} masked")) audit-log=$([ -n "$AUDIT_DIR" ] && echo on || echo off)"
-    info "Config:   autodetect=$AUTODETECT env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} agent-rw=${#AGENT_RW[@]}"
-    local tool_note="none"
+    info "Config:   autodetect=$AUTODETECT env-file=${#ENV_FILE_NAMES[@]} ro-mounts=${#MOUNT_RO[@]} rw-mounts=${#MOUNT_RW[@]} tool-homes=${#TOOL_HOMES[@]} config-ro=${#CONFIG_RO[@]} config-rw=${#CONFIG_RW[@]} agent-rw=${#AGENT_RW[@]}"
+    local tool_note="none" p t downloads=0
     [ "${#TOOL_BINS[@]}" -gt 0 ] && tool_note="read-only (${#TOOL_BINS[@]})"
-    if [ "$TOOL_HOMES_MODE" = rw ]; then
-        info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write: setting.tool_homes=rw), their program directories: $tool_note"
-    else
-        info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-only; setting.tool_homes=rw lets the session download into them)"
-    fi
+    case "$TOOL_HOMES_MODE" in
+    rw) info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-write: setting.tool_homes=rw), their program directories: $tool_note" ;;
+    ro) info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-only, downloads included: setting.tool_homes=ro)" ;;
+    *)
+        for p in "${!MOUNT_MODE[@]}"; do
+            within "$p" "$HOME_REAL" || continue
+            case "${MOUNT_MODE[$p]}" in rw | session) ;; *) continue ;; esac
+            for t in "${TOOL_HOMES[@]}"; do
+                t=$(canonical "$(expand_tilde "$t")")
+                [ "$p" != "$t" ] && within "$p" "$t" && downloads=$((downloads + 1)) && break
+            done
+        done
+        info "Tools:    toolchain homes=${#TOOL_HOMES[@]} (read-only; their download directories ($downloads) follow the cache: $CACHE_MODE)"
+        ;;
+    esac
     local cache_from="by policy"
     [ "$CACHE_MODE_FROM" = config ] && cache_from="setting.cache"
     if [ "$CACHE_MODE" = session ]; then
@@ -2460,8 +2610,7 @@ sandbox_which() {
     local -a parts=()
     if [[ "$1" == /* ]]; then
         [ -x "$1" ] || return 2
-        printf '%s' "$1"
-        sandbox_visible "$(canonical "$1")"
+        sandbox_reachable "$1"
         return
     fi
     IFS=: read -r -a parts <<<"$SANDBOX_PATH"
@@ -2469,11 +2618,39 @@ sandbox_which() {
         [ -n "$part" ] || continue
         dir=$(expand_tilde "$part")
         [ -x "$dir/$1" ] && [ ! -d "$dir/$1" ] || continue
-        printf '%s' "$dir/$1"
-        sandbox_visible "$(canonical "$dir")" && sandbox_visible "$(canonical "$dir/$1")" && return 0
-        return 1
+        if ! sandbox_visible "$(canonical "$dir")"; then
+            printf '%s' "$dir/$1"
+            return 1
+        fi
+        sandbox_reachable "$dir/$1"
+        return
     done
     return 2
+}
+# Usage: sandbox_reachable <program>: prints what the sandbox misses (the
+# program, or the target of its package-manager shim) and fails, or prints
+# the program.
+sandbox_reachable() {
+    local target
+    if ! sandbox_visible "$(canonical "$1")"; then
+        printf '%s' "$1"
+        return 1
+    fi
+    target=$(shim_target "$1")
+    if [ -n "$target" ] && ! sandbox_visible "$(canonical "$target")"; then
+        printf '%s' "$target"
+        return 1
+    fi
+    printf '%s' "$1"
+}
+# Usage: shim_target <file>: the program a pnpm/npm shell shim runs (its
+# `# cmd-shim-target=` line), or nothing.
+shim_target() {
+    local line
+    [ -f "$1" ] && [ "$(head -c 2 -- "$1" 2>/dev/null)" = '#!' ] || return 0
+    [ "$(stat -c %s -- "$1" 2>/dev/null || echo 0)" -le 65536 ] || return 0
+    line=$(grep -m 1 -E '^# cmd-shim-target=/' -- "$1" 2>/dev/null) || return 0
+    printf '%s' "${line#\# cmd-shim-target=}"
 }
 # The config line that would show $1 (a canonical path) in the sandbox: the
 # directory right below the home that holds it, as a tool home.
@@ -2491,6 +2668,16 @@ mount_hint() {
             dir="$HOME_REAL/.local/share/${rest%%/*}" key=mount.ro
             ;;
         .local/bin/*) dir="$HOME_REAL/.local/bin" key=mount.ro ;;
+        # A directory of ~/.config, by name (config_mount_dir decides).
+        .config/*)
+            rest="${rest#.config/}"
+            if config_name_refused "${rest%%/*}" ro; then
+                printf '%s is never shown in the sandbox: install the tool elsewhere' "\$HOME/.config/${rest%%/*}"
+            else
+                printf 'config.ro=%s' "${rest%%/*}"
+            fi
+            return 0
+            ;;
         # An entry of ~/.cache, kept apart from the session cache.
         .cache/*)
             rest="${rest#.cache/}"
@@ -2565,17 +2752,19 @@ doctor_tools() {
 doctor_languages() {
     project_has CMakeLists.txt compile_commands.json '*.c' '*.cc' '*.cpp' '*.h' '*.hpp' &&
         doctor_tools "C/C++" 'gcc|clang|cc' clangd
-    project_has go.mod && doctor_tools "Go" go gopls
+    project_has CMakeLists.txt '*.cmake' && doctor_tools "CMake" cmake cmake-format cmake-lint
+    project_has go.mod && doctor_tools "Go" go gopls golangci-lint
     project_has Cargo.toml && doctor_tools "Rust" cargo rustc rust-analyzer
+    project_has composer.json '*.php' && doctor_tools "PHP" php composer intelephense
     if project_has pyproject.toml requirements.txt setup.py Pipfile '*.py'; then
-        local -a py=('python3|python' 'basedpyright-langserver|pyright-langserver|pylsp|ty|ruff')
+        local -a py=('python3|python' 'basedpyright-langserver|pyright-langserver|pylsp|ty' ruff pylint pytest debugpy)
         project_has uv.lock && py+=(uv)
         project_has Pipfile && py+=(pipenv)
         project_has poetry.lock && py+=(poetry)
         doctor_tools "Python" "${py[@]}"
     fi
     if project_has package.json tsconfig.json; then
-        local -a js=(node 'typescript-language-server|vtsls|deno')
+        local -a js=(node 'typescript-language-server|vtsls|deno' prettier)
         if project_has pnpm-lock.yaml; then
             js+=(pnpm)
         elif project_has yarn.lock; then
@@ -2589,18 +2778,132 @@ doctor_languages() {
     fi
     project_has '*.sh' '*.bash' && doctor_tools "Shell" bash-language-server shellcheck shfmt
     project_has '*.sol' foundry.toml 'hardhat.config.*' &&
-        doctor_tools "Solidity" 'nomicfoundation-solidity-language-server|solidity-ls|solc' 'forge|hardhat|npx'
+        doctor_tools "Solidity" 'nomicfoundation-solidity-language-server|solidity-ls' 'solc|solcjs' 'forge|hardhat|npx'
     project_has Dockerfile 'Dockerfile.*' Containerfile docker-compose.yml compose.yaml compose.yml &&
-        doctor_tools "Docker" docker-langserver 'docker|podman'
-    project_has '*.yml' '*.yaml' && doctor_tools "YAML" yaml-language-server
+        doctor_tools "Docker" docker-langserver hadolint 'docker|podman'
+    project_has '*.yml' '*.yaml' && doctor_tools "YAML" yaml-language-server yamllint
     project_has '*.json' && doctor_tools "JSON" 'vscode-json-language-server|vscode-json-languageserver'
     project_has '*.html' '*.css' '*.scss' &&
-        doctor_tools "Web" 'vscode-html-language-server|vscode-html-languageserver' 'vscode-css-language-server|vscode-css-languageserver'
-    project_has '*.md' && doctor_tools "Markdown" marksman
+        doctor_tools "Web" 'vscode-html-language-server|vscode-html-languageserver' 'vscode-css-language-server|vscode-css-languageserver' stylelint
+    project_has '*.md' && doctor_tools "Markdown" marksman markdownlint-cli2
     project_has Makefile makefile GNUmakefile && doctor_tools "Make" make
     project_has .envrc && doctor_tools "direnv" direnv
     return 0
 }
+# Usage: download_state <dir>: what a download into $1 becomes in the
+# session: kept (read-write mount), session (thrown away at the end), lost
+# (the tmpfs home: thrown away too), readonly, or other (outside the home).
+download_state() {
+    local mode
+    if mode=$(mounted_mode "$1"); then
+        case "$mode" in
+        rw) printf kept ;;
+        session) printf session ;;
+        hide) printf lost ;;
+        *) printf readonly ;;
+        esac
+    elif within "$1" "$HOME_REAL"; then
+        printf lost
+    else
+        printf other
+    fi
+}
+# Usage: tool_home_having <rel>...: the first toolchain home holding one of
+# the entries, or nothing.
+tool_home_having() {
+    local h rel
+    for h in "${TOOL_HOMES[@]}"; do
+        h=$(canonical "$(expand_tilde "$h")")
+        for rel in "$@"; do
+            [ -e "$h/$rel" ] && printf '%s' "$h" && return 0
+        done
+    done
+    return 1
+}
+# Usage: session_value <name>: the value the session gets for $1 (env file,
+# then pass-through), or fails.
+session_value() {
+    local i
+    for i in "${!ENV_FILE_NAMES[@]}"; do
+        [ "${ENV_FILE_NAMES[$i]}" = "$1" ] && printf '%s' "${ENV_FILE_VALUES[$i]}" && return 0
+    done
+    [[ " ${PASS_NAMES[*]} " == *" $1 "* ]] && [ -n "${!1+x}" ] && printf '%s' "${!1}" && return 0
+    return 1
+}
+# Usage: doctor_deps <lang> <dir> <what>: where the dependencies a project
+# downloads into $2 end up.
+doctor_deps() {
+    local state where="$2"
+    state=$(download_state "$2")
+    within "$2" "$HOME_REAL" && where="\$HOME/${2#"$HOME_REAL"/}"
+    case "$state" in
+    readonly) doctor_warn "$1: $3 missing from $where cannot be downloaded (read-only: setting.tool_homes=$TOOL_HOMES_MODE); setting.tool_homes=cache lets the session download them" ;;
+    session) info "  $1: $3 missing from $where are downloaded again in every session (setting.cache=session)" ;;
+    lost) info "  $1: $3 are downloaded into the session's empty home and lost at the end (mount.tool= keeps them)" ;;
+    *) info "  $1: $3 download into $where ($state)" ;;
+    esac
+}
+# What a dependency or toolchain download the project needs meets in the
+# sandbox (setting.tool_homes, setting.cache).
+doctor_downloads() {
+    local home state want have gobin goroot tc chan h
+    if [ -f "$PROJECT/go.mod" ]; then
+        home=$(tool_home_having pkg) || home="$HOME_REAL/go"
+        doctor_deps Go "$home/pkg/mod" modules
+        # A go.mod asking for a newer Go: GOTOOLCHAIN=local refuses to build,
+        # otherwise go downloads that toolchain into the module cache.
+        want=$(sed -nE 's/^toolchain[[:space:]]+go([0-9][0-9.]*).*/\1/p' "$PROJECT/go.mod" | head -n 1)
+        [ -n "$want" ] || want=$(sed -nE 's/^go[[:space:]]+([0-9][0-9.]*).*/\1/p' "$PROJECT/go.mod" | head -n 1)
+        if [ -n "$want" ] && gobin=$(sandbox_which go); then
+            goroot=$(dirname "$(dirname "$(canonical "$gobin")")")
+            have=$(head -n 1 "$goroot/VERSION" 2>/dev/null || true)
+            have="${have#go}"
+            have="${have%%[!0-9.]*}"
+            if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$have" "$want" | sort -V | tail -n 1)" != "$have" ]; then
+                tc=$(session_value GOTOOLCHAIN) ||
+                    tc=$(sed -nE 's/^GOTOOLCHAIN=([^[:space:]#]*).*/\1/p' "$goroot/go.env" 2>/dev/null | tail -n 1)
+                if [ "${tc:-auto}" = local ]; then
+                    doctor_warn "Go: go.mod asks for go$want, the sandbox has go$have and GOTOOLCHAIN=local: go refuses to build; install go$want outside the session"
+                else
+                    state=$(download_state "$home/pkg/mod")
+                    if [ "$state" = readonly ]; then
+                        doctor_warn "Go: go.mod asks for go$want (the sandbox has go$have): go would download it into the read-only module cache and fail; install it outside the session or setting.tool_homes=cache"
+                    else
+                        info "  Go: go.mod asks for go$want (the sandbox has go$have): go downloads it into the module cache ($state)"
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if [ -f "$PROJECT/Cargo.toml" ]; then
+        home=$(tool_home_having registry bin/cargo .crates.toml) || home="$HOME_REAL/.cargo"
+        doctor_deps Rust "$home/registry" crates
+        # rustup installs the toolchain a project pins: programs, never
+        # writable in the session (TOOL_DOWNLOADS leaves rustup out).
+        chan=""
+        for tc in rust-toolchain.toml rust-toolchain; do
+            [ -f "$PROJECT/$tc" ] || continue
+            chan=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$PROJECT/$tc" | head -n 1)
+            [ -n "$chan" ] || [ "$tc" != rust-toolchain ] || chan=$(head -n 1 "$PROJECT/$tc" | tr -d '[:space:]')
+            break
+        done
+        if [[ "$chan" =~ ^[A-Za-z0-9._-]+$ ]] && home=$(tool_home_having toolchains settings.toml) &&
+            ! compgen -G "$home/toolchains/$chan-*" >/dev/null && [ "$TOOL_HOMES_MODE" != rw ]; then
+            doctor_warn "Rust: the project pins toolchain $chan, not installed in ~/${home#"$HOME_REAL"/}: rustup cannot install it in the session (read-only); run 'rustup toolchain install $chan' outside"
+        fi
+    fi
+    if [ -f "$PROJECT/pnpm-lock.yaml" ]; then
+        for h in "${TOOL_HOMES[@]}"; do
+            h=$(canonical "$(expand_tilde "$h")")
+            [ "${h##*/}" = store ] && doctor_deps pnpm "$h" packages && break
+        done
+    fi
+    if { [ -f "$PROJECT/bun.lock" ] || [ -f "$PROJECT/bun.lockb" ]; } && home=$(tool_home_having install); then
+        doctor_deps Bun "$home/install/cache" packages
+    fi
+    return 0
+}
+
 # A virtualenv in the project is a set of links to an interpreter somewhere
 # else (uv's and pyenv's live in the home): hidden, the venv is dead.
 doctor_venv() {
@@ -2635,6 +2938,27 @@ doctor_venv() {
     fi
     return 0
 }
+# Local MCP servers that keep an index in the home, by program name: the
+# directory, relative to the home.
+MCP_DATA=(qmd:.cache/qmd)
+# Usage: doctor_mcp_data <server> <program>: whether the server finds its
+# index in the session.
+doctor_mcp_data() {
+    local spec dir state
+    for spec in "${MCP_DATA[@]}"; do
+        [ "${spec%%:*}" = "$2" ] || continue
+        dir="$HOME_REAL/${spec#*:}"
+        [ -d "$dir" ] || return 0
+        state=$(download_state "$dir")
+        case "$state" in
+        kept) info "  MCP $1: its index (\$HOME/${spec#*:}) ok" ;;
+        session) doctor_warn "MCP $1: its index (\$HOME/${spec#*:}) is not in the session's cache (setting.cache=session): it starts empty; mount.rw=~/${spec#*:} keeps the toolbox's" ;;
+        readonly) info "  MCP $1: its index (\$HOME/${spec#*:}) is read-only: searches work, it is not updated" ;;
+        *) doctor_warn "MCP $1: its index (\$HOME/${spec#*:}) is hidden in the sandbox: mount.rw=~/${spec#*:}" ;;
+        esac
+    done
+    return 0
+}
 # MCP servers the session will start (the project's .mcp.json, ~/.claude.json):
 # a stdio server needs its command in the sandbox, and every ${VAR} it names
 # in the session environment.
@@ -2647,7 +2971,10 @@ doctor_mcp() {
             rc=0
             where=$(sandbox_which "$target") || rc=$?
             case "$rc" in
-            0) info "  MCP $name ($src): $target ok" ;;
+            0)
+                info "  MCP $name ($src): $target ok"
+                doctor_mcp_data "$name" "${target##*/}"
+                ;;
             1) doctor_warn "MCP $name ($src): its command $where is hidden in the sandbox: $(mount_hint "$(canonical "$where")")" ;;
             *) doctor_warn "MCP $name ($src): its command '$target' is not on the sandbox PATH (setting.path, mount.ro=)" ;;
             esac
@@ -2694,6 +3021,7 @@ doctor() {
     installed_home "$HOME_REAL" ||
         doctor_warn "this home ($HOME_REAL) is not among the homes the guard recorded: the hooks keep no audit log for it and do not know its other spellings; reinstall from this toolbox (./install.sh install, as yourself)"
     doctor_languages
+    doctor_downloads
     doctor_venv
     doctor_mcp
     case "$DOTENV" in

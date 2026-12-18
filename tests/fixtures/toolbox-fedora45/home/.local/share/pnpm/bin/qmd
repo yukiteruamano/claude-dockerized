@@ -1,0 +1,5 @@
+#!/bin/sh
+# A pnpm shim, shortened: it runs node on the global package below.
+basedir=$(dirname "$0")
+exec node "$basedir"/'../global/v11/0f1e/node_modules/qmd/bin/qmd' "$@"
+# cmd-shim-target=@HOME@/.local/share/pnpm/global/v11/0f1e/node_modules/qmd/bin/qmd

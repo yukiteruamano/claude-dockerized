@@ -1,0 +1,2 @@
+#!/bin/sh
+echo "ruff 0.0.0 (fixture)"

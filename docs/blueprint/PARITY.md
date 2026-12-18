@@ -41,7 +41,10 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | `setting_defaults`, `CONFIG_LIST_KEYS` | 481-503 | CORE | 645-661 | ≈ | The defaults `autoinstall.sh --diff` compares a config with; `claude-guarded.test.sh` keeps them in step with `load_config_file` (both since L4). Claude spells the computed defaults `@installed`/`@policy` |
 | `policy_value` (`off`→`none`) | 422 | PARITY-CHECK | inline | ≈ | Canonical word `none` (Claude) vs `off` (Pi) |
 | `load_system_floors`/`apply_system_floors` | 528-580 | PARITY-CHECK | 588-644 | ≠ | Claude: floors always and `system.conf` mandatory. Pi: floors only in system mode (`[ "$SYSTEM_MODE" = true ] \|\| return 0`, L589) |
-| `setting.tool_homes` (`TOOL_HOMES_MODE`, default `ro`) | 393, 486, 1623-1747 | CORE | 460, 529, 1550 | = | Both read-only by default in every mode since Pi `215c4eb`; `bin/` and start-up files stay RO under `rw` |
+| `setting.tool_homes` (`TOOL_HOMES_MODE`) | `tool_download_dirs`, `add_home_mounts` | CORE | 460, 529, 1550 | ≠ | Claude (L5): `ro\|cache\|rw`, default `cache` (download dirs follow `setting.cache`). Pi `215c4eb`: `ro\|rw`, default `ro`; takes `cache` in L7. `bin/` and start-up files stay RO under `rw` in both |
+| `config.ro`/`config.rw` (`CONFIG_NEVER`, `CONFIG_RW_NEVER`, `CONFIG_SECRETS`) | `config_name_refused`, `config_mount_dir` | CORE | — | ≠ | New in Claude (L5); Pi pending (L7). `install.sh user` adds `config.ro=composer` |
+| Tool-based detection (`go env GOPATH`, `pnpm root -g`, pip `--user` site) | `install.sh` `ask_tool`, `detect_auto_conf` | CORE | — | ≠ | New in Claude (L5); Pi pending (L7) |
+| Diagnostics: downloads, toolchains, shims, MCP index (`doctor_downloads`, `shim_target`, `doctor_mcp_data`) | `doctor` | CORE | — | ≠ | New in Claude (L5); Pi pending (L7) |
 | `setting.cache`: `resolve_cache_mode`, `proc_start`, `remove_tree`, `cache_session_reap`, `cache_session_dir`, `session_bind`, `cache_session_cleanup` | 585, 946-1019 | CORE / PARITY-CHECK | `cache_default` 1438, `process_id` 1444, `remove_session_dir` 1457, `clean_stale_session_caches` 1471, `prepare_session_cache` 1495, `remove_session_cache` 1514 | ≈ | Same defaults (`session` under strict), same deletion of read-only trees and, since L3, the same owner (`PID STARTTIME PIDNS`, a day for another namespace) and reaping at every start (R-31). Layout differs: `session-cache.XXXXXX` + `.owner` next to it (Claude) vs `session-cache/<random>/owner` (Pi) |
 | `env_key_forbidden` | 593 | CORE (+ AGENT names) | 674 | ≈ | Common part identical; `CLAUDE_*` vs `PI_*`/`JITI_*` |
 | `dotenv_key_forbidden` | 622 | PARITY-CHECK | 699 | ≠ | Pi still lets `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` through from the `.env`: its provider block refuses only endpoint names (`*_BASE_URL`, `*_HOST`…), L716-722 (R-22) |
@@ -145,9 +148,10 @@ toolchain homes, `name.env` files, printing a stored credential.
 
 **Pi → Claude (missing in Claude):**
 
-1. `config.ro`/`config.rw`.
-2. The `answer` field in the log.
-3. Ids T-53…T-58.
+1. The `answer` field in the log.
+2. Ids T-53…T-58.
+
+Done in Claude in L5: `config.ro`/`config.rw`.
 
 Done in Claude in L4: the minimal root step with `mv --exchange` (R-27,
 `install-system.sh`), the guided `autoinstall.sh` with `--diff`,

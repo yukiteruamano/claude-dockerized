@@ -73,11 +73,12 @@ What is **not** used (verified in `:1459-1561`):
 - **What:** collects every home mount in `MOUNT_MODE[src]=ro|rw|session|hide|empty|mask` and emits them sorted with `LC_ALL=C sort -z`, so a parent goes before its child and the child keeps its mode.
 - **How:**
   1. **`mount.tool`** (toolchain homes): `protected_source` or `persistence_fixed … dir` is `die 2`.
-     - With `TOOL_HOMES_MODE=ro` (default): the home is `ro` and its `credentials`/`credentials.toml` are `mask`.
+     - With `TOOL_HOMES_MODE=cache` (default, L5) or `ro`: the home is `ro` and its `credentials`/`credentials.toml` are `mask`. Under `cache`, `tool_download_dirs` adds what the tool downloads into (`TOOL_DOWNLOADS`: Cargo's `registry/` and `git/` in a home with cargo's marks, Go's `pkg/mod` where `pkg/` is, Bun's `install/cache` where `install/` is; a pnpm store, named `store` or holding `vN/`, as a whole), made when missing and never through a link: `rw` under `CACHE_MODE=persist`, `session` under `session`. rustup's toolchains and uv's interpreters and tools are programs and never match.
      - With `rw`: created if missing (only under `HOME_REAL`) and `rw`. `bin/` and any PATH directory inside it go `ro`, or `empty` (tmpfs + `--remount-ro`) if they do not exist. `TOOL_STARTUP` (`env`, `env.sh`, `nvm.sh`, `config`, `config.toml`…), when not a symlink, goes `ro`; token files go `mask`.
   2. **`MOUNT_RO`** (default `~/.local/bin`, `~/.local/share/claude` **[AGENT]**): ignored if missing (with a warning when the user set it). If protected: a default warns and is skipped; a user entry is `die 2`.
   3. **`MOUNT_RW`** (default `~/.npm`, `~/.cache`): the same. Additionally `persistence_target` is `die 2`, or a warning for a default. A default with `CACHE_MODE=session` becomes `session`.
-  4. **Hidden inside mounts:** `hide=`, `~/.cache/{claude-guard,claude,claude-cli-nodejs,pi-guard,emacs,mozilla,chromium,google-chrome,BraveSoftware,microsoft-edge,vivaldi,thumbnails}` (`CACHE_HIDDEN`, `:345-346`) and `~/.cache/keyring-*`. They become `hide` (tmpfs) only when inside a visible mount and not inside a `session` cache.
+  4. **`config.ro`/`config.rw`** (L5): one directory of `~/.config` by name (`config_mount_dir`). `config_name_refused` takes one plain name, refuses `CONFIG_NEVER` (the guards' and Claude's config, autostart, systemd, `environment.d`, logins: gh, gcloud, docker, containers, password managers, browsers, editors' state) and, for `rw`, `CONFIG_RW_NEVER` (git, shells, editors, terminals, package managers). A link is `die 2`; a missing one is a warning; `rw` holding a `setting.path` directory is `die 2`. `CONFIG_SECRETS` (`auth.json`, `credentials*`, `hosts.yml`, `token`…) at its top level are `mask`, a link at its target. `~/.config` itself stays out (`protected_source`).
+  5. **Hidden inside mounts:** `hide=`, `~/.cache/{claude-guard,claude,claude-cli-nodejs,pi-guard,emacs,mozilla,chromium,google-chrome,BraveSoftware,microsoft-edge,vivaldi,thumbnails}` (`CACHE_HIDDEN`, `:345-346`) and `~/.cache/keyring-*`. They become `hide` (tmpfs) only when inside a visible mount and not inside a `session` cache.
 - **Why:**
   - A writable toolchain home would allow replacing programs the shell runs outside the sandbox.
   - Desktop caches hold native code (Emacs eln) or private data (browsers).
@@ -94,10 +95,10 @@ What is **not** used (verified in `:1459-1561`):
 - **Why:** under strict, nothing a session leaves in a cache (a wheel, a ccache object, a Go build artifact) reaches a later build outside the sandbox.
 - **`[PARITY-CHECK]`:** Pi (`215c4eb`) has the same feature and defaults, laid out as `~/.cache/pi-guard/session-cache/<random>/{cache,npm}` with an `owner` file inside holding `PID STARTTIME PIDNS`. Since L3 Claude records and reaps the same way (R-31); only the layout differs.
 
-**Tool homes `[PARITY-CHECK]`:** both launchers now default to read-only
-toolchain homes in every policy mode (`setting.tool_homes=ro`); Pi changed
-from always read-write in `215c4eb`. Pi's `CACHE_HIDDEN` still lacks
-`claude-guard` (R-21).
+**Tool homes `[CORE]`:** since L5 Claude defaults to `setting.tool_homes=cache`
+(read-only homes whose download directories follow `setting.cache`); Pi
+(`215c4eb`) still defaults to `ro` and must take `cache` (L7). Pi's
+`CACHE_HIDDEN` still lacks `claude-guard` (R-21).
 
 **`sandbox_visible`:**
 
@@ -143,7 +144,9 @@ the launcher generates.
 | `~/.cache` | RW (`persist`) / session dir or tmpfs (`session`) | custom home | build caches | 335, 1700 |
 | `~/.cache/{claude-guard,claude,claude-cli-nodejs,pi-guard,emacs,mozilla,…,thumbnails}`, `~/.cache/keyring-*` | tmpfs | — | own state, other agents' state, desktop programs | 345, 1724-1733 |
 | `~/.npm` | RW / session | custom home | npm cache | 335 |
-| `mount.tool` (e.g. `~/.cargo`, `~/go`, `~/.rustup`, `~/.local/share/uv`) | RO (default) / RW with `bin/` and start-up files RO | custom home | toolchains | 1633-1664 |
+| `mount.tool` (e.g. `~/.cargo`, `~/go`, `~/.rustup`, `~/.local/share/uv`) | RO / RW with `bin/` and start-up files RO (`rw`) | custom home | toolchains | 1633-1664 |
+| `mount.tool` download dirs (`registry/`, `git/`, `pkg/mod`, `install/cache`, a pnpm store) | RW (`persist`) / session dir (`session`) under `tool_homes=cache`; RO under `ro` | custom home | crates, modules, packages | `tool_download_dirs` |
+| `config.ro` / `config.rw` (`~/.config/NAME`) | RO / RW, token files masked | custom home | composer's global tools, linters' config | `config_mount_dir` |
 | `mount.tool/{credentials,credentials.toml}` | empty RO mask | — | registry tokens | 357, 1643 |
 | user or `auto.conf` `mount.ro` / `mount.rw` | RO / RW | wherever the user says (validated) | version managers, pipenv venvs… | 1665-1705 |
 | `~/.local/state/claude-guard` | RW | custom home | audit log (R-5) | 1546-1552 |

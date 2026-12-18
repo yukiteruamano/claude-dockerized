@@ -102,11 +102,21 @@ guard was extracted from, so the numbering has holes.
   empty directory of its own, deleted when it ends (left behind only by a
   launcher killed with SIGKILL, and then deleted at the next start); the
   cost is a cold cache every time. `mount.rw` entries persist in both modes.
-  `mount.tool` homes are read-only by default in every policy mode. With
-  `setting.tool_homes=rw` they keep their `bin/`, start-up files and
+  `mount.tool` homes are read-only in every policy mode. With
+  `setting.tool_homes=cache` (the default since L5) the directories the
+  tool downloads into (Cargo's `registry/` and `git/`, Go's `pkg/mod`,
+  Bun's `install/cache`, the pnpm store) follow `setting.cache`: under
+  `persist` they carry the same risk as `~/.cache` (a crate source or a
+  Go toolchain a session alters there is built or run later outside;
+  R-6), under `session` (strict) they start empty and go with the
+  session. `setting.tool_homes=ro` keeps them read-only too. With
+  `setting.tool_homes=rw` the homes keep their `bin/`, start-up files and
   configuration read-only, but a toolchain or a package the session
   installs there (a rustup toolchain, a Go module's binary) runs later
   outside the sandbox too: that is what the setting means.
+  `config.ro`/`config.rw` show one directory of `~/.config` by name, never
+  one that holds logins or runs at login, never writable for git, shells,
+  editors or package managers, with token files masked.
 - **Dotenv masking goes by name.** The launcher masks and the hooks refuse
   `.env` with any suffix after `.`, `-` or `_` and any name ending in
   `.env` (`prod.env`); a secret file under another name (`secrets.yaml`,

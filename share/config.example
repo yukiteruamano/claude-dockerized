@@ -166,13 +166,17 @@ setting.autoupdate=false
 # mount.tool=~/go
 #
 # How they are mounted, in every policy mode:
-#   ro  (default) read-only: the session runs the toolchains and reads what
-#       is already downloaded, but nothing it does there runs later outside
-#       the sandbox. A dependency not yet in the home cannot be downloaded
-#       into it: fetch it outside first (cargo fetch, go mod download), or
-#       keep the cache in the project (CARGO_TARGET_DIR is already there;
-#       GOMODCACHE=$PWD/.gomodcache) or in ~/.cache (writable; see
-#       setting.cache).
+#   cache (default) read-only, but for what the tool downloads into: Cargo's
+#       registry/ and git/, Go's pkg/mod, Bun's install/cache, a pnpm store
+#       as a whole. Those follow setting.cache: writable and kept (persist,
+#       the default outside strict) or empty and thrown away at the end
+#       (session, strict). Toolchains (rustup's, uv's interpreters and
+#       tools) and programs stay read-only. A downloaded source is compiled
+#       outside the sandbox too: the same trust as ~/.cache under persist.
+#   ro  read-only, downloads included: nothing the session does there is
+#       used later outside the sandbox. A dependency not yet in the home
+#       cannot be downloaded: fetch it outside first (cargo fetch, go mod
+#       download), or keep the cache in the project (GOMODCACHE=$PWD/.gomodcache).
 #   rw  writable, so downloads and builds persist in the toolbox home. Their
 #       program directories (DIR/bin and PATH dirs inside) stay read-only, so
 #       `go install`, `cargo install` and `bun add -g` are done outside the
@@ -182,7 +186,18 @@ setting.autoupdate=false
 #       config.toml). One that does not exist yet is created at the first
 #       session. What the session installs in the rest of the home (a
 #       toolchain, a package) runs outside the sandbox too.
-# setting.tool_homes=ro
+# setting.tool_homes=cache
+
+# Directories of ~/.config, by name (repeatable; ~/.config as a whole stays
+# hidden). Token files (auth.json, credentials, hosts.yml, token, ...) are
+# masked. Never: the guard's own config, Claude's, autostart, systemd, and
+# what holds logins (gh, gcloud, docker, containers, password managers,
+# browsers, editors' state). `install.sh user` adds config.ro=composer when
+# composer's vendor/bin is on PATH.
+# config.ro=composer
+# Writable (never one that configures programs run outside the sandbox: git,
+# shells, editors, package managers; nor one holding a PATH directory):
+# config.rw=yamllint
 
 # ~/.claude entries the session may write besides projects/, plans/, todos/,
 # sessions/, shell-snapshots/, file-history/, history.jsonl, the login and

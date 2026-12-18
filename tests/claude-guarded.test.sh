@@ -404,9 +404,34 @@ check "T-40 hide= works inside a mount" has_args "--tmpfs $U/.cache/uv"
 check "T-40 a toolchain home is read-only by default" has_args "--ro-bind $U/.cargo $U/.cargo "
 check_not "T-40 ...not writable" has_args "--bind $U/.cargo $U/.cargo "
 check "T-40 its token file is masked" has_args "--ro-bind $MASK $U/.cargo/credentials.toml"
+check "L5 tool_homes=cache (default): Cargo's registry follows the cache (persist: writable)" \
+    has_args "--bind $U/.cargo/registry $U/.cargo/registry "
+check "L5 ...and its git/ checkouts, made when missing" has_args "--bind $U/.cargo/git $U/.cargo/git "
+check "L5 ...its bin/ is not a download directory" lacks_text "--bind $U/.cargo/bin " "$dry"
 out="$(out_l --check)"
 check "T-40 --check lists the mounts with their mode" has_text "mount   ro  $U/.cargo" "$out"
-check "T-40 --check says how to make the toolchain homes writable" has_text "setting.tool_homes=rw lets the session download into them" "$out"
+check "L5 --check says the download directories follow the cache" has_text "their download directories (2) follow the cache: persist" "$out"
+set_config "mount.tool=~/.cargo" "setting.cache=session"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "L5 tool_homes=cache under setting.cache=session: the registry starts empty" \
+    has_text "_registry $U/.cargo/registry " "$dry"
+check_not "L5 ...not the toolbox's" has_args "--bind $U/.cargo/registry $U/.cargo/registry "
+check "L5 ...and the home stays read-only" has_args "--ro-bind $U/.cargo $U/.cargo "
+set_config "mount.tool=~/.cargo" "setting.tool_homes=ro"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "L5 setting.tool_homes=ro: the registry is read-only too" lacks_text "$U/.cargo/registry " "$dry"
+check "L5 ...under the read-only home" has_args "--ro-bind $U/.cargo $U/.cargo "
+check "L5 --check says so" has_text "read-only, downloads included" "$(out_l --check)"
+# A pnpm store is a download directory as a whole; Go's module cache sits in
+# pkg/; uv's interpreters are programs.
+mkdir -p "$U/.local/share/pnpm/store/v10" "$U/gp/pkg/mod" "$U/gp/bin" "$U/.local/share/uv/python"
+set_config "mount.tool=~/.local/share/pnpm/store" "mount.tool=~/gp" "mount.tool=~/.local/share/uv"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "L5 the pnpm store is writable as a whole" has_args "--bind $U/.local/share/pnpm/store $U/.local/share/pnpm/store "
+check "L5 Go's module cache is writable" has_args "--bind $U/gp/pkg/mod $U/gp/pkg/mod "
+check "L5 ...not the rest of GOPATH" has_args "--ro-bind $U/gp $U/gp "
+check "L5 uv's interpreters stay read-only" lacks_text "--bind $U/.local/share/uv" "$dry"
+rm -rf "$U/.local/share/pnpm" "$U/gp" "$U/.local/share/uv"
 set_config "mount.tool=~/.cargo" "hide=~/.cache/uv" "setting.tool_homes=rw"
 dry="$(run_l --dry-run 2>/dev/null)"
 check "T-40 setting.tool_homes=rw: a toolchain home is writable" has_args "--bind $U/.cargo $U/.cargo "
@@ -415,7 +440,37 @@ check "T-40 setting.tool_homes=rw: its token file stays masked" has_args "--ro-b
 set_config "mount.tool=~/.cargo" "setting.tool_homes=rw" "setting.security_policy=strict"
 check "T-40 setting.tool_homes=rw holds under strict too" has_args "--bind $U/.cargo $U/.cargo "
 set_config "setting.tool_homes=yes"
-assert_eq "$(rc_l --check)" 2 "T-40 setting.tool_homes takes ro or rw only"
+assert_eq "$(rc_l --check)" 2 "T-40 setting.tool_homes takes ro, cache or rw only"
+# config.ro / config.rw: one directory of ~/.config by name.
+mkdir -p "$U/.config/composer/vendor/bin" "$U/.config/yamllint" "$U/.config/gh" "$U/.config/git"
+echo '{"github-oauth":{}}' >"$U/.config/composer/auth.json"
+set_config "config.ro=composer" "config.rw=yamllint"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "L5 config.ro shows a directory of ~/.config read-only" \
+    has_args "--ro-bind $U/.config/composer $U/.config/composer "
+check "L5 ...with its token file masked" has_args "--ro-bind $MASK $U/.config/composer/auth.json"
+check "L5 config.rw makes one writable" has_args "--bind $U/.config/yamllint $U/.config/yamllint "
+check "L5 ~/.config itself stays hidden" lacks_text "--ro-bind $U/.config $U/.config " "$dry"
+check "L5 --check counts them" has_text "config-ro=1 config-rw=1" "$(out_l --check)"
+for cfg in "config.ro=gh" "config.ro=claude-guard" "config.ro=autostart" "config.rw=git" "config.rw=composer" \
+    "config.ro=../.ssh" "config.ro=composer/vendor" "config.ro=.hidden" "config.ro="; do
+    set_config "$cfg"
+    assert_eq "$(rc_l --check)" 2 "L5 '$cfg' is refused"
+done
+mkdir -p "$U/.config/phptools/bin"
+set_config "setting.path=~/.config/phptools/bin:/usr/bin:/bin" "config.ro=phptools"
+assert_eq "$(rc_l --check)" 0 "L5 a ~/.config directory with a PATH directory can be read-only"
+set_config "setting.path=~/.config/phptools/bin:/usr/bin:/bin" "config.rw=phptools"
+assert_eq "$(rc_l --check)" 2 "L5 ...never writable"
+rm -rf "$U/.config/phptools"
+ln -s "$U/.ssh" "$U/.config/sshlink"
+set_config "config.ro=sshlink"
+assert_eq "$(rc_l --check)" 2 "L5 a link in ~/.config is refused"
+set_config "config.ro=nothere"
+assert_eq "$(rc_l --check)" 0 "L5 a missing ~/.config directory is skipped"
+check "L5 ...with a warning" has_text "does not exist: not mounted" "$(out_l --check)"
+rm -rf "$U/.config/composer" "$U/.config/yamllint" "$U/.config/gh" "$U/.config/git" "$U/.config/sshlink"
+set_config ""
 set_config "mount.tool=~/.cargo" "hide=~/.cache/uv"
 out="$(out_l --check)"
 # Plus the ones auto.conf detected on this machine (a bun or cargo on PATH
@@ -734,7 +789,8 @@ hint() { env HOME="$U" bash -c 'source "$1"; mount_hint "$2"' _ "$LAUNCHER" "$1"
 assert_eq "$(hint "$U/.cargo/bin/cargo")" "mount.tool=~/.cargo" "T-40 hint: a toolchain home"
 assert_eq "$(hint "$U/.local/share/pnpm/pnpm")" "mount.ro=~/.local/share/pnpm" "T-40 hint: a data directory read-only"
 assert_eq "$(hint "$U/.local/bin/ruff")" "mount.ro=~/.local/bin" "T-40 hint: ~/.local/bin only read-only"
-check "T-40 hint: nothing under ~/.config is proposed" has_text "cannot be mounted" "$(hint "$U/.config/tool/bin/x")"
+assert_eq "$(hint "$U/.config/tool/bin/x")" "config.ro=tool" "L5 hint: a directory of ~/.config by name, read-only"
+check "L5 hint: never one that holds credentials" has_text "is never shown" "$(hint "$U/.config/gh/bin/x")"
 check "T-40 hint: nothing under ~/.claude is proposed" has_text "agent.rw=" "$(hint "$U/.claude/local/claude")"
 assert_eq "$(hint /opt/tool/bin/x)" "mount.ro=/opt/tool/bin" "T-40 hint: a directory outside the home"
 # What the user names but does not exist is reported, not silently dropped.
@@ -1204,7 +1260,13 @@ if [ "${CLAUDE_GUARD_TEST_SANDBOX:-}" = 1 ] && [ "$NO_BWRAP" = false ]; then
     assert_eq "$(session_dirs)" "" "T-40 sandbox: the session cache is deleted, read-only directories included"
     set_config ""
     set_config "mount.tool=~/.cargo"
-    check_not "T-40 sandbox: a toolchain home is read-only by default" inside 'echo x >~/.cargo/registry/probe'
+    check_not "T-40 sandbox: a toolchain home is read-only by default" inside 'echo x >~/.cargo/probe'
+    check "L5 sandbox: ...but its registry follows the cache (persist)" inside 'echo x >~/.cargo/registry/probe'
+    check "L5 sandbox: ...and is kept" test -f "$U/.cargo/registry/probe"
+    check_not "L5 sandbox: its bin/ is not writable" inside 'echo x >~/.cargo/bin/probe'
+    rm -f "$U/.cargo/registry/probe"
+    set_config "mount.tool=~/.cargo" "setting.tool_homes=ro"
+    check_not "L5 sandbox: setting.tool_homes=ro: the registry is read-only" inside 'echo x >~/.cargo/registry/probe'
     check "T-40 sandbox: ...and readable" inside 'test -d ~/.cargo/registry'
     check_not "T-40 sandbox: its token file is masked" inside 'grep -q token ~/.cargo/credentials.toml'
     set_config "mount.tool=~/.cargo" "setting.tool_homes=rw"

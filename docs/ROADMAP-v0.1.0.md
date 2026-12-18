@@ -208,35 +208,38 @@ the reason, or moved to DIVERT).
 
 ## L5 — Configuration and toolchains (reference image)
 
-- [ ] 35. `config.ro`/`config.rw` with `CONFIG_NEVER`/`CONFIG_RW_NEVER` and
+- [x] 35. `config.ro`/`config.rw` with `CONFIG_NEVER`/`CONFIG_RW_NEVER` and
   detection (`config.ro=composer` when its `vendor/bin` is on PATH).
-- [ ] 36. `setting.tool_homes=ro|cache|rw`, default `cache`: `bin/` and the
+- [x] 36. `setting.tool_homes=ro|cache|rw`, default `cache`: `bin/` and the
   start-up files stay read-only; the download dirs (Cargo `registry/` and
   `git/`, Go `pkg/mod`, the pnpm store, bun `install/cache`) follow
   `setting.cache`: writable and kept under `persist` (balanced, none),
   empty and thrown away under `session` (strict). uv's interpreters and
   tools stay read-only. `[CORE]`, also for Pi.
-- [ ] 37. Ask the tool, not only the variables: `go env GOPATH` (covers
+- [x] 37. Ask the tool, not only the variables: `go env GOPATH` (covers
   `~/.golang`), `pnpm root -g` and `PNPM_HOME` even when off PATH, pip
   `--user` `site-packages` (read-only).
-- [ ] 38. Fix the stale "read-write" comment of `detect_auto_conf`.
-- [ ] 39. `doctor` warns when a read-only tool home will stop a download
+- [x] 38. Fix the stale "read-write" comment of `detect_auto_conf`.
+- [x] 39. `doctor` warns when a read-only tool home will stop a download
   (dependencies not in the cache, `GOTOOLCHAIN` asking for another Go).
-- [ ] 40. `doctor_languages`/`doctor_tools` for the reference image: PHP
+- [x] 40. `doctor_languages`/`doctor_tools` for the reference image: PHP
   (php, composer, intelephense), Solidity (solc), CMake (cmake-format,
   cmake-lint), Docker (hadolint, docker-langserver), Markdown
   (markdownlint-cli2, marksman), YAML (yamllint, yaml-language-server),
   Python (ruff, ty, pylint, pytest, debugpy), Go (gopls, golangci-lint),
   Rust (rust-analyzer), shell (shellcheck, shfmt, bash-language-server),
   JS/CSS (prettier, stylelint, typescript-language-server).
-- [ ] 41. `doctor_mcp`: check the command and index of home MCP servers
+- [x] 41. `doctor_mcp`: check the command and index of home MCP servers
   (qmd).
-- [ ] 42. Fixture `tests/fixtures/toolbox-fedora45/`: a fake home with the
+- [x] 42. Fixture `tests/fixtures/toolbox-fedora45/`: a fake home with the
   image's layout (uv tools linked from `~/.local/bin`, `marksman`, pnpm
   global, `~/.cargo`, `~/.golang` with `shfmt`, `~/.bun`, pip `--user`,
   composer); `auto.conf` and the mounts checked with `--dry-run`, no real
   sandbox.
-- [ ] 43. Hook suites under node 24 (`/usr/bin/node`) and node 22.
+- [x] 43. Hook suites under node 24 (`/usr/bin/node`) and node 22.
+
+⟳ **Reinstall 3** (launcher and `install.sh user` only, no hook change: the
+L5 mounts and diagnostics take effect; one reinstall covers 2 and 3).
 
 ## L6 — Features with a pending decision
 

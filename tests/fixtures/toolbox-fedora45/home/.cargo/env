@@ -1,0 +1,6 @@
+#!/bin/sh
+# What rustup's installer writes: sourced by the shell at start-up.
+case ":${PATH}:" in
+*:"$HOME/.cargo/bin":*) ;;
+*) export PATH="$HOME/.cargo/bin:$PATH" ;;
+esac

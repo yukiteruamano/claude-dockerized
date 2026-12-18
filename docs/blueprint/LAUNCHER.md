@@ -92,7 +92,7 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
   - `key=value` format, split at the first `=`, blanks trimmed, trailing `\r` removed.
   - Scalar values validated (`bool_setting`, `policy_value`).
   - An unknown key is `die 2`.
-  - Lists accumulate: `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `agent.rw`, `agent.tmp`, `hide`.
+  - Lists accumulate: `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `config.ro`, `config.rw`, `agent.rw`, `agent.tmp`, `hide` (`CONFIG_LIST_KEYS`).
   - `clean_path_setting` (`:433-445`) drops empty elements (they would mean `.`, the project, on `PATH`) and requires absolute or `~/` entries.
 - **Why:** `auto.conf` is regenerated and `config` belongs to the user. An empty `PATH` element would make the launcher or the session run binaries planted in the project.
 
@@ -108,9 +108,10 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 | `setting.path` | `~/.local/bin:/usr/local/bin:/usr/bin:/bin` | absolute or `~/` | `SANDBOX_PATH` |
 | `setting.autodetect` | `true` | bool | `AUTODETECT` |
 | `setting.dotenv` | `mask` | `mask\|env\|visible` | `DOTENV` |
-| `setting.tool_homes` | `ro` | `ro\|rw` | `TOOL_HOMES_MODE` |
+| `setting.tool_homes` | `cache` | `ro\|cache\|rw` | `TOOL_HOMES_MODE` |
 | `setting.cache` | (by policy) | `session\|persist` | `CACHE_MODE` |
 | `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `hide` | — | repeatable | |
+| `config.ro`, `config.rw` | — | names of `~/.config` directories, repeatable | `CONFIG_RO`/`CONFIG_RW` |
 | `agent.rw` / `agent.tmp` | — | `~/.claude` entries / `plugins` only | **[AGENT]** |
 
 ## 5. Install floors — `load_system_floors` (`:528-555`), `apply_system_floors` (`:561-580`), `resolve_cache_mode` (`:585-589`) — `[CORE]` / `[PARITY-CHECK]`

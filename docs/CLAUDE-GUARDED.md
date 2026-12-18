@@ -25,7 +25,7 @@ Log in with a plain `claude` once before the first sandboxed session.
 | Guard integrity | Before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by the root step (`install-system.sh`), hook self-test (exit 5 on any failure) |
 | End-to-end check | Inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it; a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
 | Clean environment | Rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows. Handed to bubblewrap on a descriptor: no value is on a command line. `TMPDIR` is `/tmp/claude` |
-| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, `/var/mnt`, the host's journal and core dumps. Writable: the project, `/tmp`, `~/.npm` and `~/.cache` (see `setting.cache`), the toolchain homes only with `setting.tool_homes=rw`, and Claude Code's runtime state. `hide=` hides a directory or masks a file |
+| Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, `/var/mnt`, the host's journal and core dumps. Writable: the project, `/tmp`, `~/.npm` and `~/.cache` (see `setting.cache`), the download directories of the toolchain homes (`setting.tool_homes=cache`, the default; the whole home with `rw`), the `config.rw` directories, and Claude Code's runtime state. `hide=` hides a directory or masks a file |
 | Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only; `settings.json` read-only under strict; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session); changes to the keys of `settings.json` that run commands or grant permissions (`apiKeyHelper`, `statusLine`, `env`, `permissions`, `hooks`, plugins, MCP approvals) are reported too |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; a post-session check of hooks and risky config |
 | Reports after a closed terminal | Closing the terminal (or a `kill`) ends the session, not the reports: they are kept in `~/.cache/claude-guard/` and shown by the next start |
@@ -50,7 +50,12 @@ Log in with a plain `claude` once before the first sandboxed session.
   - The PATH directories under the home (read-only) and the tool roots
     their links point into.
   - The toolchain homes (`mount.tool`: Cargo's, rustup's, Go's, Bun's, uv's,
-    the pnpm store).
+    the pnpm store). Go is asked (`go env GOPATH`, so a `GOPATH` set with
+    `go env -w` counts; `~/.config/go` stays hidden, so `auto.conf` says to
+    put `GOPATH` in the env file), as pnpm is for its global packages
+    (`pnpm root -g`) and Python for pip's `--user` site-packages (both
+    read-only).
+  - `config.ro=composer` when composer's global `vendor/bin` is on `PATH`.
   - The version managers that exist (pyenv, nvm, volta, mise, asdf, sdkman:
     read-only) and pipenv's virtualenvs (read-write).
   - The variables `~/.claude.json` references and the exported
@@ -70,11 +75,12 @@ Log in with a plain `claude` once before the first sandboxed session.
 | `setting.env_file` | path | default `~/.config/claude-guard/env` |
 | `setting.path` | `PATH` | absolute or `~/` entries only |
 | `setting.dotenv` | `mask\|env\|visible` | `mask` (default): read as empty; `env`: also hand `.env`'s `KEY=VALUE` lines to the session, except the names that control the runtime or say where Claude Code connects; `visible`: leave the files to the hooks |
-| `setting.tool_homes` | `ro\|rw` | toolchain homes read-only (default) or writable, with their `bin/`, start-up files and config read-only and token files masked |
+| `setting.tool_homes` | `cache\|ro\|rw` | toolchain homes read-only; with `cache` (default) their download directories (Cargo's `registry/` and `git/`, Go's `pkg/mod`, Bun's `install/cache`, the pnpm store) follow `setting.cache`; `ro` keeps those read-only too; `rw` makes the home writable but for its `bin/`, start-up files and config. Token files are always masked |
 | `setting.cache` | `session\|persist` | `~/.cache` and `~/.npm` empty and deleted after each session, or the toolbox's (default `session` under strict, `persist` otherwise) |
 | `setting.autodetect` | `true\|false` | read `auto.conf` |
 | `env.pass` | NAME | pass a variable of the starting shell (repeatable) |
 | `mount.ro`, `mount.rw`, `mount.tool` | path | extra mounts (repeatable); protected places are refused |
+| `config.ro`, `config.rw` | name | one directory of `~/.config` (repeatable), token files masked; never one holding logins or run at login, never writable for git, shells, editors or package managers |
 | `agent.rw` | entry | a `~/.claude` entry the session may write |
 | `agent.tmp` | `plugins` | writable in the session, discarded afterwards |
 | `hide` | path | a directory (tmpfs) or a file (masked) |
@@ -84,8 +90,9 @@ Log in with a plain `claude` once before the first sandboxed session.
 env.pass=GITHUB_TOKEN          # from the starting shell, by name
 setting.security_policy=strict # stricter than the installed mode
 mount.ro=~/.local/share/uv
-mount.tool=~/go                # toolchain home: read-only
-setting.tool_homes=rw          # ...or writable (downloads), its bin/ read-only
+mount.tool=~/go                # toolchain home: read-only, pkg/mod follows the cache
+setting.tool_homes=rw          # ...or writable, its bin/ read-only
+config.ro=composer             # ~/.config/composer, auth.json masked
 setting.cache=session          # ~/.cache, ~/.npm: empty, deleted after the session
 hide=~/.cache/private
 
@@ -140,15 +147,23 @@ will find of the tools the project uses, read from the files it holds
 `foundry.toml`, `Dockerfile`, …).
 
 It checks the compiler or interpreter, the package manager, the language
-server, and linters and formatters. For each tool that is on your `PATH`
-but hidden it prints the config line that shows it (`mount.tool=~/.cargo`,
-`mount.ro=~/.local/share/uv`).
+server, and linters and formatters (PHP, Go, Rust, Python, JS/CSS, shell,
+Solidity, CMake, Docker, YAML, Markdown, …). For each tool that is on your
+`PATH` but hidden it prints the config line that shows it
+(`mount.tool=~/.cargo`, `mount.ro=~/.local/share/uv`, `config.ro=composer`).
+A pnpm or npm shim counts only when the package it runs is visible too.
 
 It also reports:
 
+- where the dependencies the project downloads end up (kept, thrown away
+  with the session, or impossible: a read-only toolchain home), a
+  `go.mod` asking for a newer Go than the sandbox's (refused under
+  `GOTOOLCHAIN=local`, Fedora's default) and a pinned Rust toolchain that
+  is not installed;
 - a virtualenv whose interpreter lies outside the mounts;
 - an MCP server (`.mcp.json`, `~/.claude.json`) whose command or
-  `${VARIABLES}` the session will not have;
+  `${VARIABLES}` the session will not have, and the index of one that
+  keeps it in the home (qmd's `~/.cache/qmd`);
 - the dotenv files that are masked.
 
 It never fails the check and never mounts anything by itself.

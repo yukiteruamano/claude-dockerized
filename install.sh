@@ -560,6 +560,21 @@ tool_home_ok() (
     dir="$(canonical "$1")"
     ! protected_source "$dir" && ! persistence_fixed "$dir" dir
 )
+# A directory of ~/.config the launcher shows read-only (config.ro=NAME).
+config_ro_ok() (
+    # shellcheck source=bin/claude-guarded
+    source "$LAUNCHER_SRC"
+    [ ! -L "$HOME_REAL/.config/$1" ] && ! config_name_refused "$1" ro >/dev/null
+)
+# Usage: ask_tool <timeout> <program> <args...>: what the program prints
+# (first line), run from the home so a project's configuration does not
+# steer it; nothing when it is not installed or fails.
+ask_tool() {
+    local secs="$1"
+    shift
+    command -v "$1" >/dev/null 2>&1 || return 0
+    (cd "$HOME_REAL" && timeout "$secs" "$@" 2>/dev/null </dev/null | head -n 1) || true
+}
 under_home() { [[ "$1" == "$HOME_REAL/"* ]]; }
 # shellcheck disable=SC2088 # a literal ~ for the config file
 tilde() { if under_home "$1"; then printf '~/%s' "${1#"$HOME_REAL"/}"; else printf '%s' "$1"; fi; }
@@ -582,18 +597,25 @@ install_root() {
 # auto.conf on stdout: settings derived from this shell and ~/.claude.json.
 detect_auto_conf() {
     local d real link target root name joined entry kept=""
-    local -a entries=() path_out=() ro=() names=() skipped=() ro_entries=() tools=()
+    local -a entries=() path_out=() ro=() names=() skipped=() ro_entries=() tools=() cfg_ro=()
     local -A seen_ro=() seen_path=() seen_name=()
     # The launcher's default mounts are not repeated.
     seen_ro["$HOME_REAL/.local/bin"]=1
     seen_ro["$HOME_REAL/.local/share/claude"]=1
 
-    # Toolchain homes, as this shell names them: Cargo's, Go's and Bun's (one
+    # Toolchain homes, as the tools name them: Cargo's, Go's and Bun's (one
     # that exists, or whose tool is installed and will make it), and pnpm's
-    # store. Read-write in the sandbox, so downloads and build caches stay in
-    # the toolbox. A directory that looks like nothing a toolchain made (a
-    # GOPATH pointed at ~/Documents) is left out.
-    local spec tool gopath="${GOPATH:-}"
+    # store. Read-only in the sandbox, but with setting.tool_homes=cache (the
+    # default) what the tool downloads into follows setting.cache. A
+    # directory that looks like nothing a toolchain made (a GOPATH pointed at
+    # ~/Documents) is left out. Go is asked (`go env GOPATH` also reads go's
+    # own env file: GOPATH=~/.golang set with `go env -w`), the variables
+    # otherwise.
+    local spec tool gopath="${GOPATH:-}" gopath_asked=""
+    if [ -z "$gopath" ]; then
+        gopath="$(ask_tool 10 go env GOPATH)"
+        gopath_asked="${gopath%%:*}"
+    fi
     gopath="${gopath%%:*}"
     # rustup's toolchains (rust-analyzer and clippy are components there, and a
     # rust-toolchain.toml makes cargo download one) and uv's interpreters and
@@ -651,6 +673,30 @@ detect_auto_conf() {
         fi
         [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
     done
+    # Packages a PATH program loads from elsewhere in the home: pnpm's global
+    # packages (its bin/ holds shell shims into them, not links, so the PATH
+    # scan below cannot follow them; PNPM_HOME is used even when its bin is
+    # off PATH) and pip's --user site-packages (the scripts pip puts in
+    # ~/.local/bin import from there). Read-only.
+    local -a extra=()
+    d="$(ask_tool 10 pnpm root -g)"
+    while [[ "${d##*/}" == node_modules || "${d##*/}" =~ ^v[0-9]+$ ]]; do d="${d%/*}"; done
+    [ -n "$d" ] && extra+=("$d")
+    [ -n "${PNPM_HOME:-}" ] && [ -d "$PNPM_HOME/global" ] && extra+=("$PNPM_HOME/global")
+    d="$(ask_tool 10 python3 -I -m site --user-site)"
+    [ -n "$d" ] && extra+=("$d")
+    for d in "${extra[@]}"; do
+        [[ "$d" == /* ]] || continue
+        d="$(realpath -m "$d")"
+        under_home "$d" && [ -d "$d" ] || continue
+        in_tool_home "$d" && continue
+        if is_protected "$d"; then
+            skipped+=("$(tilde "$d") (protected location)")
+            continue
+        fi
+        [ -z "${seen_ro[$d]:-}" ] && ro+=("$d") && seen_ro[$d]=1
+    done
+
     # pipenv keeps every project's virtualenv in one directory of the home:
     # read-write, so `pipenv install` works in the session.
     local -a rw=()
@@ -669,6 +715,19 @@ detect_auto_conf() {
         [ -n "${seen_path[$real]:-}" ] && continue
         seen_path[$real]=1
         if under_home "$real"; then
+            # A tool installed in ~/.config (composer's global vendor/bin):
+            # that directory of ~/.config, read-only, when the launcher shows it.
+            if [[ "$real" == "$HOME_REAL/.config/"*/* ]]; then
+                name="${real#"$HOME_REAL"/.config/}"
+                name="${name%%/*}"
+                if config_ro_ok "$name"; then
+                    path_out+=("$(tilde "$real")")
+                    [ -z "${seen_name["config:$name"]:-}" ] && cfg_ro+=("$name") && seen_name["config:$name"]=1
+                else
+                    skipped+=("$(tilde "$real") (~/.config/$name is never shown)")
+                fi
+                continue
+            fi
             if is_protected "$real"; then
                 skipped+=("$(tilde "$real") (protected location)")
                 continue
@@ -761,10 +820,23 @@ detect_auto_conf() {
             printf 'mount.ro=%s\n' "$(tilde "$d")"
         done < <(printf '%s\0' "${ro[@]}" | LC_ALL=C sort -z -u)
     fi
-    printf '\n# Toolchain homes: read-only (setting.tool_homes=rw in config makes them\n'
-    printf '# writable for downloads and build caches; their program directories stay\n'
-    printf '# read-only). Install tools there yourself, outside the session.\n'
+    if [ "${#cfg_ro[@]}" -gt 0 ]; then
+        printf '\n# Directories of ~/.config a PATH directory is in: read-only.\n'
+        for name in "${cfg_ro[@]}"; do printf 'config.ro=%s\n' "$name"; done
+    fi
+    printf '\n# Toolchain homes: read-only; what the tool downloads into (crates, Go\n'
+    printf '# modules, the pnpm store) follows setting.cache (setting.tool_homes in\n'
+    printf '# config: cache, the default; ro; or rw, writable but for their program\n'
+    printf '# directories). Install tools there yourself, outside the session.\n'
     for d in "${tools[@]}"; do printf 'mount.tool=%s\n' "$(tilde "$d")"; done
+    # go's own env file (~/.config/go/env) is hidden in the sandbox (it can
+    # hold a GOPROXY with a password): a GOPATH set there only reaches the
+    # session through the environment.
+    if [ -n "$gopath_asked" ] && [ "$gopath_asked" != "$HOME_REAL/go" ] &&
+        [[ " ${tools[*]} " == *" $(realpath -m "$gopath_asked") "* ]]; then
+        printf '# GOPATH is set in go'\''s own env file, hidden in the sandbox: add\n'
+        printf '# GOPATH=%s to the env file (or export it) so go finds it there.\n' "$gopath_asked"
+    fi
     if [ "${#rw[@]}" -gt 0 ]; then
         printf '\n# Virtualenvs kept in the home (pipenv): read-write.\n'
         for d in "${rw[@]}"; do printf 'mount.rw=%s\n' "$(tilde "$d")"; done

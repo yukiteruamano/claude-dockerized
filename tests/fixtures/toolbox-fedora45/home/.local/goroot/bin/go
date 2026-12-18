@@ -1,0 +1,12 @@
+#!/bin/sh
+# A Go stub: answers what install.sh asks (`go env GOPATH`), like a Go whose
+# GOPATH was set with `go env -w GOPATH=$HOME/.golang`.
+if [ "$1" = env ] && [ "$2" = GOPATH ]; then
+    echo "$HOME/.golang"
+    exit 0
+fi
+if [ "$1" = version ]; then
+    echo "go version go1.27.5 linux/amd64"
+    exit 0
+fi
+exit 2

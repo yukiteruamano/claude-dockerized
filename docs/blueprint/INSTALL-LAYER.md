@@ -120,7 +120,9 @@ stages and self-tests the guard, and the privilege tool (`sudo`, else
 
   | Detection | Key written | Detail |
   |---|---|---|
-  | Toolchain homes: `cargo`, `go`, `bun`, the `pnpm` store, `rustup`, `uv` (`:609-632`) | `mount.tool=` | Must be under `HOME_REAL`, look like its home (`bin`, `pkg`, `registry`…), and pass `tool_home_ok` |
+  | Toolchain homes: `cargo`, `go`, `bun`, the `pnpm` store, `rustup`, `uv` | `mount.tool=` | Must be under `HOME_REAL`, look like its home (`bin`, `pkg`, `registry`…), and pass `tool_home_ok`. Without `GOPATH` exported, Go is asked (`ask_tool`: `go env GOPATH`, run from the home under `timeout`), and `auto.conf` says to put that `GOPATH` in the env file (`~/.config/go` is hidden) |
+  | Packages a PATH program loads (L5) | `mount.ro=` | `pnpm root -g` and `$PNPM_HOME/global` (shims are scripts, not links), `python3 -I -m site --user-site` |
+  | A PATH directory inside `~/.config/NAME` (composer's `vendor/bin`) | `config.ro=NAME` | When `config_ro_ok` (not a link, not `CONFIG_NEVER`); kept on `setting.path` |
   | Version managers: pyenv, nvm, volta, mise, asdf, sdkman (`:647-660`) | `mount.ro=` | Only if its marker subdirectory exists (`versions`, `installs`…) |
   | pipenv virtualenvs (`:663-667`) | `mount.rw=` | `${WORKON_HOME:-$XDG_DATA_HOME/virtualenvs}` |
   | `PATH` (`:672-715`) | `setting.path=`, `mount.ro=` | Entries under the real home are skipped ("host home, hidden"); `/tmp`, `/run`, etc. are dropped; `/usr/bin:/bin` always appended |
