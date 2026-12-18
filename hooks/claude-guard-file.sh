@@ -1,6 +1,6 @@
 #!/bin/bash -p
 # claude-guard-file.sh - Claude Code PreToolUse hook
-# (matcher: Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep|LSP|Artifact|mcp__.*).
+# (matcher: Read|Edit|MultiEdit|Write|NotebookEdit|Glob|Grep|LSP|Artifact|WebFetch|mcp__.*).
 #
 # The file tools are judged by what they read and write. Every other tool
 # routed here (LSP, Artifact, MCP tools) is judged by the local paths in its
@@ -22,7 +22,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=19
+# CLAUDE_GUARD_VERSION=20
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -47,9 +47,9 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
     PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONSAFEPATH PYTHONUSERBASE
 
 # Verdicts and the audit log (see guard-log.sh): the message names the rule,
-# this hook's version and the line that refused (`file-v14:L412`).
+# this hook's version and the line that refused (`file-v20:L412`).
 GUARD_HOOK="file"
-GUARD_VERSION=18
+GUARD_VERSION=20
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2

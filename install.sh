@@ -172,8 +172,8 @@ parse_args() {
 # Is DIR a guard directory written by this installer?
 ours() { [ -n "$1" ] && [ -f "$1/$MARKER" ] && [ ! -L "$1" ]; }
 
-# The user the guard protects: the one who invoked the privilege tool, else us.
-# The user the guard protects: the one who ran sudo, pkexec or doas (run as
+# The user the guard protects: us. Only a run as root (a root `--staging` run;
+# `install` refuses root) asks who ran sudo, pkexec or doas (run as
 # root without any of them, e.g. su -c, only --home and $HOME count).
 target_user() {
     local name=""
@@ -927,7 +927,7 @@ do_user() {
     fi
 
     if [ ! -x "$launcher" ]; then
-        print_error "No claude-guarded in $HOOK_DIR: install the guard first (as root: $0 install)"
+        print_error "No claude-guarded in $HOOK_DIR: install the guard first ($0 install, as yourself)"
         exit 1
     fi
     LAUNCHER_SRC="$launcher"

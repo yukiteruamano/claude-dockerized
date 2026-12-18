@@ -6,17 +6,17 @@
 
 | Item | Value |
 |---|---|
-| Branch / commit analysed | `solo-guard` @ `2a72ae3` (feat(claude-guarded): setting.cache) |
-| Bash hook | `hooks/claude-guard-bash.sh`, `CLAUDE_GUARD_VERSION=24` (L19) |
-| File hook | `hooks/claude-guard-file.sh`, `CLAUDE_GUARD_VERSION=18` (L25) |
+| Branch / state analysed | `solo-guard` after L7 (`43e78d0`) and the documentation audit that followed it (first analysed at `2a72ae3`) |
+| Bash hook | `hooks/claude-guard-bash.sh`, `CLAUDE_GUARD_VERSION=25` (L19) |
+| File hook | `hooks/claude-guard-file.sh`, `CLAUDE_GUARD_VERSION=20` (L25) |
 | Policy data | `policies/VERSION` = `3` (vendored opencode-policy 0.1.4 + local `allow-patterns.json`) |
-| Launcher | `bin/claude-guarded`, 2658 lines, 95 functions |
+| Launcher | `bin/claude-guarded`, ~3300 lines, ~120 functions |
 | Sibling compared | `pi-dockerized` `solo-guard` @ `215c4eb` ("guard 22, read-only toolchain homes, session caches, autoinstall.sh"); first compared at `c6e3165` (guard 21) |
-| Date of the analysis | 2026-12-17 (sibling re-checked the same day) |
+| Date of the analysis | 2026-12-17, refreshed 2026-12-18 (sibling re-checked on 2026-12-17) |
 
-Line numbers are those of the commit above (`file:Lnnn`). If the code moves,
-search for the function name. What the code does not let us assert is marked
-**`[Not implemented / To be verified]`**.
+Line numbers are those of the state above (`file:Lnnn`) and drift as the
+code changes: search for the function name. What the code does not let us
+assert is marked **`[Not implemented / To be verified]`**.
 
 User-facing documentation lives elsewhere: [README.md](../README.md),
 [docs/INSTALL.md](INSTALL.md), [docs/POLICY.md](POLICY.md),
@@ -35,7 +35,7 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 | [blueprint/HOOKS.md](blueprint/HOOKS.md) | The hook layer (bash, file, log, evaluator, audit reader) and tests/CI |
 | [blueprint/PARITY.md](blueprint/PARITY.md) | `[CORE]` / `[AGENT-SPECIFIC]` / `[PARITY-CHECK]` classification against `pi-guarded`, drift in both directions, Toolbx vs bare host |
 | [blueprint/PI-HANDOFF.md](blueprint/PI-HANDOFF.md) | What pi-dockerized lacks, for its agent after the tag, and the questions it answers back |
-| [blueprint/RISKS.md](blueprint/RISKS.md) | Blind spots and risks R-1…R-31, how this was verified, what is pending |
+| [blueprint/RISKS.md](blueprint/RISKS.md) | Blind spots and risks R-1…R-32, how this was verified, what is pending |
 | [../DIVERT.md](../DIVERT.md) | Intended divergences from pi-dockerized (D-1 install modes, …) |
 | [ROADMAP-v0.1.0.md](ROADMAP-v0.1.0.md) | The steps to the `v0.1.0` release |
 
@@ -87,26 +87,27 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 
 | File | Responsibility (one line) | Class |
 |---|---|---|
-| `install.sh` (~920) | Run as the user: `install` renders and self-tests a stage, then calls `sudo install-system.sh`; `check`, `uninstall`, `user` (link, `~/.config/claude-guard`, `auto.conf`) and `--print-auto-conf` | CORE + AGENT |
-| `install-system.sh` (~330) | The root step alone (R-27): copies the stage's closed list with the stage owner's privileges, checks the config files, writes the manifests, swaps the guard dir in (`mv --exchange`); `uninstall` | CORE (Pi's `install-system.sh` model) |
-| `autoinstall.sh` (~470) | Guided front end: prerequisites, questions (the current install's choices as defaults), floor-change confirmation, `--dry-run`, then install + user + `--check`; `--diff` reports the config against `setting_defaults` and `auto.conf` against `--print-auto-conf` | CORE |
+| `install.sh` (~1020) | Run as the user: `install` renders and self-tests a stage, then calls `sudo install-system.sh`; `check`, `uninstall`, `user` (link, `~/.config/claude-guard`, `auto.conf`) and `--print-auto-conf` | CORE + AGENT |
+| `install-system.sh` (~370) | The root step alone (R-27): copies the stage's closed list with the stage owner's privileges, checks the config files, writes the manifests, swaps the guard dir in (`mv --exchange`); `uninstall` | CORE (Pi's `install-system.sh` model) |
+| `autoinstall.sh` (~500) | Guided front end: prerequisites, questions (the current install's choices, homes and guard dir as defaults), floor-change confirmation, `--dry-run`, then install + user + `--check`; `--diff` reports the config against `setting_defaults` and `auto.conf` against `--print-auto-conf` | CORE |
 | `scripts/refresh-policies.sh` + `policy-merge.mjs` | Three-way merge, by rule id, of the vendored rule sets with a newer `opencode-policy` release (base: `policies/.upstream-version`) | CORE |
-| `bin/claude-guarded` (2658) | Launcher: config layers, fail-closed preflight, `bwrap` construction, clean environment, e2e, diagnostics, post-session reports | CORE + AGENT |
+| `scripts/import-pi-corpus.mjs` | Builds the shared corpus (`tests/fixtures/shared-corpus.json`) from a pi-dockerized checkout, reading its JSON only | CORE |
+| `bin/claude-guarded` (~3300) | Launcher: config layers, fail-closed preflight, `bwrap` construction, clean environment, e2e, diagnostics, post-session reports | CORE + AGENT |
 | `bin/claude-guarded-e2e` (136) | Runs *inside* the sandbox: managed-policy wiring, allow/ask/deny canaries, hidden keys, ssh, `claude --version` | AGENT |
-| `hooks/claude-guard-bash.sh` (3229) | Bash `PreToolUse` hook: quote-aware analysis, vendored rules, text backstops, destructive catalog, git hardening, exfiltration (strict) | CORE (engine) + AGENT (Claude paths) |
-| `hooks/claude-guard-file.sh` (963) | `PreToolUse` hook for Read/Edit/Write/Glob/Grep/NotebookEdit/MultiEdit and the local paths of LSP/Artifact/WebFetch/`mcp__*`: secret reads, write confinement | CORE + AGENT |
+| `hooks/claude-guard-bash.sh` (~4000) | Bash `PreToolUse` hook: quote-aware analysis, vendored rules, text backstops, destructive catalog, git hardening, exfiltration (strict) | CORE (engine) + AGENT (Claude paths) |
+| `hooks/claude-guard-file.sh` (~1200) | `PreToolUse` hook for Read/Edit/Write/Glob/Grep/NotebookEdit/MultiEdit and the local paths of LSP/Artifact/WebFetch/`mcp__*`: secret reads, write confinement | CORE + AGENT |
 | `hooks/guard-log.sh` (148) | Helpers shared by both hooks: `ask` (JSON), `audit_log`, `audit_redact`, rotation | CORE |
-| `hooks/guard-eval.js` (331) | Evaluator for the vendored patterns (JS RegExp semantics, balanced exclusions, `review`/`upload` in strict) | CORE |
+| `hooks/guard-eval.js` (338) | Evaluator for the vendored patterns (JS RegExp semantics, balanced exclusions, `review`/`upload` in strict) | CORE |
 | `hooks/guard-audit.js` (219) | Audit-log reader (`claude-guarded --audit`) | CORE |
 | `policies/*.json`, `VERSION`, `README.md`, `LICENSE.opencode-policy` | Vendored patterns (`unsafe-tool-patterns.json` 255 rules, `prompt-injection-patterns.json` 27) + local `allow-patterns.json` (2 rules) | CORE |
 | `config/managed-settings.json` (113) | Template of Claude Code's managed policy: hooks with `onFailure: block`, deny rules, pinned env | AGENT |
 | `config/session-rules.md` (128) | Rules for the model, installed as `/etc/claude-code/CLAUDE.md` | AGENT (content mostly CORE) |
-| `lib/render-managed-settings.js` (82) | Renders the template per mode/flags | AGENT |
+| `lib/render-managed-settings.js` (89) | Renders the template per mode/flags | AGENT |
 | `lib/ui-lib.sh` (65) | `print_info/success/warning/error`, color only on a TTY | CORE |
-| `share/config.example` (216) | User config template (`~/.config/claude-guard/config`) | CORE + AGENT |
+| `share/config.example` (~235) | User config template (`~/.config/claude-guard/config`) | CORE + AGENT |
 | `tests/*.test.{mjs,sh}`, `tests/lib/*`, `tests/fixtures/*` | Regression suites, bypass, everyday and shared corpora, installer, launcher, threat matrix | CORE |
 | `.github/workflows/ci.yml` | Syntax, ShellCheck, suites, a real sandbox in CI, hooks without jq/python3 | CORE |
-| `docs/*.md`, `SECURITY.md`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md` | Documentation | — |
+| `docs/*.md`, `SECURITY.md`, `README.md`, `CONTRIBUTING.md`, `AGENTS.md`, `CLAUDE.md`, `DIVERT.md` | Documentation (`DIVERT.md`: the intended differences from pi-dockerized) | — |
 
 What gets installed, and where:
 

@@ -19,19 +19,27 @@ set -e # Exit on first error
 #   claude-guarded --dry-run [ARGS]     print the bwrap command, run nothing
 #   claude-guarded --policy MODE ...    strict | balanced | none for this run
 #                                       (never below the installed mode)
+#   claude-guarded --help-guarded       this help
 #
 # Fail closed: a guard that is not root-owned, differs from its manifest or
 # fails its self-test stops the launch (exit 5); a bad config exits 2.
 #
 # What the sandbox adds to the hooks (see SECURITY.md):
 #   clean environment      -> rebuilt from nothing: terminal/locale variables,
-#                             env.pass names and the env file only
+#                             the toolchain variables of the mounted homes,
+#                             env.pass names, the env file and (with
+#                             setting.dotenv=env) the project's dotenv values
 #   private filesystem     -> tmpfs over the host home, the toolbox home, all
-#                             of /run and /tmp; only the project, /tmp and
-#                             Claude Code's runtime state are writable
+#                             of /run and /tmp; writable: the project, /tmp,
+#                             Claude Code's runtime state, ~/.cache and ~/.npm
+#                             (persist), mount.rw and config.rw entries, the
+#                             toolchain download dirs (setting.tool_homes)
+#                             and the audit log
 #   Claude Code state      -> ~/.claude is a tmpfs with each entry bound on
-#                             top: settings, CLAUDE.md, skills, agents,
-#                             commands, hooks and plugins stay read-only
+#                             top: CLAUDE.md, skills, agents, commands and
+#                             hooks stay read-only, settings.json is writable
+#                             except under strict, plugins/ is a throwaway
+#                             overlay (agent.tmp), agent.rw names more
 #   read-only Git metadata -> .git/.gitmodules (nested too) as read-only binds
 #   no dotenv files        -> the project's .env files read as empty
 #                             (setting.dotenv); secrets come through the
@@ -43,6 +51,20 @@ set -e # Exit on first error
 
 E_CONFIG=2
 E_GUARD=5
+
+# Run (not sourced): the launcher's own programs (bwrap, timeout, node, git,
+# find…) come from the system directories, never from the caller's PATH, which
+# a project .envrc can lead with an absolute project directory (direnv's
+# PATH_add). The session's PATH is built from setting.path, not from this one;
+# the caller's stays in /proc/self/environ (read_caller_env). Only the test
+# seam below, never on for the installed launcher, keeps the caller's PATH
+# for its stubs.
+TRUSTED_PATH=/usr/bin:/bin
+CALLER_PATH="${PATH:-}"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    PATH="$TRUSTED_PATH"
+    export PATH
+fi
 
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 MANAGED_DIR=/etc/claude-code
@@ -72,6 +94,7 @@ if [ "${CLAUDE_GUARD_TEST:-}" = 1 ] && [ -n "${CLAUDE_GUARD_TEST_ROOT:-}" ] && [
     GUARD_DIR=$(recorded_guard_dir "$MANAGED_DIR")
     LOCK_UID=$(id -u)
     TEST_MODE=true
+    PATH="$CALLER_PATH"
 fi
 
 CLAUDE_DIR="$HOME/.claude"
@@ -724,14 +747,14 @@ env_key_forbidden() {
     case "$1" in
     LD_* | NODE_OPTIONS | NODE_PATH | NODE_REPL_EXTERNAL_MODULE | BUN_* | BASH_ENV | ENV | \
         PROMPT_COMMAND | PATH | HOME | USER | LOGNAME | SHELL | \
-        PYTHONPATH | PYTHONSTARTUP | PERL5OPT | PERL5LIB | RUBYOPT | \
+        PYTHONPATH | PYTHONSTARTUP | PERL5* | RUBYOPT | \
         CLAUDE_CONFIG_DIR | CLAUDE_GUARD* | CLAUDE_PROJECT_DIR | CLAUDE_ENV_FILE | \
         CLAUDE_CODE_SHELL | CLAUDE_CODE_SHELL_PREFIX | CLAUDE_CODE_TMPDIR | CLAUDE_CODE_GIT_BASH_PATH | \
         DISABLE_AUTOUPDATER | npm_config_* | NPM_CONFIG_* | \
-        GIT_CONFIG* | GIT_SSH | GIT_SSH_COMMAND | GIT_ASKPASS | SSH_ASKPASS | \
+        GIT_CONFIG* | GIT_SSH* | *ASKPASS | \
         GIT_EXEC_PATH | GIT_TEMPLATE_DIR | GIT_DIR | GIT_WORK_TREE | GIT_COMMON_DIR | \
         GIT_EXTERNAL_DIFF | GIT_PAGER | GIT_EDITOR | GIT_SEQUENCE_EDITOR | GNUPGHOME | SSH_AUTH_SOCK | \
-        DBUS_* | XDG_RUNTIME_DIR | TMPDIR | \
+        DBUS_* | DISPLAY | WAYLAND_DISPLAY | WAYLAND_SOCKET | XAUTHORITY | XDG_RUNTIME_DIR | TMPDIR | \
         BASH* | SHELLOPTS | PS[0-9] | IFS | CDPATH | GLOBIGNORE | ZDOTDIR | INPUTRC)
         # The last line: what every shell of the session would obey
         # (SHELLOPTS=xtrace with a PS4 that substitutes a command runs it).
@@ -834,7 +857,11 @@ check_env_config() {
     [ -f "$ENV_FILE" ] || return 0
     [ "$(stat -L -c %u -- "$ENV_FILE")" = "$(id -u)" ] ||
         die "$E_CONFIG" "$ENV_FILE is not $(id -un)'s: its values would reach the session"
-    if [ "$(stat -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -c %a -- "$ENV_FILE")" != 400 ]; then
+    # Like the config files: another user who can write it chooses what the
+    # session's environment holds. Readable by others is only warned about.
+    config_path_safe "$ENV_FILE" ||
+        die "$E_CONFIG" "$ENV_FILE is writable by other users: its values would reach the session (chmod 600 it)"
+    if [ "$(stat -L -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -L -c %a -- "$ENV_FILE")" != 400 ]; then
         warn "$ENV_FILE is readable by other users (chmod 600 it)"
     fi
     while IFS= read -r v || [ -n "$v" ]; do
@@ -916,6 +943,10 @@ lock_check() {
     for p in "$GUARD_DIR" "$MANAGED_DIR/managed-settings.json" "$MANAGED_DIR/CLAUDE.md" \
         "$MANAGED_DIR/$STATE_NAME"; do
         [ -e "$p" ] || die "$E_GUARD" "$p is missing; reinstall the guard"
+    done
+    # The guard dir and the whole managed dir, the directories themselves
+    # included: Claude Code reads more than these three files there.
+    for p in "$GUARD_DIR" "$MANAGED_DIR"; do
         if [ "$TEST_MODE" = true ]; then
             bad=$(find "$p" ! -user "$LOCK_UID" -print -quit 2>/dev/null) || die "$E_GUARD" "cannot inspect $p"
         else
@@ -930,12 +961,15 @@ lock_check() {
     [ "$TEST_MODE" = true ] && return 0
     for dir in "$GUARD_DIR" "$MANAGED_DIR"; do
         [ "$(canonical "$dir")" = "$dir" ] || die "$E_GUARD" "$dir resolves through a symlink"
-        while [ "$dir" != / ]; do
-            dir=$(dirname "$dir")
+        # The directory itself (checked above with find too), then every
+        # ancestor up to /.
+        while :; do
             [ "$(stat -c %u "$dir")" = 0 ] || die "$E_GUARD" "directory not root-owned: $dir"
             if [ -w "$dir" ] && [ ! -k "$dir" ]; then
                 die "$E_GUARD" "directory writable without the sticky bit: $dir"
             fi
+            [ "$dir" != / ] || break
+            dir=$(dirname "$dir")
         done
     done
     return 0
@@ -1024,11 +1058,11 @@ preflight() {
     # of the configuration is read: the launcher must never run a bwrap or a
     # timeout found in the project.
     BWRAP_BIN=$(command -v bwrap 2>/dev/null) || BWRAP_BIN=""
-    [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found in $PATH (the system directories; the caller's PATH is not searched)"
     bwrap_features
     TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
-    [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "timeout (coreutils) not found"
-    command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+    [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "timeout (coreutils) not found in $PATH"
+    command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found in $PATH (install it with the system package manager)"
     lock_check
     verify_manifest
     self_test
@@ -3144,7 +3178,7 @@ main() {
         # Reads the user's own log with the installed (root-owned) reader,
         # once the install is checked like for a session: no sandbox, no
         # project.
-        command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+        command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found in $PATH (install it with the system package manager)"
         lock_check
         verify_manifest
         [ -f "$GUARD_DIR/guard-audit.js" ] || die "$E_GUARD" "$GUARD_DIR/guard-audit.js is missing; reinstall the guard"

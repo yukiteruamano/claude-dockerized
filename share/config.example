@@ -1,9 +1,11 @@
 # claude-guarded configuration (~/.config/claude-guard/config) — yours; the
 # installer never rewrites it.
 #
-# INI-style `key=value`, one per line (blanks around `=` are ignored); `#`
-# starts a comment. Keys marked (repeatable) add to a list. A leading `~` means $HOME (the toolbox home, not
-# the host's). The sandbox never sees this directory.
+# INI-style `key=value`, one per line (blanks around `=` are ignored). A
+# comment is a line of its own that starts with `#`: a `#` after a value is
+# part of the value. Keys marked (repeatable) add to a list. A leading `~`
+# means $HOME (the toolbox home, not the host's). The sandbox never sees this
+# directory.
 #
 # Read in three layers: the launcher's defaults, then auto.conf (what
 # `install.sh user` detected: PATH tools, toolchain homes, variables;
@@ -16,7 +18,7 @@
 
 # Guard policy for the hooks: strict | balanced | none. Never below the mode
 # the guard was installed with (`install.sh --policy`); the built-in
-# backstops stay on in every mode. Empty: the installed mode.
+# backstops stay on in every mode. Leave the key out for the installed mode.
 # Destructive actions (a recursive delete of the project, the home or what
 # lies outside them, `git checkout -- .`, `git stash clear`, `git branch -D`,
 # shred, overwriting an existing .env, `docker system prune`, ...), changes
@@ -56,8 +58,9 @@ setting.network=host
 
 # The project's dotenv files (.env, .env.local, .env.production, .env-prod,
 # .env_local, ...; not the templates: a name that says example, sample,
-# template, dist or defaults, like .env.example or .env.local.sample), up to
-# four levels deep, dependency and build directories left out. A secret file
+# template, dist or defaults, like .env.example or .env.local.sample), in the
+# whole project tree (a pathological one is cut at 64 levels and 2048 files),
+# dependency and build directories left out. A secret file
 # under another name (prod.env, secrets.yaml) is not one: name it with hide=.
 #   mask    (default) they read as empty in the session. What the code needs
 #           from them goes in the env file below or in env.pass: secrets
@@ -132,11 +135,13 @@ setting.autoupdate=false
 # locale (LANG, LANGUAGE, LC_*), TZ (the toolbox's zone when unset), NO_COLOR
 # and FORCE_COLOR, EDITOR/VISUAL/PAGER/LESS, LS_COLORS, and, when they name a
 # directory the sandbox shows, GOPATH, GOBIN, GOCACHE, GOMODCACHE,
-# CARGO_HOME, RUSTUP_HOME, RUST_SRC_PATH, BUN_INSTALL, PNPM_HOME,
-# UV_CACHE_DIR and XDG_{CACHE,CONFIG,DATA,STATE}_HOME. Names that steer the
-# runtime, the shell, git or the sandbox (LD_*, NODE_OPTIONS, PATH, HOME,
-# GIT_CONFIG*, CLAUDE_CONFIG_DIR, CLAUDE_CODE_SHELL_PREFIX, ...) are refused,
-# here and in the env file.
+# CARGO_HOME, RUSTUP_HOME, RUST_SRC_PATH, BUN_INSTALL, PYENV_ROOT, NVM_DIR,
+# VOLTA_HOME, MISE_DATA_DIR, ASDF_DATA_DIR, SDKMAN_DIR, JAVA_HOME,
+# UV_PYTHON_INSTALL_DIR, UV_TOOL_DIR, WORKON_HOME, PNPM_HOME, UV_CACHE_DIR
+# and XDG_{CACHE,CONFIG,DATA,STATE}_HOME. Names that steer the runtime, the
+# shell, git or the sandbox (LD_*, NODE_OPTIONS, PATH, HOME, GIT_CONFIG*,
+# GIT_SSH*, *ASKPASS, DISPLAY, DBUS_*, CLAUDE_CONFIG_DIR,
+# CLAUDE_CODE_SHELL_PREFIX, ...) are refused, here and in the env file.
 # env.pass=ANTHROPIC_API_KEY
 # env.pass=GITHUB_TOKEN
 

@@ -216,8 +216,9 @@ What stays **visible read-only** through `--ro-bind / /` and is worth knowing
 | `env.pass=` | by name | caller |
 | env file | `KEY=VALUE` | `~/.config/claude-guard/env` (0600) |
 
-`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_*` and `SSH_ASKPASS`
-never pass: the sandbox has none of those sockets. Inside, Claude Code also
+`DISPLAY`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `XAUTHORITY`, `DBUS_*` and `*ASKPASS`
+never pass, not even through `env.pass` or the env file (`env_key_forbidden`):
+the sandbox has none of those sockets. Inside, Claude Code also
 applies the managed policy's `env`: `LD_PRELOAD=""`, the dead D-Bus address,
 etc.
 

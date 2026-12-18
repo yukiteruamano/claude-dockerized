@@ -42,7 +42,7 @@ stages and self-tests the guard, and the privilege tool (`sudo`, else
 - **What:** computes the homes the hooks must protect (`/opt/claude-guard/homes`).
 - **How:**
   1. Raw list: first `EXTRA_HOMES` (`--home`); then `$HOME` unless it is `/root` (`:203`); finally the target user's passwd home.
-  2. The target user is `SUDO_USER`, or the name of `PKEXEC_UID`, or `DOAS_USER`, or `id -un`.
+  2. The target user is `id -un`: `install` refuses root. Only a run as root (a root `--staging` run) asks the privilege tool who called it: `SUDO_USER`, the name of `PKEXEC_UID`, or `DOAS_USER`.
   3. Each entry is validated: absolute, no `\n`/`\r`, not `/`.
   4. Both its `realpath -m` form and its literal form are added.
   5. Alias `/home/X` if `real` is `/var/home/X` and resolves to the same place (`:219-224`, ostree).
@@ -76,7 +76,7 @@ stages and self-tests the guard, and the privilege tool (`sudo`, else
   - `check_copies` (`:228`), on the copies: `hook-path` is `/usr/bin:/bin`, `policy-mode` a known mode, `system.conf` only the floors, `homes` absolute paths, the marker a commit id, `managed-settings.json` valid JSON (`jq`, `python3 -I` or `node`) that wires both hooks of this `HOOK_DIR` with `onFailure: block` and no `disableAllHooks`.
   - The manifests are computed from the copies; `claim_file` (`:140`) keeps a foreign managed file unless `--force` (`.bak`).
   - `swap_in` (`:252`): `mv --exchange -T new HOOK_DIR` (coreutils ≥ 9.5), else two renames (the hooks fail closed in between); a guard dir that is not ours and not empty is refused. Then the managed files and `.claude-guard` are renamed into `/etc/claude-code`, and `LEGACY_DIR` or the previous `RECORDED` is removed if ours.
-- **Why:** Pi's model (`install-system.sh`): root runs no repository code but this closed copier, never a stage file, never Node on repository input.
+- **Why:** Pi's model (`install-system.sh`): root runs no repository code but this closed copier, never a stage file. The one program it runs on stage data is the system's JSON parser, to validate the copied `managed-settings.json`: `jq`, else `python3 -I`, else (neither installed) `node -e 'JSON.parse(…)'` from `/usr/bin:/bin`, with the data on stdin and nothing loaded from the stage.
 
 ### 1.5b `--prefix` moves and migration
 
@@ -116,7 +116,7 @@ stages and self-tests the guard, and the privilege tool (`sudo`, else
   - Link `~/.local/bin/claude-guarded`.
   - `~/.config/claude-guard/` with mode 700: `config` (0600, copied once from `config.example`), `env` (0600, once) and `auto.conf` (0600, always regenerated).
   - Verification: `claude-guarded --check` in `mktemp -d ${TMPDIR:-/tmp}/claude-guarded-verify.*`, then `--version` inside bwrap.
-- **How (`detect_auto_conf`):** loads the installed launcher as a library (`is_protected`, `env_name_ok`, `tool_home_ok`, `readonly_claude_entries`) and detects:
+- **How (`detect_auto_conf`):** sources the installed launcher as a library (it keeps `install.sh`'s `PATH`, since the trusted `PATH` applies only to a launcher that is run); `install.sh`'s wrappers `is_protected`, `env_name_ok`, `tool_home_ok`, `config_ro_ok` and `readonly_claude_entries` call its functions (`protected_source`, `env_key_forbidden`, `CONFIG_NEVER`…). It detects:
 
   | Detection | Key written | Detail |
   |---|---|---|
@@ -131,7 +131,7 @@ stages and self-tests the guard, and the privilege tool (`sudo`, else
 
 - **Why:** the sandbox shows only what is mounted. This detection makes toolchains and MCP servers work without hand-editing the config.
 - **`[PARITY-CHECK]`:**
-  - Pi adds `agent.rw=` for *every* unknown directory of its agent dir, and `config.ro/rw=` keys; neither exists here.
+  - Pi writes `agent.rw=` for *every* unknown entry of its agent dir; here they are only listed as comments in `auto.conf` and stay read-only until the user names one ([DIVERT D-16](../../DIVERT.md)). `config.ro`/`config.rw` exist in both since L5 (`install.sh user` writes `config.ro=composer`).
   - The verification directory uses the `/tmp` shared with the host (private through `mktemp -d`); Pi uses `~/.cache/pi-guard/verify.*`. Kept on purpose: the launcher and the file hook refuse a project under `~/.cache` (R-26 accepted, [DIVERT D-13](../../DIVERT.md)).
   - A failed `check` here is exit 1; in Pi it is only a warning.
 
@@ -151,7 +151,7 @@ stages and self-tests the guard, and the privilege tool (`sudo`, else
 | `allowManagedHooksOnly` | `true` (dropped by `--allow-user-hooks`) | No user or project hook runs |
 | `permissions.disableBypassPermissionsMode` | `"disable"` | No mode skips the questions |
 | `allowManagedPermissionRulesOnly` | only in `strict` | User and project permission rules do not count |
-| `permissions.deny` | 69 rules (67 outside strict) | Project and home secrets, persistence (`~/.bashrc`, `~/.config/autostart`, `~/.local/bin`, `.git/hooks`…), the guard (`//etc/claude-code/**`, `//opt/claude-guard/**`), cloud metadata, `sudo`/`su`/`pkexec`/`flatpak-spawn`/`host-spawn`/`distrobox-host-exec`/`systemd-run`/`secret-tool` |
+| `permissions.deny` | 69 rules (67 outside strict; one more, `Edit(/<prefix>/**)`, on an install with another `--prefix`) | Project and home secrets, persistence (`~/.bashrc`, `~/.config/autostart`, `~/.local/bin`, `.git/hooks`…), the guard (`//etc/claude-code/**`, `//opt/claude-guard/**`), cloud metadata, `sudo`/`su`/`pkexec`/`flatpak-spawn`/`host-spawn`/`distrobox-host-exec`/`systemd-run`/`secret-tool` |
 | `hooks.PreToolUse[Bash]` | `/opt/claude-guard/claude-guard-bash.sh`, `timeout: 30`, `onFailure: "block"` | A dead, hung or crashing hook **blocks** (T-11) |
 | `hooks.PreToolUse[Read\|Edit\|MultiEdit\|Write\|NotebookEdit\|Glob\|Grep\|LSP\|Artifact\|WebFetch\|mcp__.*]` | `claude-guard-file.sh`, same | T-09: every tool with local paths goes through the hook |
 | `permissions.ask` | none | The hooks ask themselves (`permissionDecision: "ask"`) |
@@ -161,7 +161,10 @@ What the renderer (`lib/render-managed-settings.js`) does:
 - Validates its arguments.
 - Rewrites `hook.command` to `${HOOK_DIR}/<basename>`.
 - **Dies** if a guard matcher lacks `onFailure: "block"` or if there are not exactly 2 hooks (`:40-54`).
-- Drops the `Edit(~/.claude/settings.json)` and `Edit(./.claude/settings.json)` deny rules outside strict (`:64-69`); the hooks then ask instead of refusing.
+- Adds `Edit(/<HOOK_DIR>/**)` when `--prefix` put the guard elsewhere than the template's `/opt/claude-guard` (R-14).
+- Sets `env.CLAUDE_GUARD_POLICY`, `DISABLE_AUTOUPDATER` (with `--no-autoupdate`) and `allowManagedPermissionRulesOnly` (strict).
+- Drops the `Edit(~/.claude/settings.json)` and `Edit(./.claude/settings.json)` deny rules outside strict; the hooks then ask instead of refusing.
+- Drops `allowManagedHooksOnly` with `--allow-user-hooks`, and the D-Bus pin with `--allow-dbus`; **dies** if the template lacks that pin.
 
 **Toolbox:** `~` in the deny rules expands with Claude Code's `HOME`, i.e. the
 toolbox home. The real home (`/var/home/u/.bashrc`…) is covered only by the

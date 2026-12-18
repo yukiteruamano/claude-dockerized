@@ -97,15 +97,19 @@ never has root (and a `claude-guarded` session refuses the real install);
 leave that step to the user.
 
 CI (`.github/workflows/ci.yml`, actions pinned by SHA) runs the syntax
-checks, ShellCheck, every suite, a real-sandbox job and the hook suites in a
-container without `jq` or `python3`.
+checks, ShellCheck, every suite, a real-sandbox job and four hook suites
+(`claude-guard`, `guard-failure-modes`, `guard-audit`,
+`guard-bypass-corpus`) in a container without `jq` or `python3`.
 
 ## Code style
 
 - **Language:** everything is English: comments, messages, docs, commit
   messages.
 - **Shebangs and modes:**
-  - Executable scripts start with `#!/bin/bash` and `set -e`.
+  - Executable scripts start with `#!/bin/bash` and `set -e`; the test
+    suites use `set -u` instead (a failed check is counted, not fatal), and
+    `bin/claude-guarded-e2e` and `install-system.sh` use `#!/bin/bash -p`
+    (`set -u`, `set -eu`).
   - `lib/*.sh` and `hooks/guard-log.sh` are sourced and must **not** use
     `set -e`.
   - The hooks use `#!/bin/bash -p` and `set -u`, and exit 2 explicitly on
@@ -208,7 +212,7 @@ through a shell command:
   `sed -i` or `python - <<EOF` scripts.
 - Put test inputs and helper scripts in files and pass their paths as
   arguments.
-- Do not try to work around a refusal. Report its rule id (`[bash-v22:L…]`,
+- Do not try to work around a refusal. Report its rule id (`[bash-v25:L…]`,
   `policy/<id>`) to the user.
 
 ## Commits and secrets

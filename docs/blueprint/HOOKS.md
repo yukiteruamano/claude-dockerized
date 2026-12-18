@@ -11,17 +11,17 @@ changing a hook.
   - `#!/bin/bash -p`: privileged mode does not read `BASH_ENV`/`ENV`.
   - `set -u`. `VERDICT_REACHED=false`, with an EXIT trap that turns any code other than 0/2 into 2, and a 0 without a verdict into 2.
   - `HOOK_DIR` = the script's directory. `PATH` = the first line of `./hook-path`.
-  - `unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT` (bash `:59`).
+  - `unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONSAFEPATH PYTHONUSERBASE` (bash `:61`); `python3` also runs with `-I`.
   - Sources `guard-log.sh`; if it is missing: deny.
   - `POLICY_MODE`: `./policy-mode` wins over `CLAUDE_GUARD_POLICY`, and an unknown value is treated as `strict`.
   - `CLAUDE_GUARD_SESSION_POLICY` only tightens.
 - **Why:** T-03, T-04 and T-11. A hook that crashes under `set -u` must not let the call through.
 
-## 2. Bash hook (`hooks/claude-guard-bash.sh`, v24)
+## 2. Bash hook (`hooks/claude-guard-bash.sh`, v25)
 
 | Phase | Functions / blocks (line) | What | Why |
 |---|---|---|---|
-| Input | `extract_command` (114: jq → python3 `-I` → node; without a parser the raw text is used), 64 KiB limit (146) | Gets `tool_input.command` | T-11 |
+| Input | `extract_command` (114: jq → python3 `-I` → node; without a parser the raw text is used), 64 KiB limit (146; counted in characters, `${#CMD}`) | Gets `tool_input.command` | T-11 |
 | Normalization | `NORM` (159) | `${IFS}`, `$IFS$9`, `$'\t'` → space; drops empty expansions (`$()`, `$1`, `$@`, `${1:+x}`) | `.e$()nv` runs as `.env` (T-26) |
 | Lexical analysis | `sh_scan` (1101), `sh_follow` (810) with `code_runs_inline` (783), `sh_mark_data` (610), `sh_quoted_subst` (924), `sh_heredoc_split` (960), `cmd_index` (326) with `wrapper_skip` (264), `git_sub` (386), `grep_pattern_index` (499), `jq_filter_index` (407), `gh_data_words` (457), `reread_written` (1446) | Quote-aware tokenizer (`SH_TOKEN_RE`), heredocs, decoded `$'…'`, nested command lines (`sh -c`, `eval`, `trap`, `ssh host cmd`, `find -exec`, `env -S`, `tmux`/`screen`/`flock -c`/`script -c` strings), wrappers stepped past with their options (`flock`, `strace`, `bwrap`, …), data words blanked in `DATA_TEXT` (grep patterns, jq/yq filters, git messages, gh titles and bodies, a lone `echo`, `cat`/`tee` heredocs) unless the same command runs the file they were written to or reads names from it; only inline code counts as code (`python -c`, not `python manage.py`) | The program that runs is judged, not a word in prose |
 | Vendored rules | 1543-1600 → `guard-eval.js` under `timeout -s KILL 15` | `deny\|review\|upload\|allow\|pass\|error` | Broad catalog. `remote_flow_ok` (1398) overrides them in balanced for git over SSH, npm/pypi registries and `/mcp` endpoints |
@@ -35,7 +35,7 @@ Homes in the Bash hook:
 - `~`, `~user`, `$HOME` and `${HOME…}` inside words expand **only with `$HOME`** (`target_kind`, `home_search_segment`).
 - `HOME_SPELL` recognizes `~`, `$HOME`, `${HOME}`, `/(var/)?home/<u>(/toolboxes/<n>)?`, `$HOME` as a path and every home of `./homes` (R-12, fixed in v23).
 
-## 3. File hook (`hooks/claude-guard-file.sh`, v18)
+## 3. File hook (`hooks/claude-guard-file.sh`, v20)
 
 | Block (line) | What | Why |
 |---|---|---|
@@ -73,13 +73,13 @@ Homes in the Bash hook:
   - Receives `CGB_DATA` (without data words), `CGB_LITERAL` (for the injection rules), `CGB_POLICY_MODE` and `CGB_POLICIES_DIR`.
   - A rule that does not compile, or an allow that matches `""`, gives `error`, and the hook denies.
   - Exemptions from `allow-patterns.json` only cover their own text, and never with `;&|` or substitutions (T-08).
-  - In balanced, ~95 ids are excluded.
+  - In balanced, 111 listed ids are excluded, plus the rules marked `admin_bypass` (20, 18 of them not in the list): 129 of the 282 vendored rules.
   - In strict, a rule outside the *core* set gives `review|…`, and the upload rules give `upload|…`.
 - **Why:** the 15 s deadline is enforced by the hook.
 
 **`guard-audit.js`**
 
-- **What:** the log reader: `--since`, `--rule`, `--verdict`, `--hook`, `--mode`, `--project`, `--top`, `--json`, `--export-corpus`.
+- **What:** the log reader: `--log FILE`, `--since`, `--rule`, `--verdict`, `--hook`, `--mode`, `--project`, `--top`, `--json`, `--export-corpus`.
 - **`[PARITY-CHECK]`:** unlike `guard-log.sh`, the reader does not validate the log location against `./homes`.
 
 ## 5. Tests and CI — `[CORE]`
@@ -87,7 +87,8 @@ Homes in the Bash hook:
 | Suite | Covers |
 |---|---|
 | `claude-guard.test.mjs` | Regressions per mode (T-19/25/26) |
-| `guard-bypass-corpus.test.mjs` + `fixtures/guard-corpus.json` | 976 cases × 3 modes; `known_gap` = XFAIL |
+| `guard-bypass-corpus.test.mjs` + `fixtures/guard-corpus.json` | ~985 cases × 3 modes; `known_gap` = XFAIL |
+| `guard-shared-corpus.test.mjs` + `fixtures/shared-corpus.json` | ~1030 cases imported from pi-dockerized (`scripts/import-pi-corpus.mjs`), the behaviour contract between the guards; the differences are listed in `shared-corpus-xfail.json` |
 | `guard-everyday-corpus.test.mjs` + `fixtures/everyday-corpus.json` | 674 cases ported from pi-dockerized's **guard 15** corpus (false positives, T-41). Pi is at guard 22 (`tests/corpus/{benign,hostile,tools}.json`); refreshing would bring its guard 22 false-positive cases (`gh` titles and bodies, `find -name '.env*'`, `yq` field paths) |
 | `guard-eval.test.mjs` | Policy data integrity, output format, FP corpus |
 | `guard-failure-modes.test.mjs` | Fail-closed (T-03/04/11), parser parity |
@@ -95,7 +96,9 @@ Homes in the Bash hook:
 | `guard-audit.test.mjs` | Log, redaction, rotation, location |
 | `guard-install.test.sh` | Installer in staging: layout, `homes`, render, `check`, `--prefix`, `--force` |
 | `claude-guarded.test.sh` | Launcher: `install.sh user`, layers, floors, environment, refusals, bwrap argv (`--dry-run`); with `CLAUDE_GUARD_TEST_SANDBOX=1`, checks inside a real sandbox |
-| `threat-matrix.test.sh` | `THREAT-MODEL.md` ↔ tests traceability |
+| `threat-matrix.test.sh` | `THREAT-MODEL.md` ↔ tests traceability (ids, statuses, evidence, open `known_gap`s) |
+| `refresh-policies.test.sh` | `scripts/refresh-policies.sh` and `policy-merge.mjs` on local fixtures (no network) |
+| `toolbox-fixture.test.sh` | The launcher against a recorded Fedora toolbox (`fixtures/toolbox-fedora45`) |
 
 Test seams:
 
@@ -109,4 +112,4 @@ CI (`.github/workflows/ci.yml`, actions pinned by SHA):
 - `shell`: syntax and ShellCheck.
 - `tests`: Node 22, every suite.
 - `sandbox`: a real bwrap.
-- `hooks-minimal`: a container without jq or python3.
+- `hooks-minimal`: a container without jq or python3, running the four hook suites `claude-guard`, `guard-failure-modes`, `guard-audit` and `guard-bypass-corpus`.

@@ -154,6 +154,10 @@ parse_options() {
 # an update, and what a floor change is measured against.
 CUR_DIR="" CUR_POLICY="" CUR_GIT_WRITABLE="" CUR_HARDENING_OPTIONAL="" CUR_NETWORK_NONE=""
 CUR_USER_HOOKS="" CUR_DBUS="" CUR_NO_AUTOUPDATE=""
+# The homes it records (./homes: each toolbox an install ran from, --home):
+# an update keeps them, so a session started from another toolbox still finds
+# its home recorded. install.sh adds this run's $HOME and the passwd home.
+CUR_HOMES=()
 read_current() {
     local dir="" settings="$MANAGED_DIR/managed-settings.json"
     [ -f "$MANAGED_DIR/.claude-guard" ] && [ ! -L "$MANAGED_DIR/.claude-guard" ] || return 0
@@ -170,6 +174,12 @@ read_current() {
     grep -q '"allowManagedHooksOnly"' "$settings" && CUR_USER_HOOKS=false
     grep -q '"DBUS_SESSION_BUS_ADDRESS"' "$settings" && CUR_DBUS=false
     grep -q '"DISABLE_AUTOUPDATER"' "$settings" && CUR_NO_AUTOUPDATE=true
+    local h
+    if [ -f "$dir/homes" ] && [ ! -L "$dir/homes" ]; then
+        while IFS= read -r h || [ -n "$h" ]; do
+            case "$h" in /?*) CUR_HOMES+=("$h") ;; esac
+        done <"$dir/homes"
+    fi
     return 0
 }
 
@@ -309,7 +319,13 @@ confirm_floors() {
 install_args() {
     INSTALL_ARGS=(--policy "$POLICY")
     local h
-    for h in "${EXTRA_HOMES[@]}"; do INSTALL_ARGS+=(--home "$h"); done
+    # An update keeps the current install's homes and its guard dir (an
+    # install made with --prefix stays where it is), unless --prefix says
+    # otherwise.
+    for h in "${CUR_HOMES[@]}" "${EXTRA_HOMES[@]}"; do INSTALL_ARGS+=(--home "$h"); done
+    local cur_prefix="$CUR_DIR"
+    [ "$MANAGED_DIR" = /etc/claude-code ] || cur_prefix="${CUR_DIR#"${CLAUDE_GUARD_TEST_ROOT%/}"}"
+    [ -z "$PREFIX" ] && [ -n "$CUR_DIR" ] && [ "$cur_prefix" != /opt/claude-guard ] && PREFIX="$cur_prefix"
     [ "$NO_AUTOUPDATE" = true ] && INSTALL_ARGS+=(--no-autoupdate)
     [ "$USER_HOOKS" = true ] && INSTALL_ARGS+=(--allow-user-hooks)
     [ "$DBUS" = true ] && INSTALL_ARGS+=(--allow-dbus)

@@ -23,7 +23,9 @@ Legend of the "State vs pi" column:
 
 Pi line numbers are from `bin/pi-guarded` (2884 lines) at `215c4eb`
 ("guard 22, read-only toolchain homes, session caches, autoinstall.sh").
-Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
+Claude line numbers were taken from `bin/claude-guarded` at `2a72ae3` and
+drift with every change since (L3 to L7 and the audit after it): search for
+the function name.
 
 ### 1.1 Launcher
 
@@ -36,7 +38,10 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | `persistence_fixed` | 204 | PARITY-CHECK | 190 | ≠ | Claude adds `~/.local/share/claude`, `CLAUDE_REAL` and `.claude.json`; Pi exempts `config.rw` |
 | `persistence_target` | 228 | CORE | 216 | = | |
 | `protected_source` | 268 | PARITY-CHECK | 299 | ≈ | Each protects the other's state: Claude `~/.local/{state,share}/pi-guard` (since L3), Pi `~/.local/state/claude-guard` (R-21) |
-| `config_dir_listed`/`config_name_refused`, `config.ro`/`config.rw` | — | PARITY-CHECK | 237-298 | B | Claude cannot expose a subdirectory of `~/.config` |
+| `config_name_refused`/`config_mount_dir`, `CONFIG_NEVER`, `config.ro`/`config.rw` | 1886-1930 | PARITY-CHECK | 237-298 | ≈ | Both since L5: one directory of `~/.config` by name, never one that holds logins or runs at login; `install.sh user` writes `config.ro=NAME` for a PATH directory inside it |
+| Trusted launcher `PATH` (`TRUSTED_PATH`, T-04) | 62-67 | CORE | — | A | Claude (audit after L7): a run launcher sets `PATH=/usr/bin:/bin` before its first external program; a direnv `PATH_add` of a project directory planted `readlink`/`getent`/`id` before. Pi: to check whether `pi-guarded` resolves its helpers from the caller's `PATH` (PI-HANDOFF) |
+| `env_key_forbidden` names | 746 | CORE | `envKeyForbidden` | ≈ | Claude (audit after L7) adds `DISPLAY`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `XAUTHORITY` and the wildcards `PERL5*`, `GIT_SSH*`, `*ASKPASS`; to port |
+| `lock_check` over the managed dir | 941 | PARITY-CHECK | — | A | Claude (audit after L7): every file of `/etc/claude-code`, not only the three it names, and the directory itself; Pi has no managed dir |
 | Config layers (`load_config*`, `trim`, `bool_setting`, `clean_path_setting`) | 414-518 | CORE | 472-673 | = | |
 | `setting_defaults`, `CONFIG_LIST_KEYS` | 481-503 | CORE | 645-661 | ≈ | The defaults `autoinstall.sh --diff` compares a config with; `claude-guarded.test.sh` keeps them in step with `load_config_file` (both since L4). Claude spells the computed defaults `@installed`/`@policy` |
 | `policy_value` (`off`→`none`) | 422 | PARITY-CHECK | inline | ≈ | Canonical word `none` (Claude) vs `off` (Pi) |
@@ -152,9 +157,13 @@ namespace and reaping at every start (R-31), a project under a session home
 nested in a host dot directory, `lock_check` before `--audit` (R-23), Pi's
 state protected (R-21). `hide=` inside `~/.claude` went its own way
 ([DIVERT D-12](../../DIVERT.md)).
-14. Pi guard 22's false-positive fixes (`gh` titles and bodies, `find`
-    without an action, `yq` field paths, GitHub MCP search tools): to be
-    checked against bash v22, ideally by refreshing the everyday corpus.
+
+Done in Claude in the audit after L7 (bash 25 / file 20): the trusted
+launcher `PATH`, the display and askpass names, `lock_check` over the whole
+managed dir, an env file writable by others refused, `autoinstall.sh`
+keeping the recorded homes and `--prefix` on an update, the strict upload
+refusal ahead of any question, and the project's `.claude/skills` asked
+about instead of refused (like `commands` and `agents`).
 
 ## 2. Behavior differences: Toolbx vs bare host
 

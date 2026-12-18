@@ -6,17 +6,22 @@ Code's own features, and its limits. The sandbox launcher's user guide is
 
 ## Requirements
 
-- On the system path (`/usr/bin:/bin`, never nvm or `~/.local/bin`): `bash`,
-  `node`, `timeout` (coreutils) and a JSON parser (`jq` or `python3`; `node`
-  also works).
+- On the system path (`/usr/bin:/bin`, never nvm or `~/.local/bin`): `bash`
+  (4.4 or later), `node` (Node.js 22 or later), `timeout` (coreutils) and a
+  JSON parser (`jq` or `python3`; `node` also works), plus the usual
+  `sed`, `grep`, `realpath`, `sha256sum`, `find` and `getent`.
 - `sudo` (or `doas`) for the root step (inside a toolbox, its own), and
   `setpriv` (util-linux), with which the root step reads the stage.
   coreutils 9.5 or later swaps the guard directory in atomically
   (`mv --exchange`); older ones use two renames.
-- For `claude-guarded`: `bwrap` (bubblewrap; present in every Fedora
-  toolbox).
+- For `claude-guarded`: `bwrap` (bubblewrap 0.5 or later, 0.10 for the
+  `agent.tmp` overlays; present in every Fedora toolbox), in `/usr/bin` or
+  `/bin` like the rest: the launcher never searches the `PATH` of the shell
+  that starts it.
 
-`./autoinstall.sh` checks all of these before it changes anything.
+`./autoinstall.sh` checks all of these before it changes anything (it
+treats a missing `bwrap` or a Node.js older than 22 as a stop; `install.sh`
+alone checks only that the tools are there).
 
 ```bash
 sudo dnf install -y nodejs jq        # Fedora / toolbox, if missing
@@ -51,15 +56,18 @@ with `--home DIR`. Restart running Claude Code sessions afterwards; `/hooks`
 shows the two guard hooks.
 
 `autoinstall.sh` asks about the options not given on its command line (the
-current install's choices are the defaults of an update), and before it
-lowers a floor of the current install (a weaker policy mode, a writable
-`.git`, optional git hardening, the network back, user hooks, D-Bus) it asks
-you to type `lower`; with `--yes` it needs `--accept-weaker` instead.
-`--dry-run` stops after the plan. `./autoinstall.sh --diff` changes nothing:
-it reports each line of `~/.config/claude-guard/config` against the
-launcher's defaults (a line that repeats a default, an unknown key) and
-`auto.conf` against what the current shell detects
-(`./install.sh --print-auto-conf`).
+current install's choices are the defaults of an update: its policy mode
+and floors, the homes it recorded and its guard directory, so an install
+made with `--prefix` stays where it is), and before it lowers a floor of the
+current install (a weaker policy mode, a writable `.git`, optional git
+hardening, the network back, user hooks, D-Bus) it asks you to type
+`lower`; with `--yes` (no questions: the defaults) it needs
+`--accept-weaker` instead. `--dry-run` stops after the plan. A bad option
+exits 2. `./autoinstall.sh --diff` changes nothing: it reports the current
+install (its directory, policy and floors), each line of
+`~/.config/claude-guard/config` against the launcher's defaults (a line
+that repeats a default, an unknown key) and `auto.conf` against what the
+current shell detects (`./install.sh --print-auto-conf`).
 
 | Option | Effect |
 |--------|--------|
@@ -71,15 +79,22 @@ launcher's defaults (a line that repeats a default, an unknown key) and
 | `--git-writable` | `claude-guarded`: let the user config make `.git` writable (default: read-only in every sandboxed session) |
 | `--network-none` | `claude-guarded`: no network in any sandboxed session |
 | `--git-hardening-optional` | drop the git hardening floor: `claude-guarded` with `setting.git_hardening=false` then asks before `git clean -f`, `reset --hard` and forced pushes instead of refusing them (default: refused in every session) |
-| `--force` | replace a `managed-settings.json`/`CLAUDE.md` not written by this script (kept as `.bak`) |
-| `--prefix DIR` | guard directory (default `/opt/claude-guard`) |
+| `--force` | replace a `managed-settings.json`/`CLAUDE.md` not written by this script (kept as `.bak`); with `user`, move a `~/.local/bin/claude-guarded` that is not the guard's link aside (`.bak`) |
+| `--prefix DIR` | guard directory (default `/opt/claude-guard`; `check`, `uninstall` and `user` find the current one by themselves) |
 | `--root DIR --staging` | install into a scratch tree (`DIR/opt/…`, `DIR/etc/…`) to inspect the result, without root (Claude Code never reads it) |
+| `user --dry-run` | print what `user` would detect, write nothing |
+| `user --remove` | remove the user side (the link and `auto.conf`; `config` and `env` stay) |
+| `--print-auto-conf` | print the `auto.conf` that `user` would write, nothing else |
+| `-h`, `--help` | the usage |
+
+A bad option makes `install.sh` exit 1 (`autoinstall.sh`: 2).
 
 ## What gets installed
 
 | Path | Content |
 |------|---------|
-| `/opt/claude-guard/` | `claude-guard-bash.sh`, `claude-guard-file.sh`, `guard-log.sh` (verdicts and the audit log), `guard-eval.js`, `guard-audit.js` (the log's reader), `policies/` (byte-identical to the repo) |
+| `/opt/claude-guard/` | `claude-guard-bash.sh`, `claude-guard-file.sh`, `guard-log.sh` (verdicts and the audit log), `guard-eval.js`, `guard-audit.js` (the log's reader), `policies/` (the vendored and local pattern sets, `VERSION` and the vendored set's license, byte-identical to the repo; the README and `.upstream-version` stay in the repo) |
+| `/opt/claude-guard/.installed-by-claude-guard` | the marker that tells `install`/`uninstall` the directory is theirs |
 | `/opt/claude-guard/hook-path` | `/usr/bin:/bin`: the only PATH the hooks use |
 | `/opt/claude-guard/policy-mode` | the policy mode |
 | `/opt/claude-guard/homes` | the homes the file hook protects |
@@ -88,7 +103,7 @@ launcher's defaults (a line that repeats a default, an unknown key) and
 | `/opt/claude-guard/manifest.sha256`, `managed.sha256` | hashes of the install, written by the root step and checked by the launcher before every start |
 | `/etc/claude-code/managed-settings.json` | managed policy rendered from `config/managed-settings.json` by `lib/render-managed-settings.js`; wires the hooks in `/opt/claude-guard` |
 | `/etc/claude-code/CLAUDE.md` | session rules (`config/session-rules.md`) |
-| `/etc/claude-code/.claude-guard` | where the guard is installed (`check` and `uninstall` read it) |
+| `/etc/claude-code/.claude-guard` | where the guard is installed (`check`, `uninstall`, `user`, `autoinstall.sh` and the launcher read it) |
 
 Everything is root-owned (`0755`/`0644`) so the session cannot rewrite its
 own guard. The managed policy and the rules have to live in
@@ -100,7 +115,7 @@ is upgraded in place by `install`.
 ## Update and remove
 
 ```bash
-git pull && ./autoinstall.sh   # or: ./install.sh install (keeps nothing you do not pass again)
+git pull && ./autoinstall.sh   # keeps the current choices; ./install.sh install keeps nothing you do not pass again
 ./install.sh check            # exit 1 and a list when anything differs from the repo
 ./install.sh user             # refresh auto.conf after installing new tools
 ./autoinstall.sh --diff       # your config and auto.conf against the defaults
@@ -113,14 +128,15 @@ yourself.
 
 ## Compatibility with Claude Code features
 
-Checked against Claude Code 2.1.346 in a toolbox:
+Checked against Claude Code 2.1.346 in a toolbox (the `onFailure` field
+against 2.1.348's settings schema, see Limits):
 
 | Feature | With the guard |
 |---------|----------------|
 | Editing project files, diffs (`git diff`, `gh pr diff`), checkpoints and `/rewind` | works |
 | Session scratchpad (`/tmp/claude-<uid>/…`): artifact HTML, screenshots, task outputs | works |
 | Plan mode (`~/.claude/plans/*.md`) and auto memory (`~/.claude/projects/<project>/memory/*.md`) | works |
-| MCP tools (artifacts, connectors), `WebFetch` and the LSP tool | work; the file hook judges the local paths in their input: a secret is refused, a path outside the project is asked about. An MCP server started by a sandboxed session needs its command and variables there (`claude-guarded --check` tells) |
+| MCP tools (artifacts, connectors), `WebFetch` and the LSP tool | work; the file hook judges the local paths in their input: a secret is refused; a path outside the project or in git metadata is asked about for an MCP or Artifact call (LSP only reads, so for it only the secrets count). An MCP server started by a sandboxed session needs its command and variables there (`claude-guarded --check` tells) |
 | Compilers, package managers and virtualenvs (`uv`, `pipenv`, `poetry`, `cargo`, `go`, `pnpm`, …) | work; in a sandboxed session the toolchain homes must be mounted (`install.sh user` detects them, `--check` lists what is missing). They are read-only; what they download into (crates, Go modules, the pnpm store) follows `setting.cache` (`setting.tool_homes`) |
 | `.env` files | never readable by the session (hooks); under `claude-guarded` they read as empty and their values come through the environment (`setting.dotenv`) |
 | `git commit` with a heredoc message, `gh pr create` | works; a plain `git push` asks for confirmation |

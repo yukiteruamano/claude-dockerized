@@ -71,7 +71,7 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   before making it.
 - Tools that take paths of their own (LSP, artifacts, MCP tools) are judged
   like the file tools: never hand them a secret file; a path outside the
-  project is asked about.
+  project is asked about (LSP only reads: for it only secrets count).
 - gitleaks is installed to catch secrets before they reach git. Before
   every commit run `gitleaks git --pre-commit --staged --redact`, and before
   a push `gitleaks git --redact -v`. Always pass `--redact` so a finding
@@ -121,7 +121,7 @@ The hooks read a command the way the shell splits it and judge the program
 each part runs and the files it names: a word in a commit message, a heredoc
 body written to a file by `cat`, text echoed into a file or a `grep` pattern
 is text. The same text piped to a shell or passed to an interpreter is a
-command again. A refusal names its rule (`[bash-v22:L1311]`,
+command again. A refusal names its rule (`[bash-v25:L1311]`,
 `policy/<id>`), and every refusal and question is logged for the user
 (`claude-guarded --audit`), who tunes the guard with it. Avoid dumping the
 environment. If a rule blocks a legitimate task, tell the user (with the

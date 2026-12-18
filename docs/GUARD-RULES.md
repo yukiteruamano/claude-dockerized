@@ -26,8 +26,9 @@
   whole command: `guard-eval.js` cuts the matched text out and the deny rules
   judge the rest; chained or substituted input (`$(…)`, backticks) gets no
   exemption [T-08].
-- **Bounded time.** Claude Code runs the tool when a hook times out (30 s),
-  so a slow regex is a fail-open. Commands above 64 KiB are refused, the
+- **Bounded time.** A hook that times out (30 s) blocks the call (`onFailure:
+  "block"`), so a slow regex refuses ordinary work; on a Claude Code that
+  ignores the field it would be a fail-open. Commands above 64 KiB are refused, the
   policy engine runs under `timeout` (15 s, deny on expiry, `timeout`
   missing is a deny), and vendored rules with several `.*` use the
   backtracking-free form documented in `policies/README.md` [T-11].
@@ -54,7 +55,7 @@
   for what they ask about. A plain `git push` in any spelling asks; an
   alias configured earlier (`git config alias.p push`) still evades it.
 - **Every refusal names its rule and is logged** [T-15]. `deny` records the
-  line of the hook that refused (`[bash-v24:L1311]`, shown to Claude and
+  line of the hook that refused (`[bash-v25:L1311]`, shown to Claude and
   written to the audit log), `deny_reason <reason> <rule>` and
   `deny_policy <id> <reason>` a named rule. `hooks/guard-log.sh` appends one
   JSON line per refusal and per question (never the strict policy's blanket
@@ -149,7 +150,7 @@
   `credential?.json`); `glob_aimed` keeps `cat *` and `cat *.txt` ordinary.
   The file hook does the same for Grep's `glob` (`rg --glob` picks the files
   it reads), braces expanded, `!` exclusions skipped.
-- **Destructive git is judged in command position** [T-41]. `git_scan`
+- **Destructive git is judged in command position** [T-41]. `git_verdict`
   tokenizes like the shell (quotes, escapes, heredocs, `$(…)`), follows
   wrappers, `sh -c`, `eval` and `find -exec`, and judges each simple
   command: prose (commit messages, heredoc bodies, `echo`, `grep`) is never
@@ -217,14 +218,16 @@
   URL or a remote is never added to it.
 - **Every file-touching tool and field.** A new tool or input field goes
   into the matcher (`config/managed-settings.json`) and the parsers, with
-  corpus cases [T-09]. `LSP`, `Artifact`, `WebFetch`, `WebSearch` and
-  `mcp__*` have no known fields: the three parsers (jq, python3, node; keep
+  corpus cases [T-09]. `LSP`, `Artifact`, `WebFetch` and
+  `mcp__*` (and `WebSearch`, which the parsers know but the matcher does
+  not route here) have no known fields: the three parsers (jq, python3, node; keep
   them identical, `guard-failure-modes` runs each) walk the whole input and
   emit every string shaped like a local path as a read (a path prefix, or a
   key that ends in `path`, `file`, `uri`, `dir`… with a value that is no
   other URL; blanks around it dropped; text with line ends inside and
   values over 4096 characters are content; more than 64 paths are
-  refused). A secret is refused, git metadata and a path outside the
+  refused). A secret is refused; for every such tool but LSP (which only
+  reads) git metadata and a path outside the
   project that exists here (it, or its directory other than `/`) are asked
   about. An absolute path whose first directory does not exist on this
   machine (`/v1/users/42/credentials`, an API route) names no file here and

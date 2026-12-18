@@ -86,7 +86,9 @@ session changes).
 ## Reporting a vulnerability
 
 Open a private security advisory on the repository (GitHub → Security →
-Report a vulnerability). Please include the guard version
-(`CLAUDE_GUARD_VERSION` in `hooks/claude-guard-bash.sh`), the policy mode and
+Report a vulnerability). Please include the guard versions
+(`CLAUDE_GUARD_VERSION` in `hooks/claude-guard-bash.sh` and
+`hooks/claude-guard-file.sh`, or the `bash-vNN`/`file-vNN` of a refusal
+message), the policy mode and
 a minimal payload. A bypass is best reported as a corpus case
 (`tests/fixtures/guard-corpus.json`).

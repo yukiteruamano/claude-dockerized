@@ -131,8 +131,9 @@ write to `.mcp.json`) is asked about here (refused in strict); Pi refuses
 
 ## D-5 — System floors always apply `[PARITY-CHECK]`
 
-- **Claude:** `/etc/claude-code/system.conf` is required; its floors (policy,
-  git hardening, network) apply to every session.
+- **Claude:** `system.conf` in the guard dir (`/opt/claude-guard`) is
+  required; its floors (git read-only, git hardening, network), with the
+  installed `policy-mode` next to it, apply to every session.
 - **Pi:** the floors apply only in system mode.
 
 **Why.** D-1: every Claude install is a root install.

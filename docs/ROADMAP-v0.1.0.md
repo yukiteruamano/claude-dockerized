@@ -255,8 +255,8 @@ L5 mounts and diagnostics take effect; one reinstall covers 2 and 3).
 
 - [x] 46. Threat ids T-53, T-54, T-55 and T-58 in
   [THREAT-MODEL.md](THREAT-MODEL.md) and the threat matrix; T-50, T-51,
-  T-52 and T-57 point to DIVERT. (Pi's T-56 is not named in Claude's docs:
-  asked in [PI-HANDOFF.md](blueprint/PI-HANDOFF.md) §5.)
+  T-52 and T-57 point to DIVERT. (Pi's T-56 has no row in Claude's matrix,
+  `[To be verified]`: asked in [PI-HANDOFF.md](blueprint/PI-HANDOFF.md) §5.)
 - [x] 47. Small differences: `agent.rw` detection for unknown `~/.claude`
   entries, the test seam, `check`'s exit code, the nested `.git` cap. Each
   is aligned or moved to DIVERT. (Claude keeps the stricter choice of each,
@@ -274,6 +274,30 @@ L5 mounts and diagnostics take effect; one reinstall covers 2 and 3).
   `docker -v $HOME` and `/run/user` rules, the `settings.json` report (as
   far as it applies), `tool_homes=cache`, tool-based detection, the upload
   catalogue, and everything new in L1–L5.
+
+## Audit after L7 (bash v24→v25, file v19→v20)
+
+A review of the documentation against the code, with the code fixed where
+it was wrong:
+
+- [x] Strict refuses an upload of local data before any question
+  (`git push && curl -T …` was asked about).
+- [x] The project's `.claude/skills` is asked about (refused in strict), not
+  refused in every mode; `~/.claude/skills` in a home stays refused.
+- [x] The file hook names its real version in refusals (it said 18).
+- [x] The launcher runs with `PATH=/usr/bin:/bin` (T-04: a direnv
+  `PATH_add` planted its helpers); `DISPLAY`, `WAYLAND_*`, `XAUTHORITY`,
+  `PERL5*`, `GIT_SSH*` and `*ASKPASS` are forbidden names; `lock_check`
+  covers every file of `/etc/claude-code`; an env file writable by others
+  is refused.
+- [x] `autoinstall.sh` keeps the recorded homes and a non-default
+  `--prefix` on an update.
+- [x] The threat matrix test reads every corpus `known_gap` (per-mode maps
+  too); T-26 is `partial`.
+- [x] Docs brought in line: POLICY, INSTALL, CLAUDE-GUARDED, THREAT-MODEL
+  (R-1 in §5), GUARD-RULES, the blueprint parts, PARITY and PI-HANDOFF,
+  `share/config.example`, README, AGENTS, CLAUDE.md, SECURITY, CONTRIBUTING.
+  Line numbers in the blueprint stay for step 53.
 
 ## L8 — Release v0.1.0
 

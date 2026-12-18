@@ -30,10 +30,30 @@ assert_eq "$(wc -l <<<"$rows" | tr -d ' ')" "$(wc -l <<<"$ids" | tr -d ' ')" "th
 
 # Test sources (the suites and the corpus), without this file.
 test_refs="$(grep -rhoE 'T-[0-9]{2}' "$REPO_DIR/tests" --exclude="$SELF" | sort -u)"
-# Open known-gap markers: corpus known_gap values and Bash `gap T-xx`.
+# Open known-gap markers: corpus known_gap values (a threat id, or a map of
+# them per policy mode, parsed as JSON) and Bash `gap T-xx`.
+corpus_gaps() {
+    node -e '
+const fs = require("fs"), path = require("path");
+const dir = process.argv[1], out = new Set();
+const walk = (v) => {
+  if (Array.isArray(v)) return v.forEach(walk);
+  if (!v || typeof v !== "object") return;
+  for (const [k, x] of Object.entries(v)) {
+    if (k !== "known_gap") { walk(x); continue; }
+    (typeof x === "string" ? [x] : Object.values(x ?? {})).forEach((t) => out.add(String(t)));
+  }
+};
+for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".json")))
+  walk(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+console.log([...out].join("\n"));
+' "$REPO_DIR/tests/fixtures"
+}
+corpus_gaps_parse() { corpus_gaps >/dev/null; }
+check "the corpus known gaps parse" corpus_gaps_parse
 open_gaps="$(
     {
-        grep -rhoE '"known_gap": *"T-[0-9]{2}"' "$REPO_DIR/tests" --exclude="$SELF"
+        corpus_gaps
         grep -rhoE '^[[:space:]]*gap T-[0-9]{2}' "$REPO_DIR/tests" --exclude="$SELF" --exclude=assert.sh
         grep -rhoE 'report\.check\([^)]*"T-[0-9]{2}"\)' "$REPO_DIR/tests" --exclude="$SELF"
     } | grep -oE 'T-[0-9]{2}' | sort -u

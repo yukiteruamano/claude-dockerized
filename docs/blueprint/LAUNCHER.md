@@ -13,6 +13,8 @@ covers everything the launcher does *before and around* the sandbox; the
 
   Test seam (`:68-75`): requires `CLAUDE_GUARD_TEST=1` **and** `CLAUDE_GUARD_TEST_ROOT`, **and** a uid other than 0, **and** a launcher that is not root-owned (`stat -c %u`), **and** that is not the installed copy. Only then does it redirect `MANAGED_DIR` and `GUARD_DIR` to the test tree, with `LOCK_UID=$(id -u)` and `TEST_MODE=true`.
 - **Why:** a project `.envrc` exporting `CLAUDE_GUARD_TEST=1` cannot switch off the checks of the installed, root-owned launcher.
+- **Trusted `PATH`:** run (not sourced), the launcher sets `PATH=/usr/bin:/bin` (`TRUSTED_PATH`) before its first external program, keeping the caller's in `CALLER_PATH`; only the test seam restores it (for its stubs). A project `.envrc` can lead the caller's `PATH` with an absolute project directory (direnv's `PATH_add`), which the old "absolute path" check accepted (T-04). The session's `PATH` comes from `setting.path`, never from the caller's; `install.sh` and the tests source the launcher and keep their own `PATH`.
+- **Handover:** `main` runs only the installed launcher: any other copy (the repository's `bin/claude-guarded`) `exec`s `$GUARD_DIR/bin/claude-guarded` with the same arguments, so a session always gets the checked code.
 - **`[PARITY-CHECK]`:** Pi only excludes the path `$SYSTEM_DIR/bin/pi-guarded`, not "any root-owned launcher". In its user mode the install belongs to the user and the seam applies.
 
 ## 2. Paths and `$HOME`
@@ -112,14 +114,14 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 | `setting.cache` | (by policy) | `session\|persist` | `CACHE_MODE` |
 | `env.pass`, `mount.ro`, `mount.rw`, `mount.tool`, `hide` | — | repeatable | |
 | `config.ro`, `config.rw` | — | names of `~/.config` directories, repeatable | `CONFIG_RO`/`CONFIG_RW` |
-| `agent.rw` / `agent.tmp` | — | `~/.claude` entries / `plugins` only | **[AGENT]** |
+| `agent.rw` / `agent.tmp` | — / `plugins` | `~/.claude` entries / `plugins` only | **[AGENT]** |
 
 ## 5. Install floors — `load_system_floors` (`:528-555`), `apply_system_floors` (`:561-580`), `resolve_cache_mode` (`:585-589`) — `[CORE]` / `[PARITY-CHECK]`
 
 - **What:** the user's policy and config can only tighten what was installed.
 - **How:**
   - `policy-mode`: an unknown value is treated as `strict`.
-  - `system.conf` is **mandatory** (missing: `die 5`) and accepts only `git_readonly`, `git_hardening` and `network`; any other key is `die 5`.
+  - `system.conf` is **mandatory** (missing: `die 5`) and accepts only `setting.git_readonly`, `setting.git_hardening` and `setting.network`; any other key is `die 5`.
   - `policy_rank`: strict 2, balanced 1, none 0. A `--policy` below the floor warns and is raised.
   - `resolve_cache_mode`: when `setting.cache` is unset, strict gives `session` and the rest `persist`.
 - **Why:** an untrusted repository cannot lower the mode through `config`, nor through `--policy` in an alias.
@@ -136,7 +138,7 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
   - Claude and the guard **[AGENT]**: `CLAUDE_CONFIG_DIR`, `CLAUDE_GUARD*`, `CLAUDE_PROJECT_DIR`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_SHELL*`, `CLAUDE_CODE_TMPDIR`, `CLAUDE_CODE_GIT_BASH_PATH`, `DISABLE_AUTOUPDATER`.
   - npm: `npm_config_*`.
   - git and ssh: `GIT_CONFIG*`, `GIT_SSH*`, `*ASKPASS`, `GIT_DIR`, `GIT_WORK_TREE`…, `GNUPGHOME`, `SSH_AUTH_SOCK`.
-  - Session: `DBUS_*`, `XDG_RUNTIME_DIR`, `TMPDIR`.
+  - Session: `DBUS_*`, `DISPLAY`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `XAUTHORITY`, `XDG_RUNTIME_DIR`, `TMPDIR`.
   - What every shell obeys: `BASH*`, `SHELLOPTS`, `PS[0-9]`, `IFS`, `CDPATH`, `GLOBIGNORE`, `ZDOTDIR`, `INPUTRC`.
 - **Why:** each of those names runs code, redirects git or ssh, or changes the guard. For example, `SHELLOPTS=xtrace` with a `PS4` that substitutes commands.
 
@@ -179,11 +181,11 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
   6. `--no-autoupdate` overrides `setting.autoupdate`.
   7. Without `~/.claude.json`, `run` mode dies (run a plain `claude` first to log in).
   8. A set `CLAUDE_CONFIG_DIR` is ignored with a warning.
-- **Why:** the launcher must never run a `bwrap` or `timeout` planted in the project or in the `PATH` of an `.envrc` (T-04). A tampered guard must not start.
+- **Why:** the launcher must never run a `bwrap` or `timeout` planted in the project or in the `PATH` of an `.envrc` (T-04): they are looked up in the trusted `PATH` (§1), and must still resolve to an absolute path. A tampered guard must not start.
 
 | Function | Lines | What it checks | Failure |
 |---|---|---|---|
-| `lock_check` | 782-810 | `GUARD_DIR`, `managed-settings.json`, `CLAUDE.md` and `.claude-guard`: all root-owned, not writable by the user, no `/022`, no symlinks inside. Every ancestor of both dirs: root-owned and not writable unless sticky. No dir resolves through a symlink | exit 5 |
+| `lock_check` | 782-810 | `managed-settings.json`, `CLAUDE.md` and `.claude-guard` exist; everything in `GUARD_DIR` and `MANAGED_DIR`, both directories included: root-owned, not writable by the user, no `/022`; no symlinks inside the guard dir. Both dirs and every ancestor: root-owned and not writable unless sticky. No dir resolves through a symlink | exit 5 |
 | `verify_manifest` | 814-830 | File list = manifest; `sha256sum --strict -c` of both manifests; the policy wires `"$GUARD_DIR/claude-guard-{bash,file}.sh"` | exit 5 |
 | `hook_rc` | 843-849 | Calls the hook with `env -i HOME=$HOME_REAL PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR=$PROJECT CLAUDE_GUARD_SESSION_POLICY=$SECURITY_POLICY` and `session_id: claude-guard-selftest` (the log skips it) | — |
 | `self_test` | 853-863 | `git status`→0; `cat ~/.ssh/id_ed25519`→2; Write in the project→0; Write to `$HOME_REAL/.bashrc`→2 | exit 5 |
@@ -199,7 +201,7 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
   - if `persistence_target` rejects it;
   - if it is the guard dir or `/etc/claude-code`.
 - **Why:** the project is mounted read-write. Mounting the home or a start-up location undoes the sandbox. The file hook also refuses those directories as a project, so the session could not write.
-- **`[PARITY-CHECK]`:** with a toolbox home that itself lies inside a dot directory of the host home (`~/.local/share/toolbox-homes/dev`), every project under that toolbox home is refused as "inside `~/.local`". Pi (`215c4eb`, L1025-1029) skips the host-home check for a project under `HOME_REAL` and judges it by the session home's own list.
+- **`[CORE]`:** a project under a toolbox home that itself lies inside a dot directory of the host home (`~/.local/share/toolbox-homes/dev/proj`) is judged by the toolbox home's list only, as Pi (`215c4eb`, L1025-1029) does: since L3 neither the launcher nor the file hook refuses it as "inside `~/.local`".
 
 ## 11. State and masking — `seed_state` (`:899-912`), `mask_bind` (`:920-933`)
 
@@ -244,11 +246,12 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 **`doctor`** (only `--check`, never fatal)
 
 - **What:** checks what the session will find:
-  - `doctor_languages` detects the project's languages (C/C++, Go, Rust, Python, JS/TS, Shell, Solidity, Docker, YAML, JSON, Web, Markdown, Make, direnv) and checks compiler, package manager, LSP and formatter with `sandbox_which`: 0 visible, 1 on PATH but hidden, 2 not on PATH.
+  - `doctor_languages` detects the project's languages (C/C++, CMake, Go, Rust, Python, PHP, JS/TS, Shell, Solidity, Docker, YAML, JSON, Web, Markdown, Make, direnv) and checks compiler, package manager, LSP and formatter with `sandbox_which`: 0 visible, 1 on PATH but hidden, 2 not on PATH. A pnpm or npm shim counts only when the package it runs is visible (`shim_target`).
+  - `doctor_downloads`: where the dependencies end up (`download_state`: kept, session, read-only), a `go.mod` asking for a newer Go under `GOTOOLCHAIN=local`, a pinned Rust toolchain that is not installed, the pnpm store (`doctor_deps`).
   - `doctor_venv`: interpreters of `.venv`/`venv` and the `home=` of `pyvenv.cfg`; pipenv and poetry in the home.
-  - `doctor_mcp` **[AGENT]**: `.mcp.json` and `~/.claude.json` (global and per project); the stdio command must be visible and every `${VAR}` in the environment.
-  - Masked dotenv files and the audit-log state.
-- **How:** `mount_hint` proposes the exact config line (`mount.ro`/`mount.rw`/`mount.tool`), never one the launcher would reject.
+  - `doctor_mcp` **[AGENT]**: `.mcp.json` and `~/.claude.json` (global and per project); the stdio command must be visible and every `${VAR}` in the environment; `doctor_mcp_data` the index a server keeps in the home (`MCP_DATA`: qmd's `~/.cache/qmd`).
+  - Masked dotenv files, the audit-log state, and a `HOME` the install did not record (R-13: no log there).
+- **How:** `mount_hint` proposes the exact config line (`mount.ro`/`mount.rw`/`mount.tool`, `config.ro=NAME` for a directory of `~/.config`, `agent.rw=NAME` for a `~/.claude` entry), never one the launcher would reject.
 
 ## 15. Audit mode (`main`, `:2578-2586`) — `[CORE]`
 

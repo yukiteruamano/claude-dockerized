@@ -8,9 +8,12 @@ side: the commit, the function and the tests. The state of every component
 is in [PARITY.md](PARITY.md); what differs on purpose is in
 [DIVERT.md](../../DIVERT.md) and is not to be ported.
 
-Roadmap commits: L1 `0e0eb04` (bash v23, file v17), L2 `0a6f84a` (bash v24,
-file v18), L3 `da6b15c` (launcher, file v19), L4 `218c109` (installer), L5
-`5f0443d` (configuration and toolchains), L6 `9fe7632` (DIVERT only).
+Roadmap commits: L0 `1d5a732` (DIVERT, roadmap, shared corpus), L1
+`0e0eb04` (bash v23, file v17), L2 `0a6f84a` (bash v24, file v18), L3
+`da6b15c` (launcher, file v19), L4 `218c109` (installer), L5 `5f0443d`
+(configuration and toolchains), L6 `9fe7632` (DIVERT only), L7 `43e78d0`
+(threat ids, accepted risks, this handoff), then the documentation audit
+after L7 (bash v25, file v20; items 6 to 8 below).
 
 ## 1. Security, port first
 
@@ -39,6 +42,21 @@ file v18), L3 `da6b15c` (launcher, file v19), L4 `218c109` (installer), L5
    `DISTROBOX_HOST_HOME` counts only when it holds `$HOME` or is recorded;
    `GPG_TTY` only as a terminal device. Tests `R-9`, `T-54` in
    `claude-guarded.test.sh`.
+6. **A trusted `PATH` for the launcher itself** (T-04, audit after L7). A
+   project `.envrc` with direnv's `PATH_add bin` puts an absolute project
+   directory first in the caller's `PATH`, and every helper the launcher
+   runs before its preflight (`readlink`, `getent`, `id`, `dirname`, `cat`)
+   came from there. Claude sets `PATH=/usr/bin:/bin` when the script is
+   run, not sourced (`TRUSTED_PATH`), and only the test seam restores the
+   caller's. Check every program `pi-guarded` runs before its own checks.
+   Tests `T-04 … planted PATH` in `claude-guarded.test.sh`.
+7. **More forbidden variable names**: `DISPLAY`, `WAYLAND_DISPLAY`,
+   `WAYLAND_SOCKET`, `XAUTHORITY`, and the wildcards `PERL5*`, `GIT_SSH*`
+   (`GIT_SSH_VARIANT`), `*ASKPASS` (`SUDO_ASKPASS`) in `env_key_forbidden`.
+8. **An env file writable by others is refused** (exit 2), not only warned
+   about: its values reach the session (`config_path_safe` on the env file).
+   `autoinstall.sh` keeps the homes the install recorded and a non-default
+   `--prefix` on an update (Pi: check `site.json`'s `agentHome`).
 
 ## 2. Launcher
 
@@ -93,6 +111,11 @@ file v18), L3 `da6b15c` (launcher, file v19), L4 `218c109` (installer), L5
     prefix in a narrowed `env | grep` (`^GITHUB_TOKEN`).
 17. **`docker -v $HOME` and `/run/user`** rules of bash v22, if Pi lacks
     them `[To be verified]`.
+18. **Bash v25**: under strict an upload of local data is refused even when
+    an earlier part of the command is asked about (`git push && curl -T …`
+    asked instead of refusing). Check that Pi's strict refusal is not
+    turned into a question by an earlier `ask`. Corpus
+    `audit-strict-upload-after-git-push`.
 
 ## 5. To report back to claude-dockerized
 

@@ -16,7 +16,7 @@ usually active, and sessions often run inside `claude-guarded`
 - **The installed copy judges your session, not the working tree.** It may
   be older or newer than the code you are editing. Compare with
   `grep CLAUDE_GUARD_VERSION hooks/*.sh` (repo) and the version in a
-  refusal message (`[bash-v22:L…]`).
+  refusal message (`[bash-v25:L…]`).
 - **Edit with the Edit and Write tools.** Shell heredocs,
   `python3 - <<'EOF'` patches and `sed -i` expressions that contain attack
   text are judged as code and refused. Write test inputs and helper scripts
@@ -73,13 +73,13 @@ usually active, and sessions often run inside `claude-guarded`
 To find code, search by function name; the blueprint gives approximate line
 numbers. Large files:
 
-- `hooks/claude-guard-bash.sh` (~3200 lines): the scanner `sh_scan`, the
+- `hooks/claude-guard-bash.sh` (~4000 lines): the scanner `sh_scan`, the
   per-segment judge `judge_segments`, the final verdict at the end of the
   file.
-- `bin/claude-guarded` (~2650 lines): `main` is at the end;
+- `bin/claude-guarded` (~3300 lines): `main` is at the end;
   `build_bwrap_args` assembles the sandbox.
-- `tests/fixtures/*.json` (10k lines each): search them, never read them
-  whole.
+- `tests/fixtures/guard-corpus.json` and `everyday-corpus.json` (10k lines
+  and more): search them, never read them whole.
 
 ## Making a change
 

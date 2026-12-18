@@ -293,6 +293,13 @@ if command -v bwrap >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1 &&
     out="$(auto)"
     check "T-38 autoinstall keeps the current install's choices" has_text "./install.sh install --policy balanced" "$out"
     check "T-38 ...and changes nothing on --dry-run" has_text "dry run: nothing changed" "$out"
+    check "T-54 an update keeps the homes the install recorded" has_text "--home $FAKE_HOME" "$out"
+    check_not "T-38 ...and the default guard dir needs no --prefix" has_text "--prefix" "$out"
+    SROOT2="$TMP/sys-prefix"
+    check "T-38 a staged install with --prefix" quiet env HOME="$FAKE_HOME" "$INSTALLER" install --staging --root "$SROOT2" --prefix /opt/cg-alt
+    out="$(env -u CLAUDE_GUARDED HOME="$FAKE_HOME" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$SROOT2" NO_COLOR=1 \
+        "$AUTO" --yes --dry-run </dev/null 2>&1)"
+    check "T-38 an update keeps a --prefix install where it is" has_text "--prefix /opt/cg-alt" "$out"
     assert_eq "$(rc_auto --policy strict)" 0 "T-38 a stricter policy needs no confirmation"
     assert_eq "$(rc_auto --policy none)" 1 "T-38 a weaker policy is not applied without a confirmation"
     check "T-38 ...which names the floor" has_text "policy mode balanced -> none" "$(auto --policy none)"

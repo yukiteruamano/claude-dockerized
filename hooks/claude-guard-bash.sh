@@ -16,7 +16,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=24
+# CLAUDE_GUARD_VERSION=25
 #
 # Policy modes (./policy-mode, written root-owned by install.sh next to this
 # hook; CLAUDE_GUARD_POLICY is only a fallback because project
@@ -64,11 +64,11 @@ unset BASH_ENV ENV NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
 # --- Verdicts and the audit log ---
 # Every refusal and every question goes through one place. The message Claude
 # reads names the rule: this hook's version and the line of the rule that
-# fired (`bash-v20:L931`), a rule name, or a policy id. guard-log.sh (shared
+# fired (`bash-v25:L931`), a rule name, or a policy id. guard-log.sh (shared
 # with the file hook) writes one JSON line per verdict to the audit log and
 # prints the "ask" answer.
 GUARD_HOOK=bash
-GUARD_VERSION=24
+GUARD_VERSION=25
 # shellcheck source=hooks/guard-log.sh
 [ -r "$HOOK_DIR/guard-log.sh" ] && . "$HOOK_DIR/guard-log.sh" || {
     printf 'Blocked by claude-guard security policy: guard-log.sh is missing or unreadable\n' >&2
@@ -1957,7 +1957,7 @@ FINDSEC='(\.(pem|key|p12|pfx|jks)|private-keys|id_(rsa|dsa|ecdsa|ed25519|eddsa))
 FINDRD="([^[:space:]]*/)?(${LEAK}|sh|bash|zsh|dash)([[:space:]]|\$)"
 pmatchi "(^|[^[:alnum:]_.-])find[[:space:]][^|;&]*${FINDSEC}[^;&]*(-(exec|execdir|ok|okdir)[[:space:]]+${FINDRD}|\|[[:space:]]*xargs([[:space:]]+-[^[:space:]]+)*[[:space:]]+${FINDRD})" && deny
 # Writes into files the host executes or that relax the policy (T-01, T-03, T-04):
-# git hooks/config, Claude's settings.local.json, ~/.local/bin, skills. The
+# git hooks/config, Claude's settings.local.json, ~/.local/bin, ~/.claude/skills. The
 # Edit deny rules do not cover Bash, so redirects and write verbs are matched here.
 # User and project settings.json are only protected in strict: balanced and none
 # keep them writable (the file hook and the rendered managed policy agree).
@@ -1996,7 +1996,7 @@ write_match() {
 }
 SETTINGS_STRICT=''
 if [ "$POLICY_MODE" = strict ]; then SETTINGS_STRICT='|\.claude/settings\.json'; fi
-PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings\.local\.json'"$SETTINGS_STRICT"'|\.local/bin([/[:space:]'"'"']|$)|\.claude/skills([/[:space:]'"'"']|$)'
+PROTECTED='(\.git/hooks([/[:space:]'"'"';|&]|$)|\.git/config([^[:alnum:]_.-]|$)|\.claude/settings\.local\.json'"$SETTINGS_STRICT"'|\.local/bin([/[:space:]'"'"']|$)'
 # ... and, on a host or toolbox install (T-38), the
 # files the user's next login or shell runs (shell startup files, autostart,
 # systemd user units, environment.d, SSH authorized_keys/rc), the Claude Code
@@ -2034,10 +2034,10 @@ HOME_SPELL='(~|\$HOME|\$\{HOME\}|/(var/)?home/[^[:space:]"'"'"'/]+(/toolboxes/[^
 PROTECTED="$PROTECTED"'|\.(bashrc|zshrc|bash_profile|profile|zshenv)\.d([/[:space:]'"'"']|$)|\.config/plasma-workspace/(env|shutdown)([/[:space:]'"'"']|$)|\.config/git/(config|attributes|hooks)([^[:alnum:]_.-]|$)|\.config/(nvim|vim)([/[:space:]'"'"']|$)|\.pam_environment([^[:alnum:]_.-]|$)|\.(cargo|bun|golang)/bin([/[:space:]'"'"']|$)|'"$HOME_SPELL"'/(go/)?bin([/[:space:]'"'"']|$)'
 # ... what every later session of this user loads from ~/.claude, as the file
 # hook and the sandbox already refuse (T-03, T-05): the user's CLAUDE.md,
-# commands, agents, hooks, rules, output styles, workflows, plugins and key
-# bindings (a project's own .claude/commands and agents are project files),
-# and the guard's audit log.
-PROTECTED="$PROTECTED"'|'"$HOME_SPELL"'/\.claude/(CLAUDE\.md|commands|agents|hooks|rules|output-styles|workflows|plugins|keybindings\.json)([/[:space:]"'"'"';|&)]|$)|\.local/state/claude-guard([/[:space:]"'"'"';|&)]|$)'
+# skills, commands, agents, hooks, rules, output styles, workflows, plugins
+# and key bindings (a project's own .claude/skills, commands and agents are
+# project files, asked about below), and the guard's audit log.
+PROTECTED="$PROTECTED"'|'"$HOME_SPELL"'/\.claude/(CLAUDE\.md|skills|commands|agents|hooks|rules|output-styles|workflows|plugins|keybindings\.json)([/[:space:]"'"'"';|&)]|$)|\.local/state/claude-guard([/[:space:]"'"'"';|&)]|$)'
 # ... and the settings of the guard's launcher (mounts, environment and
 # policy of the next claude-guarded session) and, as Pi guard 22 does, of the
 # Pi packages (rpiv-*, ponytail, qmd): written or deleted, never by a session.
@@ -3017,8 +3017,9 @@ dotenv_read() {
 # install.sh) lacks setting.git_hardening=true (an install made with
 # --git-hardening-optional) and CLAUDE_GUARD_GIT_HARDENING=0 (claude-guarded's
 # setting.git_hardening=false); then they ask instead. A plain git push asks
-# in every spelling: the managed `Bash(git push *)` rule is prefix-based, so
-# `git -C . push`, `command git push` or `/usr/bin/git push` slip past it.
+# in every spelling (`git -C . push`, `command git push`, `/usr/bin/git push`):
+# the hook puts the question itself; the managed policy has no ask rules, and
+# a prefix-based `Bash(git push *)` rule would miss those spellings.
 #
 # Unlike the text backstops above, this judges git in command position only,
 # from a quote-aware tokenization: a commit message, a heredoc body, `echo` or
@@ -3962,20 +3963,21 @@ if [ -n "$DESTRUCTIVE" ]; then
     ask_later destructive "destructive action: $DESTRUCTIVE"
 fi
 [ -z "$GIT_FOUND_ASK" ] || ask_later git "$GIT_FOUND_ASK"
+# Strict: a vendored upload rule matched and no command was seen to send the
+# data to this machine (the curl is assembled, or hidden in code). Refused
+# before any question: a `git push` chained in front must not turn the
+# refusal into a question about git.
+if [ "$POLICY_MODE" = strict ] && [ "$STRICT_UPLOAD" = true ] &&
+    { [ "$UPLOAD_LOCAL" = false ] || [ "$SH_CODE" = true ]; }; then
+    _rid="${STRICT_REVIEW%%:*}"
+    deny_policy "${_rid#policy/}" "${STRICT_REVIEW#*: } (the strict policy refuses uploads of local data)"
+fi
 if [ -n "$ASK_RULE" ]; then
     ask "$ASK_RULE" "$ASK_REASON"
 elif [ "$POLICY_MODE" = strict ]; then
     # Strict: nothing runs unseen. What the rules above do not refuse is the
     # user's call, command by command; a vendored rule that matched is named.
     if [ -n "$STRICT_REVIEW" ]; then
-        # A vendored upload rule matched and no command was seen to send the
-        # data to this machine (the curl is assembled, or hidden in code).
-        if [ "$STRICT_UPLOAD" = true ]; then
-            if [ "$UPLOAD_LOCAL" = false ] || [ "$SH_CODE" = true ]; then
-                _rid="${STRICT_REVIEW%%:*}"
-                deny_policy "${_rid#policy/}" "${STRICT_REVIEW#*: } (the strict policy refuses uploads of local data)"
-            fi
-        fi
         ask "${STRICT_REVIEW%%:*}" "strict policy, flagged by $STRICT_REVIEW"
     else
         ask "" "strict policy: every command needs your confirmation"

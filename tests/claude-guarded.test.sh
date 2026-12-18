@@ -234,6 +234,7 @@ stage
 # --- refusals -------------------------------------------------------------------------------
 for cfg in "bogus.key=1" "setting.git_readonly=maybe" "setting.autoupdate=yes" "setting.git_hardening=on" "setting.network=bridge" "setting.security_policy=lax" \
     "env.pass=PATH" "env.pass=LD_PRELOAD" "env.pass=CLAUDE_CODE_SHELL_PREFIX" "env.pass=not-a-name" \
+    "env.pass=DISPLAY" "env.pass=WAYLAND_DISPLAY" "env.pass=XAUTHORITY" "env.pass=SUDO_ASKPASS" "env.pass=GIT_SSH_VARIANT" "env.pass=PERL5DB" \
     "mount.ro=~/.ssh" "mount.ro=~" "mount.rw=~/.local/bin" "mount.rw=~/.local/share/claude" \
     "agent.rw=skills" "agent.rw=a/b" "agent.tmp=skills"; do
     set_config "$cfg"
@@ -241,10 +242,16 @@ for cfg in "bogus.key=1" "setting.git_readonly=maybe" "setting.autoupdate=yes" "
 done
 set_config ""
 for line in "LD_PRELOAD=/x.so" "NODE_OPTIONS=--require=/x" "GIT_CONFIG_GLOBAL=/x" "BASH_ENV=/x" \
-    "CLAUDE_ENV_FILE=/x" "DISABLE_AUTOUPDATER=0" "not a pair" "1BAD=x"; do
+    "CLAUDE_ENV_FILE=/x" "DISABLE_AUTOUPDATER=0" "DISPLAY=:0" "XAUTHORITY=/x" "not a pair" "1BAD=x"; do
     set_env_file "$line"
     assert_eq "$(rc_l --check)" 2 "T-40 env file line '$line' is refused"
 done
+set_env_file "SOME_TOKEN=x"
+chmod 620 "$CONF/env"
+assert_eq "$(rc_l --check)" 2 "T-40 an env file writable by the group is refused"
+chmod 644 "$CONF/env"
+check "T-40 an env file readable by others only warns" quiet run_l --check
+check "T-40 ...and says so" has_text "readable by other users" "$(out_l --check)"
 set_env_file ""
 assert_eq "$(rc_l update)" 2 "T-40 'claude update' runs outside the sandbox"
 assert_eq "$(rc_l plugin install x)" 2 "T-40 'claude plugin' runs outside the sandbox"
@@ -613,6 +620,28 @@ rel_bwrap() {
 assert_eq "$(rc_of rel_bwrap)" 5 "T-40 a bwrap found through a relative PATH entry is refused"
 check_not "T-40 ...and never runs" test -e "$TMP/escaped"
 rm -f "$PROJ/bwrap" "$TMP/escaped"
+# T-04: an absolute project directory first on the caller's PATH (direnv's
+# PATH_add in an .envrc) is never searched by the launcher run without the
+# test seam: what it runs before anything else (readlink, id, getent) comes
+# from /usr/bin:/bin. (--help-guarded stops there: no install, no sandbox.)
+mkdir -p "$PROJ/planted" "$TMP/plainbin"
+for prog in readlink getent id dirname cat; do
+    printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$TMP/escaped-$prog" >"$PROJ/planted/$prog"
+    chmod +x "$PROJ/planted/$prog"
+done
+planted_path() {
+    (cd "$PROJ" && env -u CLAUDE_GUARD_TEST HOME="$U" PATH="$PROJ/planted:$PATH" \
+        bash "$LAUNCHER" --help-guarded >/dev/null 2>&1)
+}
+assert_eq "$(rc_of planted_path)" 0 "T-04 the launcher runs with a planted PATH"
+check_not "T-04 a program planted first on the caller's PATH never runs" \
+    compgen -G "$TMP/escaped-*"
+check "T-04 the launcher's own PATH is the system one" \
+    grep -qx 'TRUSTED_PATH=/usr/bin:/bin' "$LAUNCHER"
+# ...while a sourced launcher (install.sh user, the tests) keeps the caller's PATH.
+check "T-04 a sourced launcher leaves PATH alone" \
+    env PATH="$TMP/plainbin:/usr/bin:/bin" bash -c 'source "$1" && [ "${PATH%%:*}" = "$2" ]' _ "$LAUNCHER" "$TMP/plainbin"
+rm -rf "$PROJ/planted" "$TMP/plainbin" "$TMP"/escaped-*
 # setting.path: relative entries refused, empty ones (the current directory) dropped.
 set_config "setting.path=bin:/usr/bin"
 assert_eq "$(rc_l --check)" 2 "T-40 a relative setting.path entry is refused"

@@ -44,9 +44,11 @@ Details: [docs/POLICY.md](docs/POLICY.md).
 
 ## Quick start
 
-Requirements: `bash`, `node`, `timeout` and `jq` (or `python3`) in
-`/usr/bin:/bin`; `bwrap` for `claude-guarded`; `sudo` and `setpriv` for the
-root step.
+Requirements: `bash`, `node` (Node.js 22 or later) and `timeout` in
+`/usr/bin:/bin`, with `jq` or `python3` as the hooks' JSON parser (`node`
+alone also works); `bwrap` for `claude-guarded`; `sudo` (or `doas`) and
+`setpriv` for the root step. The full list is in
+[docs/INSTALL.md](docs/INSTALL.md#requirements).
 
 ```bash
 git clone -b solo-guard https://github.com/yukiteruamano/claude-dockerized.git claude-guard

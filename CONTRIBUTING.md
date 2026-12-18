@@ -12,13 +12,14 @@ CI runs all of these:
 
 ```bash
 # 1. Syntax
-for f in install.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
+for f in install.sh install-system.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh scripts/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
 node --check hooks/guard-eval.js
+node --check hooks/guard-audit.js
 node --check lib/render-managed-settings.js
+for f in tests/*.mjs tests/lib/*.mjs scripts/*.mjs; do node --check "$f"; done
 
-# 2. ShellCheck (any of these)
-shellcheck -x -S warning install.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
-uvx --from shellcheck-py shellcheck -x -S warning install.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
+# 2. ShellCheck (/usr/bin/shellcheck, else uvx --from shellcheck-py shellcheck)
+shellcheck -x -S warning install.sh install-system.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh scripts/*.sh tests/*.sh tests/lib/*.sh
 
 # 3. All test suites (Node.js 22+)
 bash tests/run-all.sh                 # guard, corpus, evaluator, installer, launcher, threat matrix

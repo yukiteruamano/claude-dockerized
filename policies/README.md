@@ -42,8 +42,10 @@ deadline that denies on expiry). `tests/guard-eval.test.mjs` checks that every r
 rule carries the `m` flag and still matches its attack.
 
 Upstream ships them for a different agent's plugin API, so instead of depending
-on that package, `install.sh` copies these files root-owned to
-`/opt/claude-guard/policies/` and our native hook
+on that package, the install copies the rule sets, `VERSION` and
+`LICENSE.opencode-policy` root-owned to `/opt/claude-guard/policies/`
+(`install.sh` stages them, the root step `install-system.sh` copies them; this
+README and `.upstream-version` stay in the repo) and our native hook
 (`hooks/claude-guard-bash.sh` via `hooks/guard-eval.js`) evaluates them with
 the same first-match semantics (`new RegExp(pattern, flags ?? "i")`).
 
@@ -81,7 +83,10 @@ rule is still the base's, a local change above is kept where upstream left the
 rule alone, and a rule both changed is a conflict that writes nothing (merge
 it by hand, keeping the `[{ "id", "pattern", "reason", "flags"? }]` shape).
 `--apply` bumps `VERSION` (a plain integer) and records the new base; then run
-the hook suites and update the list above. `./install.sh check` reports an
+the hook suites and update the list above. The script exits 0 when the vendored
+files are current, 1 when there is something to merge or review (also after a
+successful `--apply`: the change still needs its review and the suites), and 2
+on an error or a conflict. `./install.sh check` reports an
 installed copy that differs from the repo; rerun `./install.sh install` to
 refresh it.
 

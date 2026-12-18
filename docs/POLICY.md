@@ -10,7 +10,9 @@ policy modes differ. The rules for changing them are in
 ## Refused
 
 - **Secrets:** `.env*`, private keys, `auth.json`, credential stores (git,
-  npm, pypi, docker, gh, kube, gcloud, aws, netrc), shell history, Claude's
+  npm, pypi, docker, gh, kube, gcloud, aws, netrc), `~/.gitconfig` (it can
+  hold tokens and helpers; a sandboxed session gets a clean synthetic one),
+  shell history, Claude's
   own credentials, GnuPG private keys, the desktop keyring, `pass`, browser
   profiles, environment dumps, `/proc/*/environ`, cloud metadata endpoints.
 - **Destruction:** `rm -rf /` (and `find / -delete`), `mkfs`, `dd` onto a
@@ -55,16 +57,21 @@ policy modes differ. The rules for changing them are in
 - An MCP tool whose name says it deletes (`wp_delete_post`, `removeFile`).
 - A download piped into a shell or an interpreter (`curl … | sh`).
 - `docker`/`podman system prune`.
-- A path outside the project handed to an artifact or MCP tool.
+- A path outside the project (or in git metadata) handed to an artifact or
+  MCP tool: asked in every mode, `none` included (an LSP call only reads,
+  so only its secrets count).
 - Destructive actions:
   - a recursive delete of the project, the home, a parent of either, or
-    anything outside the project and the scratch dirs (`rm -rf ~`,
+    anything outside the project and the scratch dirs (`/tmp`, `/var/tmp`,
+    `/dev/shm` and the session's `/tmp/claude…`) (`rm -rf ~`,
     `rm -rf .`, `find ~ -delete`, `cd ~ && rm -rf *`);
   - discarding work: `git checkout -f`/`-- .`, `git restore .`,
     `git stash clear`, `git branch -D`, `git reflog expire`,
     `git gc --prune=now`, `git update-ref -d`, `git filter-branch`,
     `git rm -r .`;
-  - `shred`, `mv … /dev/null`, a `chmod -R 000`;
+  - `shred`, `mv … /dev/null`, a recursive `chmod` that takes permissions
+    away (`-R 000`, `-R go-rwx`, `-R a=`) from the project, a home, a
+    parent of either or anything outside the project;
   - overwriting an existing `.env` (shell or Write tool);
   - interpreter code that deletes the home or the working directory.
 
@@ -115,12 +122,12 @@ Data is left alone in every mode: a grep pattern (`grep -rn "rm -rf /" docs/`),
 a commit, tag or stash message, text echoed into a file and a here-document
 written by `cat`/`tee` are not commands. Piped to a shell, expanded
 (`echo $SECRET`) or next to a real command they are judged again. The corpus
-of everyday and hostile calls is `tests/fixtures/everyday-corpus.json`.
+of everyday and hostile calls is `tests/fixtures/guard-corpus.json` (with the shared corpus of pi-dockerized, `shared-corpus.json`, and the older `everyday-corpus.json` as regression suites).
 
 ## Hook version notes
 
-The hooks carry `CLAUDE_GUARD_VERSION` (bash hook 24, file hook 18 today).
-The message Claude gets names it with the rule (`[bash-v24:L1311]`).
+The hooks carry `CLAUDE_GUARD_VERSION` (bash hook 25, file hook 20 today).
+The message Claude gets names it with the rule (`[bash-v25:L1311]`).
 
 **Bash v17** (from pi-dockerized's guard 15): judged by command position
 after a quote-aware analysis, as described above.
@@ -266,3 +273,14 @@ after a quote-aware analysis, as described above.
   it is judged by that home's own list (`.claude`, `.config`, `.local`, …),
   not refused as "inside `~/.local`". Elsewhere in that dot-directory the
   project directory is still refused.
+
+**Bash v25, file v20** (the documentation audit after L7):
+
+- Strict refuses an upload of local data even when another part of the
+  command is asked about first (`git push && curl -T build.tar …`): the
+  refusal used to turn into that question.
+- The project's `.claude/skills` is asked about like `commands`, `agents`
+  and `workflows` (refused in strict): only `~/.claude/skills` in a home is
+  refused outright.
+- The file hook's refusals name its real version (`file-v20:…`; they said
+  `file-v18` since L3).
