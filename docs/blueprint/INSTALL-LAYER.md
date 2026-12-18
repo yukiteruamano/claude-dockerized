@@ -4,9 +4,13 @@ Part of the [Architecture Blueprint](../ARCHITECTURE_BLUEPRINT.md). Each
 entry follows the triad **What** / **How** / **Why**. User-facing install
 guide: [docs/INSTALL.md](../INSTALL.md).
 
-## 1. Installer (`install.sh`)
+## 1. Installer (`install.sh`, `install-system.sh`)
 
-### 1.1 Globals and arguments — `parse_args` (`install.sh:100-164`)
+Since L4 (R-27) every action of `install.sh` runs as the user: `install`
+stages and self-tests the guard, and the privilege tool (`sudo`, else
+`doas`) runs `install-system.sh` alone, which copies the stage (§1.4–1.5).
+
+### 1.1 Globals and arguments — `parse_args` (`install.sh:105-170`)
 
 - **What:** decides the action (`install|check|uninstall|user`) and the flags, and sets `HOOK_DIR`, `DEST` and `RECORDED`.
 - **How:**
@@ -31,6 +35,7 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 | `--prefix DIR` | moves the guard dir | Alternative location (see risk R-14 in [RISKS.md](RISKS.md)) |
 | `--root DIR` / `--staging` | scratch tree; no root, no chown | Tests |
 | `--dry-run` / `--remove` | `user`: show or remove without writing | |
+| `--print-auto-conf` | `user`: print `detect_auto_conf` alone | `autoinstall.sh --diff` compares it with `auto.conf` |
 
 ### 1.2 `target_user` (`:172-185`) and `collect_homes` (`:198-231`) — `[PARITY-CHECK]`
 
@@ -43,7 +48,7 @@ guide: [docs/INSTALL.md](../INSTALL.md).
   5. Alias `/home/X` if `real` is `/var/home/X` and resolves to the same place (`:219-224`, ostree).
   6. Alias `/run/host$real` if `stat -c %d:%i` matches (`:226-228`, the host as seen from the toolbox).
 - **Why:** in a toolbox the session reaches the real home and the toolbox home under several spellings. The hooks' path rules must recognize all of them.
-- **Toolbox:** with `sudo --preserve-env=HOME`, both the toolbox home and the real home are recorded with their aliases. With plain `sudo` (`HOME=/root`), `$HOME` is dropped: **the toolbox home is not recorded** (risk R-13).
+- **Toolbox:** `install` runs as the user from the toolbox, so `$HOME` is the toolbox home: both it and the real (passwd) home are recorded with their aliases. The plain-`sudo` case of R-13 (`HOME=/root`, the toolbox home dropped) is gone with the user-run install; `install` still warns when `$HOME` is empty or `/root` (a root `--staging` run), the launcher refuses a `$HOME` that is neither the passwd home nor recorded (`validate_home`, L3), and its diagnostics warn when the passwd home is not recorded.
 
 ### 1.3 `check_trusted_tools` (`:234-247`) and `hook-path` — `[CORE]`
 
@@ -51,21 +56,32 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 - **How:** `PATH=/usr/bin:/bin command -v …`. Writes `hook-path` = `/usr/bin:/bin`, and the hooks export that `PATH` (`hooks/claude-guard-bash.sh:53-57`).
 - **Why:** T-04. A malicious `~/.local/bin/jq` or `node` early on `PATH` cannot hijack the hooks.
 
-### 1.4 Atomic writes: `put_file` (`:260-267`), `put_text`, `make_dir` (`:277-283`), `claim_file` (`:286-296`) — `[CORE]`
+### 1.4 The stage — `do_install` (`install.sh:362-396`), `build_stage` (`:323`), `selftest_stage` (`:344`), `root_step` (`:272`) — `[CORE]`
 
-- **What:** writes each root-owned file without ever going through a symlink at the destination.
-- **How:** `mktemp` in the destination dir → `cat src >tmp` → `chmod` → `chown 0:0` (except staging) → `mv -fT tmp dst`. `make_dir` refuses a symlink. `claim_file` aborts if the destination exists and is not ours (marker `.installed-by-claude-guard`), unless `--force`, which does `cp -a f f.bak`.
-- **Why:** no TOCTOU window and no partial read by a concurrent hook. A foreign managed policy is not overwritten.
-
-### 1.5 `do_install` (`:339-393`)
-
-- **What:** installs in order: dirs → hooks (755/644) → policies → `bin/` → `config.example` → `system.conf` → `hook-path` → `policy-mode` → `homes` → marker → `managed-settings.json` → `CLAUDE.md` → `.claude-guard` → manifests.
+- **What:** as the user, builds the guard in `~/.cache/claude-guard/stage.XXXXXX` (`mktemp -d`, 0700) and proves it before root sees it.
 - **How:**
-  - The `rm -f "$RENDERED"` trap is global (`:346`).
-  - Rendering uses `node lib/render-managed-settings.js …` (`render_settings`, `:298-300`).
-  - At the end it removes `LEGACY_DIR` (`/etc/claude-code/hooks-guard`) or the previous `RECORDED` if it differs and is ours (`:373-379`).
+  - `require_user` (`:257`) refuses root (outside `--staging`) and a `claude-guarded` session.
+  - `build_stage`: `STAGE/guard` holds the hooks (755/644), `policies/`, `bin/`, `config.example`, `system.conf`, `hook-path`, `policy-mode`, `homes` and the marker; `STAGE/managed` the rendered `managed-settings.json` (`render_settings`, Node) and `CLAUDE.md`.
+  - `selftest_stage`: `bash -n`/`node --check` of the scripts, every JSON parses, and `smoke_all` (`:438`) runs the four canary calls of `check` on the staged hooks. A failure installs nothing.
+  - `root_step install --stage … --prefix …` runs `install-system.sh` through `sudo` (else `doas`); under `--staging` directly. The stage is removed by an `EXIT` trap; a real install ends with `install.sh check`.
+- **Why:** R-27. Rendering, Node and every check run with the user's privileges; root only copies.
+
+### 1.5 The root step — `install-system.sh` — `[CORE]`
+
+- **What:** the only code that runs as root (`#!/bin/bash -p`, `set -eu`, `PATH=/usr/bin:/bin`, `umask 022`, preload variables unset, nothing sourced).
+- **How:**
+  - `stage_reader` (`:152`): the stage must be a directory with `guard/` and `managed/`, owned by the user who called the privilege tool (`SUDO_UID`, `PKEXEC_UID`, `DOAS_USER`), not by root, not group/other-writable. It is read through `setpriv --reuid --regid --clear-groups --no-new-privs`: a link or a swapped file reaches only what that user can read.
+  - `check_stage_list` (`:198`): the stage holds exactly `GUARD_FILES` (path:mode), `GUARD_DIRS` and the two managed files; anything else is refused.
+  - `copy_in` (`:179`): each file into a root-owned `mktemp -d` beside the guard dir (`.claude-guard.new.*`), at most 4 MiB (`timeout 30 head -c`), `chmod`, `chown 0:0`, `mv -fT`.
+  - `check_copies` (`:228`), on the copies: `hook-path` is `/usr/bin:/bin`, `policy-mode` a known mode, `system.conf` only the floors, `homes` absolute paths, the marker a commit id, `managed-settings.json` valid JSON (`jq`, `python3 -I` or `node`) that wires both hooks of this `HOOK_DIR` with `onFailure: block` and no `disableAllHooks`.
+  - The manifests are computed from the copies; `claim_file` (`:140`) keeps a foreign managed file unless `--force` (`.bak`).
+  - `swap_in` (`:252`): `mv --exchange -T new HOOK_DIR` (coreutils ≥ 9.5), else two renames (the hooks fail closed in between); a guard dir that is not ours and not empty is refused. Then the managed files and `.claude-guard` are renamed into `/etc/claude-code`, and `LEGACY_DIR` or the previous `RECORDED` is removed if ours.
+- **Why:** Pi's model (`install-system.sh`): root runs no repository code but this closed copier, never a stage file, never Node on repository input.
+
+### 1.5b `--prefix` moves and migration
+
+- **What:** a `--prefix` change or a pre-`/opt` install (`/etc/claude-code/hooks-guard`) is replaced, and the old guard dir removed when it carries the marker.
 - **Why:** migration from older installs and `--prefix` moves.
-- **`[PARITY-CHECK]`:** this installer **runs repository code as root** (the Node renderer, under `sudo`). `pi-dockerized/install-system.sh` only copies a whitelisted file list and swaps the whole tree atomically with `mv --exchange`.
 
 ### 1.6 `system_conf` (`:304-313`) — floors — `[CORE]`
 
@@ -73,7 +89,7 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 - **Why:** root-owned floors the user config cannot lower. Read by the launcher (`load_system_floors`) and by the bash hook (`hooks/claude-guard-bash.sh:2406-2410`, `git_hardening`).
 - **`[PARITY-CHECK]`:** Pi's `system.conf` also carries `setting.security_policy`; here the mode lives in `policy-mode`.
 
-### 1.7 Manifests: `write_manifests` (`:317-326`) / `manifests_ok` (`:329-337`) — `[CORE]`
+### 1.7 Manifests: written by `install-system.sh` `do_install` / `manifests_ok` (`install.sh:310`) — `[CORE]`
 
 - **What:**
   - `manifest.sha256`: the sha256 of every file in the guard dir, except the two manifests.
@@ -81,20 +97,20 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 - **How:** `find … -printf '%P\n' | LC_ALL=C sort`. The name list (`cut -c67-`) must match the files present exactly; then `sha256sum --quiet --strict -c`.
 - **Why:** detects a file added, changed or removed (T-15). The launcher repeats it before every session (`verify_manifest`).
 
-### 1.8 `do_check` (`:436-491`) — no root
+### 1.8 `do_check` (`:451-502`) — no root
 
 - **What:**
   - `check_owner` on every file (uid 0, not group/other-writable, not a symlink) and `check_ancestors` up to `/`.
   - `cmp -s` of every file against the repo, and `system.conf` limited to the 3 known lines.
   - Re-render of the managed policy: `--no-autoupdate`, `--allow-user-hooks` and `--allow-dbus` are inferred from the installed JSON, and the comparison is byte for byte.
   - `manifests_ok`.
-  - Smoke tests: `git status`/`ls -la`→0, `cat ~/.ssh/id_ed25519`→2, Write in the project→0, Write to `${HOMES[0]}/.bashrc`→2.
+  - Smoke tests (`smoke_all`, shared with the stage self-test): `ls -la`→0, `cat ~/.ssh/id_ed25519`→2, Write in the project→0, Write to `${HOMES[0]}/.bashrc`→2. The smoke project is a `mktemp -d` in `$TMPDIR` (R-26, accepted: the hooks refuse a project under `~/.cache`).
 - **Why:** verification independent of the launcher.
 - **Toolbox:**
   - uid 0 inside the toolbox is the user on the host. "Root-owned" only holds inside the container's user namespace; from the host, `/opt/claude-guard` is editable through podman's storage (documented residual risk, THREAT-MODEL §5).
   - Run *inside* a `claude-guarded` sandbox, `check` sees uid 65534 everywhere (bwrap mapping) and reports false positives.
 
-### 1.9 `do_user` (`:826-943`) and `detect_auto_conf` (`:590-804`) — `[CORE]` + `[AGENT-SPECIFIC]`
+### 1.9 `do_user` (`:819-940`) and `detect_auto_conf` (`:583-800`) — `[CORE]` + `[AGENT-SPECIFIC]`
 
 - **What:** sets up the user side without root.
   - Link `~/.local/bin/claude-guarded`.
@@ -114,12 +130,12 @@ guide: [docs/INSTALL.md](../INSTALL.md).
 - **Why:** the sandbox shows only what is mounted. This detection makes toolchains and MCP servers work without hand-editing the config.
 - **`[PARITY-CHECK]`:**
   - Pi adds `agent.rw=` for *every* unknown directory of its agent dir, and `config.ro/rw=` keys; neither exists here.
-  - The verification directory uses the `/tmp` shared with the host; Pi uses `~/.cache/pi-guard/verify.*`.
+  - The verification directory uses the `/tmp` shared with the host (private through `mktemp -d`); Pi uses `~/.cache/pi-guard/verify.*`. Kept on purpose: the launcher and the file hook refuse a project under `~/.cache` (R-26 accepted, [DIVERT D-13](../../DIVERT.md)).
   - A failed `check` here is exit 1; in Pi it is only a warning.
 
-### 1.10 `do_uninstall` (`:493-524`)
+### 1.10 `do_uninstall` (`install.sh:504`, `install-system.sh:331`)
 
-- **What:** removes the guard dir if it is ours, `managed-settings.json` (only if it still names `claude-guard-bash.sh`), `CLAUDE.md` (if identical or its first line matches) and `.claude-guard`. Restores the `.bak` files and runs `rmdir` on `/etc/claude-code` if empty.
+- **What:** `install.sh uninstall` (as the user) calls the root step, which removes the guard dir if it is ours, `managed-settings.json` (only if it still names `claude-guard-bash.sh`), `CLAUDE.md` (if its hash is the one `managed.sha256` recorded, or its first line is the rules' heading) and `.claude-guard`. Restores the `.bak` files and runs `rmdir` on `/etc/claude-code` if empty.
 - **Note:** it does not touch the user side; `~/.local/bin/claude-guarded` dangles until `install.sh user --remove`.
 
 ## 2. Managed policy (`config/managed-settings.json` + `lib/render-managed-settings.js`) — `[AGENT-SPECIFIC]`

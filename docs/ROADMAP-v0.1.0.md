@@ -20,7 +20,8 @@ Ground rules:
   the release tag sits on top (`claude-guard v0.1.0 (bash vN, file vM)`).
 - **⟳ Reinstall points.** The installed guard judges the session that edits
   this repository. At the marked points the maintainer runs
-  `sudo --preserve-env=HOME ./install.sh install`.
+  `./autoinstall.sh` (or `./install.sh install`) as themselves, outside the
+  session (before L4: `sudo --preserve-env=HOME ./install.sh install`).
 
 Status marks: `[ ]` to do, `[x]` done, `[~]` in progress, `[-]` dropped (with
 the reason, or moved to DIVERT).
@@ -183,20 +184,25 @@ the reason, or moved to DIVERT).
 
 ## L4 — Installer
 
-- [ ] 30. R-27: minimal root step. The user prepares the stage (render,
+- [x] 30. R-27: minimal root step. The user prepares the stage (render,
   self-test); root copies a closed list of files, runs no repository code,
   and swaps the tree with `mv --exchange` (coreutils ≥ 9.5; a fallback when
-  missing).
-- [ ] 31. R-26: `user`/`check` verification under
-  `~/.cache/claude-guard/verify.*`.
-- [ ] 32. R-13: warn in `install` and `doctor` when the toolbox home is not
-  in `homes`.
-- [ ] 33. Guided `autoinstall.sh` (prerequisites, questions, floor-change
+  missing). Done: `install-system.sh`, which reads the stage as its owner
+  (`setpriv`); `install.sh install` and `uninstall` run as the user and
+  call `sudo` for it.
+- [-] 31. R-26: `user`/`check` verification under
+  `~/.cache/claude-guard/verify.*`. Dropped (maintainer's decision): the
+  launcher and the file hook refuse a project in `~/.cache`; the private
+  `mktemp -d` in `$TMPDIR` stays, R-26 accepted ([DIVERT D-13](../DIVERT.md)).
+- [x] 32. R-13: warn in `install` and `doctor` when the toolbox home is not
+  in `homes`. The user-run install records it by construction.
+- [x] 33. Guided `autoinstall.sh` (prerequisites, questions, floor-change
   confirmation, every option, `--help`), `autoinstall.sh --diff`,
   `install.sh --print-auto-conf`, `setting_defaults` and
   `CONFIG_LIST_KEYS` with a test that keeps them in step with
-  `load_config_file`.
-- [ ] 34. `policies/.upstream-version` and `scripts/refresh-policies.sh`.
+  `load_config_file`. Also `--dry-run` and `--accept-weaker`.
+- [x] 34. `policies/.upstream-version` and `scripts/refresh-policies.sh`
+  (with `scripts/policy-merge.mjs` and `tests/refresh-policies.test.sh`).
 
 ⟳ **Reinstall 2.**
 

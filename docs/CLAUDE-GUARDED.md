@@ -22,7 +22,7 @@ Log in with a plain `claude` once before the first sandboxed session.
 
 | Protection | How |
 |---|---|
-| Guard integrity | Before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by `install.sh`, hook self-test (exit 5 on any failure) |
+| Guard integrity | Before every start: every file of `/opt/claude-guard` and `/etc/claude-code` root-owned and not writable, every directory above them too, SHA-256 manifests written by the root step (`install-system.sh`), hook self-test (exit 5 on any failure) |
 | End-to-end check | Inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it; a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
 | Clean environment | Rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows. Handed to bubblewrap on a descriptor: no value is on a command line. `TMPDIR` is `/tmp/claude` |
 | Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, `/var/mnt`, the host's journal and core dumps. Writable: the project, `/tmp`, `~/.npm` and `~/.cache` (see `setting.cache`), the toolchain homes only with `setting.tool_homes=rw`, and Claude Code's runtime state. `hide=` hides a directory or masks a file |

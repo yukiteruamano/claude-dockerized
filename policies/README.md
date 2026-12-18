@@ -71,9 +71,17 @@ The tool rules judge the command without its data words (`CGB_DATA`: grep patter
 commit messages, text echoed or here-documented into a file are blanked by the
 hook), the prompt-injection rules its literal form (`CGB_LITERAL`).
 
-To refresh the rules, replace the JSON files here (keeping the
-`[{ "id", "pattern", "reason", "flags"? }]` shape), re-apply the local changes
-above, and bump `VERSION` (a plain integer). `./install.sh check` reports an
+To refresh the rules, run `scripts/refresh-policies.sh` (a report) and then
+`scripts/refresh-policies.sh --apply`. `.upstream-version` names the release
+the vendored files come from (`opencode-policy` 0.1.4) and its sha512; the
+script downloads that release and the new one (checked against the registry's
+integrity, unpacked and read as JSON only) and merges each rule set by id
+(`scripts/policy-merge.mjs`): an upstream change is taken where the vendored
+rule is still the base's, a local change above is kept where upstream left the
+rule alone, and a rule both changed is a conflict that writes nothing (merge
+it by hand, keeping the `[{ "id", "pattern", "reason", "flags"? }]` shape).
+`--apply` bumps `VERSION` (a plain integer) and records the new base; then run
+the hook suites and update the list above. `./install.sh check` reports an
 installed copy that differs from the repo; rerun `./install.sh install` to
 refresh it.
 

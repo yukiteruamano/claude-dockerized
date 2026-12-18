@@ -789,6 +789,33 @@ check "T-40 install.sh --help prints no code" lacks_text "REPO_ROOT=" "$out"
 printf 'line one\nthe reason\n' >"$TMP/fail.log"
 slp="$(bash -c "$(sed -n '/^show_log_problems() {/,/^}/p' "$INSTALLER")"'; show_log_problems ERROR "$1" 2>&1' _ "$TMP/fail.log")"
 check "T-40 install.sh shows the log's tail when nothing matches" has_text "    the reason" "$slp"
+# setting_defaults and CONFIG_LIST_KEYS name exactly the keys load_config_file
+# reads (autoinstall.sh --diff relies on them), and every concrete default is
+# a value it accepts.
+keys_read="$(sed -n '/^load_config_file() {/,/^}/p' "$LAUNCHER" | grep -oE '^ +(setting\.[a-z_]+|[a-z]+\.[a-z]+|hide)\)' | tr -d ' )' | LC_ALL=C sort)"
+keys_known="$(env bash -c 'source "$1"; setting_defaults | cut -d= -f1; printf "%s\n" "${CONFIG_LIST_KEYS[@]}"' _ "$LAUNCHER" 2>/dev/null | LC_ALL=C sort)"
+check "T-40 load_config_file reads keys" test -n "$keys_read"
+assert_eq "$keys_known" "$keys_read" "T-40 setting_defaults and CONFIG_LIST_KEYS cover exactly the config keys"
+env bash -c 'source "$1"; setting_defaults | grep -v "=@"' _ "$LAUNCHER" >"$TMP/defaults.conf" 2>/dev/null
+check "T-40 the concrete defaults load as a config" env HOME="$U" bash -c 'source "$1"; load_config_file "$2"' _ "$LAUNCHER" "$TMP/defaults.conf"
+# autoinstall.sh --diff: a read-only report of the config against those
+# defaults and of auto.conf against what the shell detects now.
+cp "$CONF/config" "$TMP/config.saved"
+set_config "setting.network=host" "setting.cache=persist" "mount.ro=~/tools" "setting.bogus=1"
+diff_out() {
+    (cd "$TMP" && env HOME="$U" PATH="$U/.local/bin:$U/tools/bin:$PATH" FOO_API_KEY=k1 CLAUDE_GUARD_TEST=1 \
+        CLAUDE_GUARD_TEST_ROOT="$TREE" NO_COLOR=1 "$REPO_DIR/autoinstall.sh" --diff 2>&1)
+}
+out="$(diff_out)"
+check "T-40 autoinstall --diff names a line that repeats the default" has_text "setting.network=host is the default" "$out"
+check "T-40 autoinstall --diff shows a changed setting with its default" has_text "setting.cache=persist (default: session under strict, persist otherwise)" "$out"
+check "T-40 autoinstall --diff shows list entries" has_text "mount.ro=~/tools (adds to the list)" "$out"
+check "T-40 autoinstall --diff flags an unknown key" has_text "setting.bogus is not a key" "$out"
+check "T-40 autoinstall --diff finds auto.conf current" has_text "  current" "$out"
+check "T-40 autoinstall --diff reads the staged install" has_text "$GUARD: policy balanced" "$out"
+check "T-40 install.sh --print-auto-conf prints the detection only" has_line "env.pass=FOO_API_KEY" \
+    "$(cd "$TMP" && env HOME="$U" FOO_API_KEY=k1 "$INSTALLER" --print-auto-conf --root "$TREE" --staging 2>/dev/null)"
+cp "$TMP/config.saved" "$CONF/config"
 
 # --- dotenv files, file hides, the audit log and the diagnostics -------------------------------
 # The project's dotenv files read as empty in the session (setting.dotenv):
@@ -892,6 +919,7 @@ rm -f "$AUDIT_DIR"
 # Diagnostics (--check): what the session will find of the project's tools.
 out="$(out_l --check)"
 check "T-40 --check ends with the diagnostics" has_text "Diagnostics (what the session will find):" "$out"
+check "R-13 a home install.sh recorded is not reported" lacks_text "is not among the homes the guard recorded" "$out"
 : >"$PROJ/main.go"
 : >"$PROJ/go.mod"
 mkdir -p "$U/gohome/bin"

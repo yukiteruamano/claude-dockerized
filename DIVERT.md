@@ -45,6 +45,7 @@ Rules:
 | D-10 | Agent paths in the shared corpus | `~/.claude`, `.claude/`, `.mcp.json` | `~/.pi/agent`, `.pi/`, `.agents/` |
 | D-11 | The environment filtered to the agent's prefix | `env \| grep ^CLAUDE_` refused | `env \| grep ^PI_` allowed |
 | D-12 | `hide=` inside the agent's directory | refused for all of `~/.claude` and `~/.claude.json` | re-applied over the agent binds, refused only for what the session is judged by |
+| D-13 | Install verification project | a private `mktemp -d` in `$TMPDIR` | `~/.cache/pi-guard/verify.*` |
 
 ## D-1 — Install modes `[AGENT-SPECIFIC]`
 
@@ -52,10 +53,10 @@ Rules:
 
 | | claude-dockerized | pi-dockerized |
 |---|---|---|
-| Modes | **one**: root install (`sudo --preserve-env=HOME ./install.sh install`) + `./install.sh user` for the launcher's user side | **two**: `./install.sh --user` (user-owned, no root) and `./install.sh --system` (root-owned `/opt/pi-guard`, recommended) |
+| Modes | **one**: a root-owned install (`./install.sh install`, run as the user, `sudo` for the root step) + `./install.sh user` for the launcher's user side | **two**: `./install.sh --user` (user-owned, no root) and `./install.sh --system` (root-owned `/opt/pi-guard`, recommended) |
 | Where the guard lives | `/opt/claude-guard/` (hooks, evaluator, policies) | user mode: the agent dir; system mode: `/opt/pi-guard/` |
 | Where the policy lives | `/etc/claude-code/managed-settings.json` and `/etc/claude-code/CLAUDE.md` | `site.json` and the extension's settings |
-| Root step | `install.sh install` (today it runs repository code as root: R-27, to be reduced to a minimal step, ROADMAP L4) | `install-system.sh` copies a checked stage and swaps it in with `mv --exchange`; it runs no repository code |
+| Root step | `install-system.sh` (since L4, R-27): copies the stage's closed list, read as the stage owner (`setpriv`), and swaps it in with `mv --exchange`; it runs no other repository code | `install-system.sh` copies a checked stage and swaps it in with `mv --exchange`; it runs no repository code |
 | Staging | `--staging --root DIR` | `--dry-run` |
 
 **Why.** On Linux, Claude Code reads its managed policy **only** from
@@ -213,3 +214,16 @@ or read-only already (settings, `CLAUDE.md`, rules, skills, agents,
 commands, hooks, plugins). Cost: none for security, hiding there only ever
 removed something from the session; a user who wants an entry out of the
 session moves it out of `~/.claude`.
+
+## D-13 — The install verification project stays in `$TMPDIR` `[PARITY-CHECK]`
+
+`install.sh user` checks the launcher from an empty project (`--check`, then
+`--version` in the sandbox), and `install.sh check` and the stage self-test
+run their canary calls with one. Pi makes that project under
+`~/.cache/pi-guard/verify.*`. Claude keeps a `mktemp -d` (0700, random
+name) in `$TMPDIR`, which a toolbox shares with the host (R-26, accepted for
+v0.1.0, L4 step 31): both the launcher and the file hook refuse a project
+inside `~/.cache` (and every dot-directory of their list), and an
+exception for one subdirectory would loosen a rule the sessions rely on and
+sit inside `CACHE_HIDDEN`. Cost: a host process of the same user can see the
+empty directory for the seconds it exists; nothing secret is put there.

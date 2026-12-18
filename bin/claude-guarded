@@ -477,6 +477,31 @@ trim() {
     printf '%s' "${s%"${s##*[![:space:]]}"}"
 }
 
+# The default of every setting.* key, one key=value per line: what the
+# launcher does when no config sets it. `@installed` is the install's policy
+# mode, `@policy` the policy's choice (setting.cache: session under strict,
+# persist otherwise). CONFIG_LIST_KEYS add to a list instead (default: the
+# launcher's own entries). `autoinstall.sh --diff` compares a config with
+# them; claude-guarded.test.sh keeps both in step with load_config_file.
+setting_defaults() {
+    printf '%s\n' \
+        setting.security_policy=@installed \
+        setting.git_readonly=true \
+        setting.git_hardening=true \
+        setting.autodetect=true \
+        setting.ssh_agent=false \
+        setting.gpg_agent=false \
+        setting.autoupdate=false \
+        setting.network=host \
+        setting.dotenv=mask \
+        setting.tool_homes=ro \
+        setting.cache=@policy \
+        "setting.env_file=~/.config/claude-guard/env" \
+        "setting.path=~/.local/bin:/usr/local/bin:/usr/bin:/bin"
+}
+# shellcheck disable=SC2034 # read by autoinstall.sh --diff and the tests
+CONFIG_LIST_KEYS=(env.pass mount.ro mount.rw mount.tool agent.rw agent.tmp hide)
+
 # Usage: load_config_file <file>
 load_config_file() {
     local file="$1" line key value lineno=0 where
@@ -2664,6 +2689,10 @@ doctor() {
     local f
     DOCTOR_WARNINGS=0
     info "Diagnostics (what the session will find):"
+    # R-13: a home install.sh did not record (installed from the host, or
+    # with another $HOME) has no audit log and no alias protection.
+    installed_home "$HOME_REAL" ||
+        doctor_warn "this home ($HOME_REAL) is not among the homes the guard recorded: the hooks keep no audit log for it and do not know its other spellings; reinstall from this toolbox (./install.sh install, as yourself)"
     doctor_languages
     doctor_venv
     doctor_mcp
@@ -2774,7 +2803,7 @@ main() {
         return 0
     fi
     [ -n "$GUARD_DIR" ] && [ -d "$GUARD_DIR" ] ||
-        die "$E_GUARD" "claude-guard is not installed (sudo --preserve-env=HOME ./install.sh install)"
+        die "$E_GUARD" "claude-guard is not installed (./install.sh install, as yourself)"
     # Only the installed launcher runs: another copy (the repo's) hands over.
     local installed="$GUARD_DIR/bin/claude-guarded"
     [ -x "$installed" ] || die "$E_GUARD" "$installed is missing; reinstall the guard"

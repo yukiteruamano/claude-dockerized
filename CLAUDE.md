@@ -21,9 +21,13 @@ usually active, and sessions often run inside `claude-guarded`
   `python3 - <<'EOF'` patches and `sed -i` expressions that contain attack
   text are judged as code and refused. Write test inputs and helper scripts
   to the scratchpad with Write and pass their paths as arguments.
-- **You cannot install.** Installing needs root, which a session never has.
-  When a change must be installed to take effect, tell the user to run
-  `sudo --preserve-env=HOME ./install.sh install`.
+- **You cannot install.** The root step needs `sudo`, which a session never
+  has (and `install.sh install` refuses inside `claude-guarded`). When a
+  change must be installed to take effect, tell the user to run
+  `./install.sh install` (as themselves, from the toolbox, outside the
+  session) or `./autoinstall.sh`.
+- **ShellCheck file by file.** One `shellcheck` call over every script was
+  killed (SIGKILL) inside the sandbox; one call per file passes.
 
 ## Quirks inside a `claude-guarded` session
 

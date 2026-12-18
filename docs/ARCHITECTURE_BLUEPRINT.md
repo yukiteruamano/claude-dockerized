@@ -86,8 +86,10 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 
 | File | Responsibility (one line) | Class |
 |---|---|---|
-| `install.sh` (952) | Installs (as root) the guard in `/opt/claude-guard` + the policy in `/etc/claude-code`. Subcommands `check`, `uninstall`, and `user` (user side: link, `~/.config/claude-guard`, `auto.conf`) | CORE + AGENT |
-| `autoinstall.sh` (133) | Shortcut: `sudo --preserve-env=HOME ./install.sh install` + `./install.sh user` + `claude-guarded --check`; refuses root and `CLAUDE_GUARDED=1`. Pi's is a guided front end with `--diff` ([PARITY.md §1.2](blueprint/PARITY.md#12-installer-policy-and-guard)) | CORE (≠ pi) |
+| `install.sh` (~920) | Run as the user: `install` renders and self-tests a stage, then calls `sudo install-system.sh`; `check`, `uninstall`, `user` (link, `~/.config/claude-guard`, `auto.conf`) and `--print-auto-conf` | CORE + AGENT |
+| `install-system.sh` (~330) | The root step alone (R-27): copies the stage's closed list with the stage owner's privileges, checks the config files, writes the manifests, swaps the guard dir in (`mv --exchange`); `uninstall` | CORE (Pi's `install-system.sh` model) |
+| `autoinstall.sh` (~470) | Guided front end: prerequisites, questions (the current install's choices as defaults), floor-change confirmation, `--dry-run`, then install + user + `--check`; `--diff` reports the config against `setting_defaults` and `auto.conf` against `--print-auto-conf` | CORE |
+| `scripts/refresh-policies.sh` + `policy-merge.mjs` | Three-way merge, by rule id, of the vendored rule sets with a newer `opencode-policy` release (base: `policies/.upstream-version`) | CORE |
 | `bin/claude-guarded` (2658) | Launcher: config layers, fail-closed preflight, `bwrap` construction, clean environment, e2e, diagnostics, post-session reports | CORE + AGENT |
 | `bin/claude-guarded-e2e` (136) | Runs *inside* the sandbox: managed-policy wiring, allow/ask/deny canaries, hidden keys, ssh, `claude --version` | AGENT |
 | `hooks/claude-guard-bash.sh` (3229) | Bash `PreToolUse` hook: quote-aware analysis, vendored rules, text backstops, destructive catalog, git hardening, exfiltration (strict) | CORE (engine) + AGENT (Claude paths) |
@@ -217,16 +219,17 @@ Step by step, in the real order of `main`:
     for the next start. The bwrap status is the launcher's status (129 or
     143 after `HUP`/`TERM`).
 
-### 1.4 Install flow (once, as root)
+### 1.4 Install flow (as the user; root for one step)
 
 ```mermaid
 flowchart LR
-    U["user in the toolbox"] -->|"sudo --preserve-env=HOME ./install.sh install"| I1["require_root, check_trusted_tools with PATH=/usr/bin:/bin"]
+    U["user in the toolbox"] -->|"./install.sh install (or ./autoinstall.sh)"| I1["require_user, check_trusted_tools with PATH=/usr/bin:/bin"]
     I1 --> I2["collect_homes → homes"]
-    I2 --> I3["render-managed-settings.js → RENDERED"]
-    I3 --> I4["put_file for every file: mktemp, chmod, chown 0:0, mv -fT"]
-    I4 --> I5["write_manifests: manifest.sha256, managed.sha256"]
-    I5 --> I6["remove a previous guard dir, legacy or another --prefix, if it is ours"]
+    I2 --> I3["build_stage in ~/.cache/claude-guard/stage.*: files, render-managed-settings.js"]
+    I3 --> I4["selftest_stage: parse, JSON, the four canary calls"]
+    I4 -->|"sudo"| R1["install-system.sh: closed list read via setpriv, config files checked"]
+    R1 --> R2["manifests from the root-owned copies; mv --exchange; managed files renamed in"]
+    R2 --> I6["remove a previous guard dir, legacy or another --prefix, if it is ours; install.sh check"]
     U -->|"./install.sh user, no root"| U1["~/.local/bin link, config and env once, auto.conf always"]
     U1 --> U2["claude-guarded --check in a temporary project; then --version inside bwrap"]
 ```

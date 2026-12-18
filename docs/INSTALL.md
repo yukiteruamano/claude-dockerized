@@ -9,9 +9,14 @@ Code's own features, and its limits. The sandbox launcher's user guide is
 - On the system path (`/usr/bin:/bin`, never nvm or `~/.local/bin`): `bash`,
   `node`, `timeout` (coreutils) and a JSON parser (`jq` or `python3`; `node`
   also works).
-- Root to install (inside a toolbox, its own privilege tool).
+- `sudo` (or `doas`) for the root step (inside a toolbox, its own), and
+  `setpriv` (util-linux), with which the root step reads the stage.
+  coreutils 9.5 or later swaps the guard directory in atomically
+  (`mv --exchange`); older ones use two renames.
 - For `claude-guarded`: `bwrap` (bubblewrap; present in every Fedora
   toolbox).
+
+`./autoinstall.sh` checks all of these before it changes anything.
 
 ```bash
 sudo dnf install -y nodejs jq        # Fedora / toolbox, if missing
@@ -22,18 +27,39 @@ sudo dnf install -y nodejs jq        # Fedora / toolbox, if missing
 ```bash
 git clone -b solo-guard https://github.com/yukiteruamano/claude-dockerized.git claude-guard
 cd claude-guard
-sudo --preserve-env=HOME ./install.sh install
-./install.sh check                   # no root needed
-./install.sh user                    # the claude-guarded side, as yourself
+./autoinstall.sh                     # asks, installs, sets up claude-guarded, checks
 ```
 
-`./autoinstall.sh [OPTIONS]` runs the same three steps and then
-`claude-guarded --check`.
+or the steps by hand, all as yourself (never with `sudo` in front):
 
-`--preserve-env=HOME` keeps the toolbox home, so both it and the real home
-(`/var/home/<user>`) land in `homes`; or pass homes with `--home DIR`.
-Restart running Claude Code sessions afterwards; `/hooks` shows the two
-guard hooks.
+```bash
+./install.sh install                 # stage, self-test, then sudo for the root step
+./install.sh user                    # the claude-guarded side
+claude-guarded --check
+```
+
+`install` renders the managed policy and builds the guard in a stage under
+`~/.cache/claude-guard/stage.*`, runs the four canary calls of `check` on the
+staged hooks, and only then calls `sudo ./install-system.sh`. That root step
+runs nothing from the stage or the repository: it copies a closed list of
+files (read with your privileges, so a link in the stage reaches nothing you
+cannot read), checks the small configuration files, writes the manifests and
+swaps the guard directory in with `mv --exchange`. `install` ends with
+`./install.sh check`. Run it from the toolbox you start Claude Code in: its
+`$HOME` and your passwd home (`/var/home/<user>`) land in `homes`; pass more
+with `--home DIR`. Restart running Claude Code sessions afterwards; `/hooks`
+shows the two guard hooks.
+
+`autoinstall.sh` asks about the options not given on its command line (the
+current install's choices are the defaults of an update), and before it
+lowers a floor of the current install (a weaker policy mode, a writable
+`.git`, optional git hardening, the network back, user hooks, D-Bus) it asks
+you to type `lower`; with `--yes` it needs `--accept-weaker` instead.
+`--dry-run` stops after the plan. `./autoinstall.sh --diff` changes nothing:
+it reports each line of `~/.config/claude-guard/config` against the
+launcher's defaults (a line that repeats a default, an unknown key) and
+`auto.conf` against what the current shell detects
+(`./install.sh --print-auto-conf`).
 
 | Option | Effect |
 |--------|--------|
@@ -59,7 +85,7 @@ guard hooks.
 | `/opt/claude-guard/homes` | the homes the file hook protects |
 | `/opt/claude-guard/bin/claude-guarded`, `claude-guarded-e2e` | the sandbox launcher and its end-to-end check |
 | `/opt/claude-guard/system.conf`, `config.example` | the launcher's install-wide floors and the user config template |
-| `/opt/claude-guard/manifest.sha256`, `managed.sha256` | hashes of the install, checked by the launcher before every start |
+| `/opt/claude-guard/manifest.sha256`, `managed.sha256` | hashes of the install, written by the root step and checked by the launcher before every start |
 | `/etc/claude-code/managed-settings.json` | managed policy rendered from `config/managed-settings.json` by `lib/render-managed-settings.js`; wires the hooks in `/opt/claude-guard` |
 | `/etc/claude-code/CLAUDE.md` | session rules (`config/session-rules.md`) |
 | `/etc/claude-code/.claude-guard` | where the guard is installed (`check` and `uninstall` read it) |
@@ -74,12 +100,16 @@ is upgraded in place by `install`.
 ## Update and remove
 
 ```bash
-git pull && sudo --preserve-env=HOME ./install.sh install
+git pull && ./autoinstall.sh   # or: ./install.sh install (keeps nothing you do not pass again)
 ./install.sh check            # exit 1 and a list when anything differs from the repo
 ./install.sh user             # refresh auto.conf after installing new tools
+./autoinstall.sh --diff       # your config and auto.conf against the defaults
 ./install.sh user --remove    # remove the user side (link, auto.conf)
-sudo ./install.sh uninstall   # remove the guard, restoring --force backups
+./install.sh uninstall        # remove the guard (sudo for the root step), restoring --force backups
 ```
+
+An earlier `sudo ./install.sh install` is refused now: run every action as
+yourself.
 
 ## Compatibility with Claude Code features
 

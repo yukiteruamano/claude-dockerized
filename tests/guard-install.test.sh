@@ -201,11 +201,108 @@ if [ -L /home ] && [ "$(readlink -f /home)" = /var/home ] && [ -d "/var/home/$(i
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-    out="$("$INSTALLER" install --root "$TMP/needs-root" 2>&1)"
-    check_not "T-38 a real install needs root" test -e "$TMP/needs-root"
-    check "T-38 the refusal says how to run it" has_text "needs root" "$out"
+    # R-27: install runs as the user and calls the privilege tool for
+    # install-system.sh alone (a stub here, which records and refuses).
+    mkdir -p "$TMP/stubsudo"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s"\nexit 1\n' "$TMP/sudo-args" >"$TMP/stubsudo/sudo"
+    chmod +x "$TMP/stubsudo/sudo"
+    # (CLAUDE_GUARDED unset: this suite may run inside a claude-guarded session)
+    out="$(env -u CLAUDE_GUARDED PATH="$TMP/stubsudo:$PATH" HOME="$FAKE_HOME" "$INSTALLER" install --root "$TMP/needs-root" 2>&1)"
+    check_not "R-27 nothing is installed when the root step fails" test -e "$TMP/needs-root/opt/claude-guard"
+    check "R-27 the privilege tool runs install-system.sh" has_line "$REPO_DIR/install-system.sh" "$(cat "$TMP/sudo-args" 2>/dev/null)"
+    check "R-27 ...with the stage" has_line "--stage" "$(cat "$TMP/sudo-args" 2>/dev/null)"
+    check "R-27 the failure is reported" has_text "root step failed" "$out"
+    check_not "R-27 the stage is removed afterwards" compgen -G "$FAKE_HOME/.cache/claude-guard/stage.*"
+    out="$(CLAUDE_GUARDED=1 HOME="$FAKE_HOME" "$INSTALLER" install --root "$TMP/needs-root" 2>&1)"
+    check "R-27 a real install is refused inside a claude-guarded session" has_text "claude-guarded session" "$out"
+    out="$(HOME="$FAKE_HOME" bash "$REPO_DIR/install-system.sh" install --stage "$TMP" --root "$TMP/needs-root" 2>&1)"
+    check "R-27 install-system.sh needs root without --staging" has_text "needs root" "$out"
     out="$("$INSTALLER" check --root "$ROOT" 2>&1)"
     check "T-15 check flags a user-owned guard" has_text "is not owned by root" "$out"
+fi
+
+# --- install-system.sh: the root step copies a closed list (R-27) -----------
+# A stage made by hand from the installed tree (what install.sh stages, minus
+# the manifests the root step writes itself).
+SROOT="$TMP/sys"
+check "R-27 install for the root-step tests" quiet env HOME="$FAKE_HOME" "$INSTALLER" install --staging --root "$SROOT"
+SGUARD="$SROOT/opt/claude-guard"
+make_stage() {
+    rm -rf "$TMP/stage"
+    mkdir -p "$TMP/stage/managed"
+    cp -a "$SGUARD" "$TMP/stage/guard"
+    rm -f "$TMP/stage/guard/manifest.sha256" "$TMP/stage/guard/managed.sha256"
+    cp "$SROOT/etc/claude-code/managed-settings.json" "$SROOT/etc/claude-code/CLAUDE.md" "$TMP/stage/managed/"
+}
+root_step() { HOME="$FAKE_HOME" bash "$REPO_DIR/install-system.sh" install --stage "$TMP/stage" --root "$SROOT" --staging >/dev/null 2>&1; }
+sys_check() { quiet env HOME="$FAKE_HOME" "$INSTALLER" check --staging --root "$SROOT"; }
+make_stage
+check "R-27 the root step takes the stage install.sh makes (the closed lists agree)" root_step
+check "R-27 ...and the result checks clean" sys_check
+make_stage
+echo 'echo hi' >"$TMP/stage/guard/extra.sh"
+check_not "R-27 a file outside the closed list is refused" root_step
+check_not "R-27 ...and never reaches the guard dir" test -e "$SGUARD/extra.sh"
+check "R-27 ...which still checks clean" sys_check
+make_stage
+ln -sf /etc/hostname "$TMP/stage/guard/hook-path"
+check_not "R-27 a link in the stage is refused" root_step
+make_stage
+echo lax >"$TMP/stage/guard/policy-mode"
+check_not "R-27 an unknown policy mode is refused" root_step
+make_stage
+echo "$TMP/bin:/usr/bin:/bin" >"$TMP/stage/guard/hook-path"
+check_not "R-27 a hook-path other than /usr/bin:/bin is refused" root_step
+make_stage
+echo 'setting.network=host' >>"$TMP/stage/guard/system.conf"
+check_not "R-27 system.conf with more than the floors is refused" root_step
+make_stage
+echo 'relative/home' >>"$TMP/stage/guard/homes"
+check_not "R-27 a relative home is refused" root_step
+make_stage
+sed -i "s#$SGUARD/#$SROOT/elsewhere/#g" "$TMP/stage/managed/managed-settings.json"
+check_not "R-27 a managed policy wired to another guard dir is refused" root_step
+make_stage
+sed -i 's/"onFailure": *"block"/"onFailure": "allow"/' "$TMP/stage/managed/managed-settings.json"
+check_not "R-27 a managed policy whose hooks fail open is refused" root_step
+make_stage
+head -c 4194305 /dev/zero >"$TMP/stage/guard/config.example"
+check_not "R-27 an oversized file is refused" root_step
+check "R-27 the guard is unchanged after every refusal" sys_check
+make_stage
+echo "$TMP/another-home" >>"$TMP/stage/guard/homes"
+check "R-27 a second root step swaps the tree in" root_step
+check "R-27 ...with the new content" grep -qx "$TMP/another-home" "$SGUARD/homes"
+check "R-27 ...and fresh manifests" sys_check
+check_not "R-27 no temporary tree is left beside the guard dir" compgen -G "$SROOT/opt/.claude-guard.new.*"
+
+# --- autoinstall.sh: options, floors, plan (--dry-run changes nothing) -------
+AUTO="$REPO_DIR/autoinstall.sh"
+auto() {
+    env -u CLAUDE_GUARDED HOME="$FAKE_HOME" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$SROOT" NO_COLOR=1 \
+        "$AUTO" --yes --dry-run "$@" </dev/null 2>&1
+}
+rc_auto() { local rc=0; auto "$@" >/dev/null || rc=$?; printf '%s' "$rc"; }
+check "T-38 autoinstall.sh --help shows the usage" has_text "Usage: ./autoinstall.sh" "$("$AUTO" --help 2>&1)"
+assert_eq "$(rc_of "$AUTO" --root /x)" 2 "T-38 autoinstall.sh refuses --root"
+assert_eq "$(rc_of "$AUTO" uninstall)" 2 "T-38 autoinstall.sh refuses an action word"
+check "T-38 autoinstall.sh refuses to run in a claude-guarded session" has_text "claude-guarded session" \
+    "$(CLAUDE_GUARDED=1 "$AUTO" --yes --dry-run </dev/null 2>&1)"
+if command -v bwrap >/dev/null 2>&1 && command -v setpriv >/dev/null 2>&1 &&
+    { command -v sudo >/dev/null 2>&1 || command -v doas >/dev/null 2>&1; } && [ "$(id -u)" -ne 0 ]; then
+    out="$(auto)"
+    check "T-38 autoinstall keeps the current install's choices" has_text "./install.sh install --policy balanced" "$out"
+    check "T-38 ...and changes nothing on --dry-run" has_text "dry run: nothing changed" "$out"
+    assert_eq "$(rc_auto --policy strict)" 0 "T-38 a stricter policy needs no confirmation"
+    assert_eq "$(rc_auto --policy none)" 1 "T-38 a weaker policy is not applied without a confirmation"
+    check "T-38 ...which names the floor" has_text "policy mode balanced -> none" "$(auto --policy none)"
+    assert_eq "$(rc_auto --policy none --accept-weaker)" 0 "T-38 --accept-weaker confirms it"
+    assert_eq "$(rc_auto --allow-user-hooks)" 1 "T-38 letting user hooks run is a lowered floor"
+    assert_eq "$(rc_auto --git-writable)" 1 "T-38 a writable .git is a lowered floor"
+    assert_eq "$(rc_auto --allow-dbus)" 1 "T-38 reaching D-Bus is a lowered floor"
+    assert_eq "$(rc_auto --no-autoupdate --network-none)" 0 "T-38 freezing updates and cutting the network are not"
+else
+    echo "guard-install: autoinstall plan checks skipped (bwrap, setpriv or a privilege tool missing, or running as root)"
 fi
 
 t_summary

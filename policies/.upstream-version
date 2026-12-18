@@ -1,0 +1,5 @@
+# The opencode-policy release the vendored rule sets come from: the base
+# scripts/refresh-policies.sh merges a newer release against (see README.md).
+package=opencode-policy
+version=0.1.4
+integrity=sha512-XKLCHKpVMHFifJrX43N/Auk3WQzk7I22dnGEjcliKB4vADpoDXIVsK+AK4SzKuV9bm6jl1fLH+PwIneZDJNimQ==

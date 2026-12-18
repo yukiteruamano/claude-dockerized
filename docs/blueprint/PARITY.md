@@ -38,7 +38,7 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | `protected_source` | 268 | PARITY-CHECK | 299 | ≈ | Each protects the other's state: Claude `~/.local/{state,share}/pi-guard` (since L3), Pi `~/.local/state/claude-guard` (R-21) |
 | `config_dir_listed`/`config_name_refused`, `config.ro`/`config.rw` | — | PARITY-CHECK | 237-298 | B | Claude cannot expose a subdirectory of `~/.config` |
 | Config layers (`load_config*`, `trim`, `bool_setting`, `clean_path_setting`) | 414-518 | CORE | 472-673 | = | |
-| `setting_defaults`, `CONFIG_LIST_KEYS` | — | CORE | 645-661 | B | The defaults `autoinstall.sh --diff` compares a config with; a test keeps them in step with `load_config_file` |
+| `setting_defaults`, `CONFIG_LIST_KEYS` | 481-503 | CORE | 645-661 | ≈ | The defaults `autoinstall.sh --diff` compares a config with; `claude-guarded.test.sh` keeps them in step with `load_config_file` (both since L4). Claude spells the computed defaults `@installed`/`@policy` |
 | `policy_value` (`off`→`none`) | 422 | PARITY-CHECK | inline | ≈ | Canonical word `none` (Claude) vs `off` (Pi) |
 | `load_system_floors`/`apply_system_floors` | 528-580 | PARITY-CHECK | 588-644 | ≠ | Claude: floors always and `system.conf` mandatory. Pi: floors only in system mode (`[ "$SYSTEM_MODE" = true ] \|\| return 0`, L589) |
 | `setting.tool_homes` (`TOOL_HOMES_MODE`, default `ro`) | 393, 486, 1623-1747 | CORE | 460, 529, 1550 | = | Both read-only by default in every mode since Pi `215c4eb`; `bin/` and start-up files stay RO under `rw` |
@@ -87,12 +87,12 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 
 | Component | Class | State vs pi | Note |
 |---|---|---|---|
-| `put_file`/`make_dir`/`claim_file`/marker, manifests, `check_owner`/`check_ancestors`, `hook-path`, `check_trusted_tools` | CORE | ≈ | Pi swaps the whole tree with `mv --exchange`; its root step runs no repository code |
+| Root step: `install-system.sh` (closed list, `copy_in`, `claim_file`, marker, manifests, `mv --exchange`), `check_owner`/`check_ancestors`, `hook-path`, `check_trusted_tools` | CORE | ≈ | Both since L4 (R-27): the user stages, root copies a closed list and swaps the tree. Claude reads the stage as its owner through `setpriv` and checks `hook-path`, `policy-mode`, `system.conf`, `homes` and the managed policy on the root-owned copies |
 | `collect_homes`/`homes` (aliases `/home`↔`/var/home`, `/run/host`) | PARITY-CHECK | ≠ | Pi records `agentHome` in `site.json` |
 | `system.conf` (keys) | PARITY-CHECK | ≠ | Pi includes `security_policy`; it has no `--git-hardening-optional` |
 | `detect_auto_conf` (toolchains, version managers, pipenv, PATH, rw→ro) | CORE | ≈ | Variable source: `~/.claude.json` vs `mcp.json`/`models.json`; Pi adds `agent.rw` for every unknown directory. Pi's comment in `auto.conf` now says the tool homes are read-only |
-| `install.sh --print-auto-conf` | CORE | B | Prints the detection and nothing else (used by `autoinstall.sh --diff`) |
-| `autoinstall.sh` | CORE | ≠ | Claude: 133 lines, install + user + `--check`. Pi: 1037 lines, a guided front end (prerequisites, questions, floor-change confirmation, every `install.sh` option, `--help`) and `--diff`, a read-only report of the user config against the defaults |
+| `install.sh --print-auto-conf` | CORE | = | Prints the detection and nothing else (used by `autoinstall.sh --diff`); Claude since L4 |
+| `autoinstall.sh` | CORE | ≈ | Both a guided front end (prerequisites, questions, floor-change confirmation, every `install.sh` option, `--help`) and `--diff`, a read-only report of the user config against the defaults (Claude since L4, ~490 lines against Pi's 1037). Claude adds `--dry-run`, and under `--yes` a lowered floor needs `--accept-weaker`; the verification project stays in `$TMPDIR` ([DIVERT D-13](../../DIVERT.md)) |
 | `managed-settings.json`, renderer, `/etc/claude-code`, `CLAUDE.md` | AGENT-SPECIFIC | — | Pi uses an extension + `site.json` + `AGENTS.md` |
 | Env pins (`LD_PRELOAD`, `BASH_ENV`, `ENV`, `NODE_OPTIONS`, `NODE_PATH`, D-Bus) | PARITY-CHECK | — | Check the equivalent in Pi's process |
 | Bash engine (`NORM`, `sh_scan`, `sh_mark_data`, `normalize_path_words`, secrets word by word, `absolute_forms`) | CORE | ≈ | The comments cite Pi as the origin. Pi is at **guard 22** (`policy.mjs:83`); Claude at bash 24 / file 19 (file 19: a project under a home nested in another home's dot-directory, L3 step 26) |
@@ -103,7 +103,7 @@ Claude line numbers are from `bin/claude-guarded` at `2a72ae3`.
 | `name.env` dotenv files | CORE | ≈ | Both, with Pi's `ENV_FILE_NAME` (a leading dot, globs) since bash 24 / file 18. The word only as a path (`config.env` in inline code, `--set app.env=prod` and `{.data.env}` pass), a quoted name in inline code, and `yq load(".env")` refused |
 | `home_search_segment`, `container-home` (`docker -v $HOME`, `/run/host`, `/run/user`) | CORE | ≈ / A | Pi refuses recursive readers aimed at the home or root because they reach its agent dir (`backstops.mjs:1532`); a `docker -v $HOME` rule was not found there `[To be verified]` |
 | Process hook for subagents, the log's `answer` field, `backstop/agent-dir` | AGENT / CORE | B | Pi T-50/T-51 |
-| `guard-eval.js` + `policies/` (VERSION 3) | CORE | ≈ | Pi: VERSION 2 + `.upstream-version` + `scripts/refresh-policies.sh` |
+| `guard-eval.js` + `policies/` (VERSION 3) | CORE | ≈ | Both keep `.upstream-version` and `scripts/refresh-policies.sh` (Claude since L4: `opencode-policy` 0.1.4 with its sha512, and a three-way merge by rule id in `scripts/policy-merge.mjs` that keeps the 22 local edits). Pi: VERSION 2 |
 | Audit log (format, redaction, 5 MiB rotation, 2000 characters) | CORE | ≈ | Location `…/claude-guard/` vs `…/pi-guard/`; override by file (Claude) vs environment variable (Pi) |
 | `HOME_SPELL` with `/toolboxes/` hardcoded | PARITY-CHECK | A | Claude (bash 23) adds `$HOME` and every home of `./homes`; check whether Pi makes the same assumption `[To be verified]` |
 | Guard dir under `install.sh --prefix` | AGENT-SPECIFIC | — | Claude (bash 23): the renderer adds the `Edit(…)` deny rule and `PROTECTED` names the hook's own dir (R-14); Pi installs to its own fixed places |
@@ -147,10 +147,14 @@ toolchain homes, `name.env` files, printing a stored credential.
 
 1. `config.ro`/`config.rw`.
 2. The `answer` field in the log.
-3. A minimal root step with `mv --exchange` (R-27).
-4. Ids T-53…T-58.
-5. `autoinstall.sh --diff`, `install.sh --print-auto-conf`, and the
-   `setting_defaults` list they rely on.
+3. Ids T-53…T-58.
+
+Done in Claude in L4: the minimal root step with `mv --exchange` (R-27,
+`install-system.sh`), the guided `autoinstall.sh` with `--diff`,
+`install.sh --print-auto-conf`, `setting_defaults`/`CONFIG_LIST_KEYS`, and
+`policies/.upstream-version` with `scripts/refresh-policies.sh`. Pi's
+`verify.*` exception for the verification project was not taken
+([DIVERT D-13](../../DIVERT.md)).
 
 Done in Claude in L3: the passwd bind test (R-16), `bind_host_file` (R-30),
 the whole-tree dotenv scan (R-18), the session cache owner with the PID

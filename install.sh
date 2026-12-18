@@ -6,7 +6,10 @@ set -e # Exit on first error
 # host or toolbox install of Claude Code (T-38, T-40).
 #
 # Everything is root-owned, so the session (which runs as the user) cannot
-# rewrite its own guard:
+# rewrite its own guard. Run `install` as yourself: it renders and self-tests
+# a stage under ~/.cache/claude-guard, then calls the privilege tool for the
+# root step alone, install-system.sh, which copies a closed list of files and
+# swaps the guard directory in (R-27):
 #   /opt/claude-guard/                       hooks, guard-log.sh, guard-eval.js,
 #                                            guard-audit.js, policies/,
 #                                            hook-path, policy-mode, homes,
@@ -54,13 +57,14 @@ set -e # Exit on first error
 #                      for inspection or tests
 #   --dry-run          user: print what would be detected, write nothing
 #   --remove           user: remove the link and auto.conf (config and env stay)
+#   --print-auto-conf  print the auto.conf `user` would write, nothing else
 #   -h, --help         this help
 #
-# Without --staging, install and uninstall need root: run them with your
-# privilege tool, e.g. `sudo --preserve-env=HOME ./install.sh` (HOME
-# keeps the toolbox home), or pass --home explicitly. `user` runs as
-# yourself, from the shell you start Claude Code from (its PATH and
-# exported variables are detected).
+# Run every action as yourself, never through sudo: install and uninstall
+# call the privilege tool (sudo, else doas) for install-system.sh alone.
+# Run them from the toolbox you start Claude Code in: its $HOME is recorded
+# as a home. `user` runs from the shell you start Claude Code from (its PATH
+# and exported variables are detected).
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck source=lib/ui-lib.sh
@@ -86,6 +90,7 @@ GIT_HARDENING_FLOOR=true
 NETWORK_NONE=false
 DRY_RUN=false
 REMOVE=false
+PRINT_AUTO=false
 FORCE=false
 STAGING=false
 PREFIX=/opt/claude-guard
@@ -120,6 +125,7 @@ parse_args() {
         --network-none) NETWORK_NONE=true ;;
         --dry-run) DRY_RUN=true ;;
         --remove) REMOVE=true ;;
+        --print-auto-conf) ACTION=user PRINT_AUTO=true ;;
         --force) FORCE=true ;;
         --prefix | --root)
             [ $# -ge 2 ] || { print_error "$1 needs a directory"; exit 1; }
@@ -246,53 +252,41 @@ check_trusted_tools() {
     fi
 }
 
-require_root() {
+# install and uninstall run as the user the guard protects; only
+# install-system.sh runs as root (R-27).
+require_user() {
     [ "$STAGING" = true ] && return 0
-    if [ "$(id -u)" -ne 0 ]; then
-        print_error "$ACTION writes to $HOOK_DIR and $DEST and needs root."
-        print_info "Run: sudo --preserve-env=HOME $0 $ACTION ${ORIG_ARGS[*]}"
+    if [ "$(id -u)" -eq 0 ]; then
+        print_error "Run $ACTION as yourself, not as root: it calls the privilege tool for the root step alone (install-system.sh)"
+        print_info "Run: $0 $ACTION ${ORIG_ARGS[*]}"
+        exit 1
+    fi
+    if [ "${CLAUDE_GUARDED:-}" = 1 ]; then
+        print_error "This is a claude-guarded session (no privilege tool works here): run $ACTION from a plain shell"
         exit 1
     fi
 }
 
-# Install SRC as DEST_FILE with MODE (root:root unless staging), via a temp
-# file + rename in the same directory, never through a symlink.
-put_file() {
-    local src="$1" dst="$2" mode="$3" tmp
-    tmp="$(mktemp "$(dirname "$dst")/.tmp.XXXXXX")"
-    cat "$src" >"$tmp"
-    chmod "$mode" "$tmp"
-    [ "$STAGING" = true ] || chown 0:0 "$tmp"
-    mv -fT "$tmp" "$dst"
-}
-
-put_text() {
-    local text="$1" dst="$2" tmp
-    tmp="$(mktemp)"
-    printf '%s\n' "$text" >"$tmp"
-    put_file "$tmp" "$dst" 644
-    rm -f "$tmp"
-}
-
-make_dir() {
-    local d="$1"
-    if [ -L "$d" ]; then print_error "Refusing a symlink at $d"; exit 1; fi
-    mkdir -p "$d"
-    chmod 755 "$d"
-    [ "$STAGING" = true ] || chown 0:0 "$d"
-}
-
-# A managed file we did not write is kept unless --force (then backed up).
-claim_file() {
-    local f="$1"
-    [ -e "$f" ] || [ -L "$f" ] || return 0
-    if ours "$HOOK_DIR" || ours "$LEGACY_DIR" || ours "$RECORDED"; then return 0; fi
-    if [ "$FORCE" != true ]; then
-        print_error "$f exists and was not written by this installer; rerun with --force to replace it (kept as $f.bak)"
-        exit 1
+# Run install-system.sh with ARGS: directly for a staged tree, through the
+# privilege tool otherwise.
+root_step() {
+    local script="$REPO_ROOT/install-system.sh" tool
+    [ -n "$ROOT" ] && set -- "$@" --root "$ROOT"
+    [ "$FORCE" = true ] && set -- "$@" --force
+    if [ "$STAGING" = true ]; then
+        bash "$script" "$@" --staging
+        return
     fi
-    cp -a "$f" "$f.bak"
-    print_warning "Backed up $f to $f.bak"
+    for tool in sudo doas; do
+        command -v "$tool" >/dev/null 2>&1 && break
+        tool=""
+    done
+    if [ -z "$tool" ]; then
+        print_error "No privilege tool (sudo or doas) found: as root, run $script $*"
+        return 1
+    fi
+    print_info "Root step: $tool $script $*"
+    "$tool" "$script" "$@"
 }
 
 render_settings() {
@@ -312,19 +306,6 @@ system_conf() {
     return 0
 }
 
-# Hash lists claude-guarded checks before every launch: every file of the
-# guard dir, and the managed files this installer wrote.
-write_manifests() {
-    local tmp
-    tmp="$(mktemp)"
-    (cd "$HOOK_DIR" && find . -type f ! -path "./$MANIFEST" ! -path "./$MANAGED_MANIFEST" -printf '%P\n' |
-        LC_ALL=C sort | xargs -d '\n' sha256sum) >"$tmp"
-    put_file "$tmp" "$HOOK_DIR/$MANIFEST" 644
-    (cd "$DEST" && sha256sum managed-settings.json CLAUDE.md "$STATE_NAME") >"$tmp"
-    put_file "$tmp" "$HOOK_DIR/$MANAGED_MANIFEST" 644
-    rm -f "$tmp"
-}
-
 # Do the manifests still describe the install? (check)
 manifests_ok() {
     local expected actual
@@ -336,60 +317,79 @@ manifests_ok() {
         (cd "$DEST" && sha256sum --quiet --strict -c "$HOOK_DIR/$MANAGED_MANIFEST" >/dev/null 2>&1)
 }
 
+# The stage install-system.sh copies (its closed list): STAGE/guard becomes
+# the guard dir, STAGE/managed holds the two managed files. The manifests and
+# the .claude-guard state are written by the root step itself.
+build_stage() {
+    local g="$STAGE/guard" m="$STAGE/managed" f
+    mkdir -p "$g/policies" "$g/bin" "$m"
+    for f in "${HOOK_FILES[@]}"; do
+        install -m "$(case "$f" in *.sh) echo 755 ;; *) echo 644 ;; esac)" "$REPO_ROOT/hooks/$f" "$g/$f"
+    done
+    for f in "${POLICY_FILES[@]}"; do install -m 644 "$REPO_ROOT/policies/$f" "$g/policies/$f"; done
+    install -m 755 "$REPO_ROOT/bin/claude-guarded" "$REPO_ROOT/bin/claude-guarded-e2e" "$g/bin/"
+    install -m 644 "$REPO_ROOT/share/config.example" "$g/config.example"
+    system_conf >"$g/system.conf"
+    printf '%s\n' "$TRUSTED_PATH" >"$g/hook-path"
+    printf '%s\n' "$POLICY" >"$g/policy-mode"
+    printf '%s\n' "${HOMES[@]}" >"$g/homes"
+    printf '%s\n' "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" >"$g/$MARKER"
+    render_settings >"$m/managed-settings.json"
+    install -m 644 "$REPO_ROOT/config/session-rules.md" "$m/CLAUDE.md"
+    chmod 644 "$g/system.conf" "$g/hook-path" "$g/policy-mode" "$g/homes" "$g/$MARKER" "$m/managed-settings.json"
+}
+
+# The staged guard must parse and judge before root copies it: the four
+# canary calls of `check`, on the staged hooks.
+selftest_stage() {
+    local g="$STAGE/guard" f
+    for f in claude-guard-bash.sh claude-guard-file.sh guard-log.sh bin/claude-guarded bin/claude-guarded-e2e; do
+        bash -n "$g/$f" || { print_error "Stage self-test: $f does not parse"; return 1; }
+    done
+    for f in guard-eval.js guard-audit.js; do
+        node --check "$g/$f" || { print_error "Stage self-test: $f does not parse"; return 1; }
+    done
+    for f in "$g/policies/"*.json "$STAGE/managed/managed-settings.json"; do
+        node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$f" ||
+            { print_error "Stage self-test: ${f#"$STAGE"/} is not valid JSON"; return 1; }
+    done
+    SMOKE_PROJECT="$(mktemp -d)"
+    PROBLEMS=0
+    smoke_all "$g"
+    [ "$PROBLEMS" -eq 0 ] || { print_error "Stage self-test failed: nothing was installed"; return 1; }
+}
+
 do_install() {
-    require_root
+    require_user
     check_trusted_tools
     collect_homes
-    local f
-    # global: the EXIT trap runs after this function's locals are gone
-    RENDERED="$(mktemp)"
-    trap 'rm -f "$RENDERED"' EXIT
-    render_settings >"$RENDERED"
-
-    make_dir "$DEST"
-    claim_file "$DEST/managed-settings.json"
-    claim_file "$DEST/CLAUDE.md"
-    make_dir "$HOOK_DIR"
-    make_dir "$HOOK_DIR/policies"
-    for f in "${HOOK_FILES[@]}"; do
-        case "$f" in *.sh) put_file "$REPO_ROOT/hooks/$f" "$HOOK_DIR/$f" 755 ;; *) put_file "$REPO_ROOT/hooks/$f" "$HOOK_DIR/$f" 644 ;; esac
-    done
-    for f in "${POLICY_FILES[@]}"; do
-        put_file "$REPO_ROOT/policies/$f" "$HOOK_DIR/policies/$f" 644
-    done
-    make_dir "$HOOK_DIR/bin"
-    put_file "$REPO_ROOT/bin/claude-guarded" "$HOOK_DIR/bin/claude-guarded" 755
-    put_file "$REPO_ROOT/bin/claude-guarded-e2e" "$HOOK_DIR/bin/claude-guarded-e2e" 755
-    put_file "$REPO_ROOT/share/config.example" "$HOOK_DIR/config.example" 644
-    put_text "$(system_conf)" "$HOOK_DIR/system.conf"
-    put_text "$TRUSTED_PATH" "$HOOK_DIR/hook-path"
-    put_text "$POLICY" "$HOOK_DIR/policy-mode"
-    put_text "$(printf '%s\n' "${HOMES[@]}")" "$HOOK_DIR/homes"
-    put_text "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" "$HOOK_DIR/$MARKER"
-    put_file "$RENDERED" "$DEST/managed-settings.json" 644
-    put_file "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" 644
-    put_text "$HOOK_DIR" "$STATE_FILE"
-    write_manifests
-    local old
-    for old in "$LEGACY_DIR" "$RECORDED"; do
-        if [ "$old" != "$HOOK_DIR" ] && ours "$old"; then
-            rm -rf "$old"
-            print_info "Removed the previous install in $old"
-        fi
-    done
+    case "${HOME:-}" in
+    "" | /root) print_warning "No home of yours is recorded from \$HOME: the hooks keep no audit log for a toolbox home (R-13); pass --home" ;;
+    esac
+    # (globals: the EXIT trap runs after this function's locals are gone)
+    mkdir -p "$HOME/.cache/claude-guard"
+    STAGE="$(mktemp -d "$HOME/.cache/claude-guard/stage.XXXXXX")"
+    SMOKE_PROJECT=""
+    trap 'rm -rf "$STAGE" ${SMOKE_PROJECT:+"$SMOKE_PROJECT"}' EXIT
+    build_stage
+    selftest_stage || exit 1
+    root_step install --stage "$STAGE" --prefix "$PREFIX" || {
+        print_error "The root step failed: the guard was not changed"
+        exit 1
+    }
 
     print_success "Guard installed in $HOOK_DIR (policy: $POLICY; managed policy in $DEST)"
     print_info "Homes protected: ${HOMES[*]}"
     [ "$HOOKS" = user ] && print_warning "User, project and plugin hooks are allowed: a hook planted in a project's .claude/settings.json runs unchecked in the next session"
-    local hint="$0 check"
-    [ "$PREFIX" = /opt/claude-guard ] || hint="$hint --prefix $PREFIX"
-    [ -n "$ROOT" ] && hint="$hint --root $ROOT"
-    [ "$STAGING" = true ] && hint="$hint --staging"
-    print_info "Restart running Claude Code sessions; verify with: $hint"
-    hint="$0 user"
-    [ -n "$ROOT" ] && hint="$hint --root $ROOT"
-    [ "$STAGING" = true ] && hint="$hint --staging"
-    print_info "Sandboxed sessions: run '$hint' as yourself (no root), then 'claude-guarded' in a project"
+    local -a where=()
+    [ "$PREFIX_SET" = true ] && where+=(--prefix "$PREFIX")
+    [ -n "$ROOT" ] && where+=(--root "$ROOT")
+    [ "$STAGING" = true ] && where+=(--staging)
+    if [ "$STAGING" = false ]; then
+        "$REPO_ROOT/install.sh" check "${where[@]}" || exit 1
+    fi
+    print_info "Restart running Claude Code sessions"
+    print_info "Sandboxed sessions: run '$0 user${where[*]:+ ${where[*]}}' as yourself, then 'claude-guarded' in a project"
 }
 
 # --- check ---------------------------------------------------------------
@@ -424,13 +424,28 @@ check_ancestors() {
     done
 }
 
-# Run an installed hook on PAYLOAD; prints its exit code.
+# Run hook DIR/HOOK on PAYLOAD; prints its exit code.
 smoke() {
-    local hook="$1" payload="$2" rc=0
+    local hook="$1/$2" payload="$3" rc=0
     # (The session id marks the call as a self-test: the audit log skips it.)
     printf '%s' "{\"session_id\":\"claude-guard-selftest\",${payload#\{}" | env -i HOME="${HOMES[0]}" CLAUDE_PROJECT_DIR="$SMOKE_PROJECT" \
-        "$HOOK_DIR/$hook" >/dev/null 2>&1 || rc=$?
+        "$hook" >/dev/null 2>&1 || rc=$?
     printf '%s' "$rc"
+}
+
+# The canary calls, on the hooks in DIR (installed, or staged by install):
+# one allowed and one refused call per hook.
+smoke_all() {
+    local d="$1"
+    [ "$(smoke "$d" claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}')" = 0 ] ||
+        problem "bash hook refuses a harmless command (tools missing from $(cat "$d/hook-path")?)"
+    [ "$(smoke "$d" claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_ed25519"}}')" = 2 ] ||
+        problem "bash hook does not deny a private key read"
+    [ "$(smoke "$d" claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$SMOKE_PROJECT/ok.txt\",\"content\":\"x\"}}")" = 0 ] ||
+        problem "file hook refuses a write inside the project"
+    [ "$(smoke "$d" claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"${HOMES[0]}/.bashrc\",\"content\":\"x\"}}")" = 2 ] ||
+        problem "file hook does not deny a write to the home"
+    return 0
 }
 
 do_check() {
@@ -472,16 +487,11 @@ do_check() {
 
     mapfile -t HOMES <"$HOOK_DIR/homes"
     [ "${#HOMES[@]}" -gt 0 ] || HOMES=("${HOME:-/nonexistent}")
+    # (In $TMPDIR, shared with the host in a toolbox: the hooks refuse a
+    # project in ~/.cache; mktemp makes it private. R-26, accepted.)
     SMOKE_PROJECT="$(mktemp -d)"
     trap 'rm -rf "$SMOKE_PROJECT"' EXIT
-    [ "$(smoke claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"ls -la"}}')" = 0 ] ||
-        problem "bash hook refuses a harmless command (tools missing from $(cat "$HOOK_DIR/hook-path")?)"
-    [ "$(smoke claude-guard-bash.sh '{"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_ed25519"}}')" = 2 ] ||
-        problem "bash hook does not deny a private key read"
-    [ "$(smoke claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$SMOKE_PROJECT/ok.txt\",\"content\":\"x\"}}")" = 0 ] ||
-        problem "file hook refuses a write inside the project"
-    [ "$(smoke claude-guard-file.sh "{\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"${HOMES[0]}/.bashrc\",\"content\":\"x\"}}")" = 2 ] ||
-        problem "file hook does not deny a write to the home"
+    smoke_all "$HOOK_DIR"
 
     if [ "$PROBLEMS" -gt 0 ]; then
         print_error "$PROBLEMS problem(s) in the guard installed in $HOOK_DIR"
@@ -490,37 +500,18 @@ do_check() {
     print_success "Guard in $HOOK_DIR is intact (policy: $POLICY, guard v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$HOOK_DIR/claude-guard-bash.sh" | cut -d= -f2))"
 }
 
+# The root step removes only what claude-guard wrote (install-system.sh).
 do_uninstall() {
-    require_root
+    require_user
     if ! ours "$HOOK_DIR" && ! ours "$LEGACY_DIR"; then
         print_error "No guard installed by this script in $HOOK_DIR"
         exit 1
     fi
-    # Only the files this installer wrote: a managed policy that no longer
-    # wires the guard, or rules that are not ours, were put there by someone
-    # else after the install and stay.
-    if grep -q 'claude-guard-bash\.sh' "$DEST/managed-settings.json" 2>/dev/null; then
-        rm -f "$DEST/managed-settings.json"
-    elif [ -e "$DEST/managed-settings.json" ]; then
-        print_warning "Kept $DEST/managed-settings.json: it does not wire the guard (not written by this installer)"
-    fi
-    # (an older copy of the rules still carries their heading)
-    if cmp -s "$REPO_ROOT/config/session-rules.md" "$DEST/CLAUDE.md" ||
-        [ "$(head -n1 "$DEST/CLAUDE.md" 2>/dev/null)" = "$(head -n1 "$REPO_ROOT/config/session-rules.md")" ]; then
-        rm -f "$DEST/CLAUDE.md"
-    elif [ -e "$DEST/CLAUDE.md" ]; then
-        print_warning "Kept $DEST/CLAUDE.md: it is not the guard's session rules"
-    fi
-    rm -f "$STATE_FILE"
-    if ours "$HOOK_DIR"; then rm -rf "$HOOK_DIR"; fi
-    if ours "$LEGACY_DIR"; then rm -rf "$LEGACY_DIR"; fi
-    local f
-    for f in managed-settings.json CLAUDE.md; do
-        if [ -f "$DEST/$f.bak" ]; then mv -f "$DEST/$f.bak" "$DEST/$f"; print_info "Restored $DEST/$f from its backup"; fi
-    done
-    rmdir "$DEST" 2>/dev/null || true
+    local -a args=(uninstall)
+    [ "$PREFIX_SET" = true ] && args+=(--prefix "$PREFIX")
+    root_step "${args[@]}" || exit 1
     print_success "Guard removed from $HOOK_DIR and $DEST"
-    print_info "As yourself, '$0 user --remove' removes the claude-guarded link and auto.conf"
+    print_info "'$0 user --remove' removes the claude-guarded link and auto.conf"
 }
 
 # --- user side of claude-guarded (no root, T-40) ---------------------------
@@ -868,6 +859,11 @@ do_user() {
         exit 1
     fi
     LAUNCHER_SRC="$launcher"
+    if [ "$PRINT_AUTO" = true ]; then
+        # The detection alone, for autoinstall.sh --diff.
+        detect_auto_conf
+        return 0
+    fi
     for tool in bwrap node sha256sum find getent; do
         command -v "$tool" >/dev/null 2>&1 || { print_error "claude-guarded needs $tool"; exit 1; }
     done

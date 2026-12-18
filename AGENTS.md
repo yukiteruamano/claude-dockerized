@@ -10,7 +10,8 @@ notes specific to it.
 on a Linux host or inside a toolbox/distrobox container (no Docker image,
 no wrapper). It has two layers:
 
-- **Hooks and managed policy.** `install.sh` installs, root-owned:
+- **Hooks and managed policy.** `install.sh` (run as the user) stages and
+  `install-system.sh` (the root step) installs, root-owned:
   - in `/opt/claude-guard/`: two `PreToolUse` hooks (Bash, file tools), a
     Node.js evaluator for vendored policy patterns, the audit-log helpers
     and reader;
@@ -33,8 +34,10 @@ release.
 
 | Path | What it is |
 |---|---|
-| `install.sh` | installer: `install`, `check`, `uninstall` (root) and `user` (the launcher's user side, never root) |
-| `autoinstall.sh` | install + user + `claude-guarded --check` in one go |
+| `install.sh` | installer, always run as the user: `install` (renders and self-tests a stage, then calls `sudo install-system.sh`), `check`, `uninstall`, `user` (the launcher's user side), `--print-auto-conf` |
+| `install-system.sh` | the root step alone (R-27): copies the stage's closed file list, checks the small config files, writes the manifests, swaps the guard dir with `mv --exchange`; runs nothing from the stage |
+| `autoinstall.sh` | guided install + user + `claude-guarded --check` (prerequisites, questions, floor-change confirmation, `--dry-run`); `--diff` reports the config against the launcher's defaults |
+| `scripts/refresh-policies.sh` | three-way merge of the vendored rule sets with a newer `opencode-policy` release (`scripts/policy-merge.mjs`, base in `policies/.upstream-version`) |
 | `bin/claude-guarded` | the sandbox launcher (sourceable: `main` runs only when executed) |
 | `bin/claude-guarded-e2e` | end-to-end check the launcher runs inside the sandbox |
 | `hooks/claude-guard-bash.sh` | `PreToolUse` hook for Bash |
@@ -68,14 +71,14 @@ Where to read more:
 
 ```bash
 # Syntax
-for f in install.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
+for f in install.sh install-system.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh scripts/*.sh tests/*.sh tests/lib/*.sh; do bash -n "$f"; done
 node --check hooks/guard-eval.js
 node --check hooks/guard-audit.js
 node --check lib/render-managed-settings.js
 for f in tests/*.mjs tests/lib/*.mjs scripts/*.mjs; do node --check "$f"; done
 
-# ShellCheck (shellcheck may not be installed: use uvx)
-uvx --from shellcheck-py shellcheck -x -S warning install.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh tests/*.sh tests/lib/*.sh
+# ShellCheck (/usr/bin/shellcheck, else uvx --from shellcheck-py shellcheck)
+shellcheck -x -S warning install.sh install-system.sh autoinstall.sh bin/claude-guarded bin/claude-guarded-e2e lib/*.sh hooks/*.sh scripts/*.sh tests/*.sh tests/lib/*.sh
 
 # Tests (Node.js 22+)
 bash tests/run-all.sh                       # every suite
@@ -88,8 +91,10 @@ CLAUDE_GUARD_TEST_SANDBOX=1 bash tests/claude-guarded.test.sh   # launcher check
 ./install.sh check --staging --root /tmp/claude-guard-stage
 ```
 
-Installing for real needs root: `sudo --preserve-env=HOME ./install.sh install`.
-An agent never has root; leave that step to the user.
+Installing for real: `./install.sh install` as the user, from the toolbox
+Claude Code runs in; it calls `sudo` for `install-system.sh` alone. An agent
+never has root (and a `claude-guarded` session refuses the real install);
+leave that step to the user.
 
 CI (`.github/workflows/ci.yml`, actions pinned by SHA) runs the syntax
 checks, ShellCheck, every suite, a real-sandbox job and the hook suites in a
@@ -113,7 +118,9 @@ container without `jq` or `python3`.
     printing JSON.
 - **Installer:** `install.sh` resolves `REPO_ROOT` from
   `readlink -f "${BASH_SOURCE[0]}"`, sources `lib/ui-lib.sh`, and prints
-  only through `print_*` (never raw ANSI).
+  only through `print_*` (never raw ANSI). `install-system.sh` is
+  self-contained (`#!/bin/bash -p`, `set -eu`, `PATH=/usr/bin:/bin`, no
+  sourced file): it is the only code that runs as root.
 - **Naming:** kebab-case scripts, snake_case functions, UPPER_SNAKE
   constants and global arrays, lower_snake locals. Environment flags are
   `CLAUDE_GUARD_*`.
@@ -127,8 +134,15 @@ container without `jq` or `python3`.
 - **Root-owned guard.** The policy lives in the managed scope
   (`/etc/claude-code/`) and the guard in `/opt/claude-guard/`. Everything
   installed is root-owned and not group/other-writable, nor is any
-  directory above the guard dir. Nothing but what `install.sh` writes may
-  live in the guard dir (the launcher compares it with the manifest).
+  directory above the guard dir. Nothing but what `install-system.sh`
+  writes may live in the guard dir (the launcher compares it with the
+  manifest).
+- **Minimal root step (R-27).** Root runs `install-system.sh` alone: it
+  reads the stage with the stage owner's privileges (`setpriv`), copies only
+  its closed `GUARD_FILES` list (kept in step with `install.sh`'s stage by
+  `guard-install.test.sh`), runs nothing from the stage or the repository,
+  and writes the manifests itself. Rendering, Node and the self-test run as
+  the user.
 - **Fail closed.** Hooks exit 2 on anything they cannot evaluate; both
   matchers carry `onFailure: "block"`. They run tools only from
   `./hook-path` (`/usr/bin:/bin`), read the mode from `./policy-mode`, and

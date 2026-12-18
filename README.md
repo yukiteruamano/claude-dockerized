@@ -45,14 +45,13 @@ Details: [docs/POLICY.md](docs/POLICY.md).
 ## Quick start
 
 Requirements: `bash`, `node`, `timeout` and `jq` (or `python3`) in
-`/usr/bin:/bin`; `bwrap` for `claude-guarded`; root to install.
+`/usr/bin:/bin`; `bwrap` for `claude-guarded`; `sudo` and `setpriv` for the
+root step.
 
 ```bash
 git clone -b solo-guard https://github.com/yukiteruamano/claude-dockerized.git claude-guard
 cd claude-guard
-sudo --preserve-env=HOME ./install.sh install   # the guard (root-owned)
-./install.sh check                              # verify it, no root needed
-./install.sh user                               # claude-guarded, as yourself
+./autoinstall.sh      # as yourself: asks, installs (sudo for the root step alone), sets up claude-guarded
 ```
 
 Restart running Claude Code sessions; `/hooks` lists the two guard hooks.
@@ -65,8 +64,8 @@ claude-guarded             # Claude Code, sandboxed (takes any claude arguments)
 claude-guarded --audit     # what the hooks refused or asked about
 ```
 
-Update with `git pull && sudo --preserve-env=HOME ./install.sh install`;
-remove with `./install.sh user --remove` and `sudo ./install.sh uninstall`.
+Update with `git pull && ./autoinstall.sh`; remove with
+`./install.sh user --remove` and `./install.sh uninstall` (as yourself).
 
 ## Documentation
 
