@@ -41,6 +41,8 @@ GUARD_FILES=(
     policies/prompt-injection-patterns.json:644
     policies/allow-patterns.json:644
     policies/VERSION:644
+    policies/LICENSE.opencode-policy:644
+    VERSION:644
     bin/claude-guarded:755
     bin/claude-guarded-e2e:755
     config.example:644
@@ -135,12 +137,51 @@ make_dir() {
     [ "$STAGING" = true ] || chown 0:0 "$1"
 }
 
-# A managed file not written by claude-guard is kept unless --force (then
-# backed up).
+# Is the managed file F the one the current install wrote? Its hash in that
+# install's managed.sha256; for an install from before the manifest, its
+# content (the policy wires the guard, the rules carry their heading).
+# 0: written by claude-guard and unchanged (its hash in a manifest of ours);
+# 2: claude-guard's but edited since (the hash differs, the content is
+# still the guard's: the policy wires our hook, the rules carry our
+# heading); 1: anything else, a link included.
+managed_ours() {
+    local f="$1" name dir want
+    [ -L "$f" ] && return 1
+    [ -f "$f" ] || return 1
+    name="$(basename "$f")"
+    for dir in "$RECORDED" "$HOOK_DIR" "$LEGACY_DIR"; do
+        ours "$dir" || continue
+        # An install older than the managed manifest: its files are taken
+        # as the guard's, edited or not (a copy is kept).
+        [ -f "$dir/$MANAGED_MANIFEST" ] || return 2
+        want="$(awk -v n="$name" '$2 == n { print $1; exit }' "$dir/$MANAGED_MANIFEST")"
+        [ -n "$want" ] || continue
+        [ "$(sha256sum <"$f" | cut -d' ' -f1)" = "$want" ] && return 0
+        break
+    done
+    case "$name" in
+    managed-settings.json) grep -q 'claude-guard-bash\.sh' "$f" 2>/dev/null && return 2 ;;
+    CLAUDE.md) [[ "$(head -n1 "$f" 2>/dev/null)" == "$RULES_HEADING"* ]] && return 2 ;;
+    esac
+    return 1
+}
+
+# The guard's own file is replaced (an edit since the install is kept as
+# $f.edited, never restored by uninstall: it wires hooks uninstall removes);
+# a file that is not the guard's is kept unless --force (then backed up as
+# $f.bak, restored by uninstall).
 claim_file() {
-    local f="$1"
+    local f="$1" rc=0
     [ -e "$f" ] || [ -L "$f" ] || return 0
-    if ours "$HOOK_DIR" || ours "$LEGACY_DIR" || ours "$RECORDED"; then return 0; fi
+    managed_ours "$f" || rc=$?
+    case "$rc" in
+    0) return 0 ;;
+    2)
+        cp -a "$f" "$f.edited"
+        warn "$f was changed since the install: replaced, the edited copy kept as $f.edited"
+        return 0
+        ;;
+    esac
     [ "$FORCE" = true ] || fail "$f exists and was not written by claude-guard; rerun with --force to replace it (kept as $f.bak)"
     cp -a "$f" "$f.bak"
     warn "backed up $f to $f.bak"
@@ -236,6 +277,8 @@ check_copies() {
         case "$line" in /?*) ;; *) fail "homes holds a line that is not an absolute path other than /: $line" ;; esac
     done <"$g/homes"
     grep -Eqx '[0-9a-f]{40,64}|unknown' "$g/$MARKER" || fail "$MARKER must hold a commit id"
+    grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' "$g/VERSION" && [ "$(wc -l <"$g/VERSION")" -eq 1 ] ||
+        fail "VERSION must hold one release number (major.minor.patch)"
     json_ok "$m/managed-settings.json" || fail "managed-settings.json is not valid JSON"
     for line in claude-guard-bash.sh claude-guard-file.sh; do
         grep -qF "\"$HOOK_DIR/$line\"" "$m/managed-settings.json" ||
@@ -273,8 +316,33 @@ swap_in() {
     rm -rf -- "$old"
 }
 
+# Every existing directory above the guard dir must be root's and writable by
+# no one else, with no symlink on the way: whoever can rename one of them
+# can put other hooks where the managed policy looks (what `check` and the
+# launcher refuse afterwards, refused here before anything is swapped in).
+check_prefix() {
+    [ "$STAGING" = true ] && return 0
+    local d perms
+    d="$(realpath -m "$HOOK_DIR")"
+    [ "$d" = "$HOOK_DIR" ] || fail "$HOOK_DIR resolves to $d (a symlink on the way): choose another --prefix"
+    d="$(dirname "$d")"
+    while :; do
+        if [ -e "$d" ]; then
+            [ -L "$d" ] && fail "$d is a symlink: choose another --prefix"
+            [ "$(stat -c %u "$d")" = 0 ] || fail "$d is not owned by root: choose another --prefix"
+            perms="$(stat -c %a "$d")"
+            case "$perms" in
+            *[2367]? | *[2367]) fail "$d is writable by group or others ($perms): choose another --prefix" ;;
+            esac
+        fi
+        [ "$d" != / ] || break
+        d="$(dirname "$d")"
+    done
+}
+
 do_install() {
     [ -n "$STAGE" ] || fail "install needs --stage (run ./install.sh install, which prepares it)"
+    check_prefix
     stage_reader
     check_stage_list
     make_dir "$DEST"
@@ -352,8 +420,13 @@ do_uninstall() {
     if ours "$HOOK_DIR"; then rm -rf -- "$HOOK_DIR"; fi
     if ours "$LEGACY_DIR"; then rm -rf -- "$LEGACY_DIR"; fi
     local f
+    # A backup comes back only where the guard's file was removed: a file
+    # kept above is someone else's and stays as it is, with its backup.
     for f in managed-settings.json CLAUDE.md; do
-        if [ -f "$DEST/$f.bak" ]; then
+        [ -f "$DEST/$f.bak" ] || continue
+        if [ -e "$DEST/$f" ] || [ -L "$DEST/$f" ]; then
+            warn "left $DEST/$f.bak in place: $DEST/$f was kept"
+        else
             mv -f "$DEST/$f.bak" "$DEST/$f"
             say "restored $DEST/$f from its backup"
         fi

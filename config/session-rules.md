@@ -43,9 +43,9 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
   `.env.local.example` or `example.env`),
   `*.pem`, `*.key`, `auth.json`, SSH keys and `~/.ssh/`, `~/.npmrc`,
   `~/.mcp-auth/`, GnuPG private keys, credential stores
-  (`.credentials.json`, `.git-credentials`, `.netrc`,
-  docker/gh/kube/gcloud/aws configs), the desktop keyring, `pass` and
-  browser profiles.
+  (`.credentials.json`, `.git-credentials`, `.netrc`, any `.gitconfig`,
+  the project's included, docker/gh/kube/gcloud/aws configs), the desktop
+  keyring, `pass` and browser profiles.
 - Never print a credential held in a variable (`echo "$GITHUB_TOKEN"`) or
   the whole environment. To know whether one is set use `${VAR:+set}` or
   `${#VAR}`; hand it to the program that needs it (`echo "$TOKEN" | docker
@@ -84,7 +84,8 @@ env; root-owned, highest precedence) and the native `PreToolUse` hooks in
 
 git over SSH, remote MCP servers, registries and APIs work in every policy
 mode. The guard blocks destruction, exfiltration and secrets, never the fact
-of operating against a remote.
+of operating against a remote (under strict each such command is confirmed
+by the user, and uploads of local data are refused).
 
 ## Sandboxed sessions (`CLAUDE_GUARDED=1`)
 

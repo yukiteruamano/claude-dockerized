@@ -57,11 +57,12 @@ setting.git_hardening=true
 setting.network=host
 
 # The project's dotenv files (.env, .env.local, .env.production, .env-prod,
-# .env_local, ...; not the templates: a name that says example, sample,
-# template, dist or defaults, like .env.example or .env.local.sample), in the
-# whole project tree (a pathological one is cut at 64 levels and 2048 files),
-# dependency and build directories left out. A secret file
-# under another name (prod.env, secrets.yaml) is not one: name it with hide=.
+# .env_local, prod.env, ...; not the templates: a name that says example,
+# sample, template, dist or defaults, like .env.example or
+# .env.local.sample), in the whole project tree (a pathological one is cut
+# at 64 levels and 2048 files), dependency and build directories left out.
+# A secret file under another name (secrets.yaml, config/master.key) is not
+# one: name it with hide=.
 #   mask    (default) they read as empty in the session. What the code needs
 #           from them goes in the env file below or in env.pass: secrets
 #           reach programs through the environment, never through a file

@@ -11,7 +11,7 @@ Code** works on this repository.
 This repository builds the guard that judges Claude Code's tool calls. On
 this machine an installed copy (`/opt/claude-guard`, `/etc/claude-code`) is
 usually active, and sessions often run inside `claude-guarded`
-(`CLAUDE_GUARDED=1`). Three consequences:
+(`CLAUDE_GUARDED=1`). Four consequences:
 
 - **The installed copy judges your session, not the working tree.** It may
   be older or newer than the code you are editing. Compare with
@@ -35,7 +35,8 @@ usually active, and sessions often run inside `claude-guarded`
   minutes in the sandbox (about 0.3 s per hook call). Run it in the
   background and do not pipe it through `tail` (that hides the exit code).
   Run a single suite while iterating.
-- **ShellCheck through uvx** fails with "Read-only file system" (uv's tool
+- **ShellCheck is `/usr/bin/shellcheck`** in the reference image. Through
+  uvx (the fallback) it fails with "Read-only file system" (uv's tool
   dir is a read-only mount). Prefix it with `UV_TOOL_DIR=<scratchpad>/uvtools`.
 - **`./install.sh check` misreports ownership.** Inside the sandbox it
   reports every installed file as "not owned by root (uid 65534)". That is
@@ -43,12 +44,11 @@ usually active, and sessions often run inside `claude-guarded`
 - **Stage test homes under `/tmp`, not the scratchpad.** A staged home under
   `/tmp/claude-<uid>` fails the launcher's self-test, because the file hook
   allows writes there.
-- **A replaced `resolv.conf` breaks every sandbox start.** When the host
-  rewrites `/etc/resolv.conf` after the toolbox started, bwrap cannot bind
-  it ("Can't bind mount /run/host/etc/resolv.conf"): every
-  `CLAUDE_GUARD_TEST_SANDBOX=1` check and every `claude-guarded` start
-  fails until the toolbox restarts. Pi copies the file instead (R-30 in
-  [docs/blueprint/RISKS.md](docs/blueprint/RISKS.md)).
+- **A replaced `resolv.conf` is copied, not bound.** When the host
+  rewrites `/etc/resolv.conf` after the toolbox started, bwrap could not
+  bind it and every sandbox start failed; since L3 the launcher binds a
+  copy (`bind_host_file`), and only a copy that fails leaves the file out,
+  with a warning (R-30 in [docs/blueprint/RISKS.md](docs/blueprint/RISKS.md)).
 - **Hidden directories are expected.** The sandbox hides the real home,
   `/run` and the sibling repo checkout. A missing file is usually the
   sandbox's design, not a bug. `claude-guarded --check` (run by the user)

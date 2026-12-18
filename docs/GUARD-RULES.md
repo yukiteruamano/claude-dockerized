@@ -14,8 +14,11 @@
   stray `exit` is no allow. `onFailure: "block"` on both matchers of the
   managed policy is the second line: a hook that is killed or times out
   refuses the call. Never remove either [T-11].
-- **Fail closed.** Unparseable input, a missing parser, missing or broken
-  policy data and unknown modes block. Never add a "best effort, allow on
+- **Fail closed.** Unparseable input and missing or broken policy data
+  block; an unknown mode is read as `strict`; without any JSON parser
+  (`jq`, `python3`, `node`) the bash hook judges the raw payload, which
+  over-blocks and never under-blocks, and outside `none` a missing `node`
+  (the vendored rules' engine) blocks. Never add a "best effort, allow on
   error" branch [T-11].
 - **Never trust the inherited environment.** Tools come from `./hook-path`
   (`/usr/bin:/bin` by default), the mode from `./policy-mode`, the homes from
@@ -59,7 +62,8 @@
   written to the audit log), `deny_reason <reason> <rule>` and
   `deny_policy <id> <reason>` a named rule. `hooks/guard-log.sh` appends one
   JSON line per refusal and per question (never the strict policy's blanket
-  question) to `~/.local/state/claude-guard/audit.jsonl` of a home listed in
+  question; an MCP value the file hook hands to the bash hook leaves two, the
+  bash hook's verdict and the file hook's `mcp-command`) to `~/.local/state/claude-guard/audit.jsonl` of a home listed in
   `./homes`, with credentials redacted (`audit_redact`), the command cut at
   2000 characters and, for the file tools, the tool and its paths only,
   never content. Logging never changes a verdict: every write is

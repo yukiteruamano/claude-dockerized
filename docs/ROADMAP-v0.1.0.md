@@ -299,20 +299,55 @@ it was wrong:
   `share/config.example`, README, AGENTS, CLAUDE.md, SECURITY, CONTRIBUTING.
   Line numbers in the blueprint stay for step 53.
 
+## Second audit (no hook change)
+
+- [x] The synthetic gitconfig reads the user's global config with the git
+  variables and `XDG_CONFIG_HOME` unset (`git_global`), and copies a global
+  ignore file only from outside the project and the protected sources
+  (`git_ignore_ok`, T-04).
+- [x] The root step refuses a guard dir under a link or a directory that is
+  not root's or that others can write (`check_prefix`); an update replaces
+  only the guard's own managed files (an edit kept as `.edited`, a foreign
+  file needs `--force`), and uninstall never puts a `.bak` over a file it
+  kept.
+- [x] The vendored set's license is installed with the policies.
+- [x] The managed deny rules name only what is always a secret
+  (`.env.local`, `.env.*.local`, `.env.production`, `credentials`,
+  `credentials.json`) and `rm -rf /` itself; `.env.*`, `credentials*` and
+  `rm -rf /*` took templates, `src/credentials.ts` and every absolute path
+  from the tools before the hooks could judge them.
+- [x] `install.sh user` and `autoinstall.sh` look for `bwrap` where the
+  launcher does (`/usr/bin:/bin`); an env file mode check reads the octal
+  mode.
+- [x] Corpus cases retagged with the threat they test (`rm-rf-*`,
+  `find-delete-*` T-41, `audit-home-skill-*` T-05,
+  `host-rewrite-managed-dir` T-15); the threat matrix test checks that the
+  cases a row cites carry its id.
+- [x] Docs: POLICY (balanced uploads, `chmod` of `/`, what strict still
+  asks), THREAT-MODEL, GUARD-RULES, SECURITY, README, DIVERT D-3/D-12,
+  INSTALL, CLAUDE-GUARDED, the blueprint, PARITY and PI-HANDOFF.
+
 ## L8 — Release v0.1.0
 
-- [ ] 51. `VERSION` = `0.1.0`; `--check`, `summary` and `install.sh check`
+- [x] 51. `VERSION` = `0.1.0`; `--check`, `summary` and `install.sh check`
   print `claude-guard v0.1.0 (bash vN, file vM, policies V)`.
-- [ ] 52. `CHANGELOG.md` with the v0.1.0 entry.
-- [ ] 53. Docs: INSTALL (the Fedora 45 reference image and the minimum
+- [x] 52. `CHANGELOG.md` with the v0.1.0 entry.
+- [x] 53. Docs: INSTALL (the Fedora 45 reference image and the minimum
   packages), CLAUDE-GUARDED (where each tool lives and how it is mounted,
   what does not work inside the sandbox on purpose, `tool_homes`), POLICY,
   THREAT-MODEL, CLAUDE.md/AGENTS.md (ShellCheck from `/usr/bin`, uvx as a
   fallback), the blueprint with refreshed line numbers, PARITY at `=` or
-  pointing to DIVERT, RISKS closed.
+  pointing to DIVERT, RISKS closed. *Done: every RISKS entry is fixed,
+  accepted or a PARITY-CHECK for Pi (R-20, R-22); the PARITY `≠` rows are
+  agent-specific, name a DIVERT entry or a PI-HANDOFF item, or stay
+  PARITY-CHECK rows for the Pi side (the floors and `system.conf` keys of
+  its two install modes, `persistence_fixed`'s agent paths).*
 - [ ] 54. Validation: full suite, ShellCheck, staged install (agent); real
   install, `CLAUDE_GUARD_TEST_SANDBOX=1` and a real `claude-guarded`
-  session (maintainer). No CI for the docs.
+  session (maintainer). No CI for the docs. *Agent part done: 13 suites
+  passed (the in-sandbox checks skipped), syntax and ShellCheck file by
+  file, a staged install and its check, links and the 500-line limit. The
+  maintainer's part is open.*
 - [ ] 55. Annotated tag `v0.1.0` on `solo-guard` and push of the tag, with
   the maintainer's approval. Hand-over to the Pi agent: this roadmap,
   PARITY, DIVERT and the shared corpus.

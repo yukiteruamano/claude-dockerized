@@ -55,6 +55,7 @@ release.
 | `scripts/import-pi-corpus.mjs` | builds the shared corpus from a pi-dockerized checkout (reads its JSON only) |
 | `docs/` | user guides, threat model, guard rules, architecture blueprint, roadmap |
 | `DIVERT.md` | intended divergences from pi-dockerized (install modes first) |
+| `VERSION`, `CHANGELOG.md` | the release number (installed with the guard) and the release notes |
 
 Where to read more:
 

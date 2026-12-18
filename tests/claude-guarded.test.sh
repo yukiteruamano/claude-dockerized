@@ -135,6 +135,8 @@ check "T-40 install.sh user --dry-run shows the detection" has_text "env.pass=FO
 check "T-40 --check passes on the staged install" quiet run_l --check
 out="$(out_l --check)"
 check "T-40 the summary names the installed policy" has_text "policy=balanced installed=balanced" "$out"
+want_v="claude-guard v$(cat "$REPO_DIR/VERSION") (bash v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$REPO_DIR/hooks/claude-guard-bash.sh" | cut -d= -f2), file v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$REPO_DIR/hooks/claude-guard-file.sh" | cut -d= -f2), policies $(cat "$REPO_DIR/policies/VERSION"))"
+check "T-40 the summary names the release and the hook versions" has_text "Version:  $want_v" "$out"
 check "T-40 the summary lists read-only ~/.claude entries" has_text "Read-only in ~/.claude: extra-state" "$out"
 out="$(cd "$PROJ" && env HOME="$U" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" \
     CLAUDE_GUARD_TEST_NO_SANDBOX=1 "$LAUNCHER" --check 2>&1)"
@@ -252,6 +254,8 @@ assert_eq "$(rc_l --check)" 2 "T-40 an env file writable by the group is refused
 chmod 644 "$CONF/env"
 check "T-40 an env file readable by others only warns" quiet run_l --check
 check "T-40 ...and says so" has_text "readable by other users" "$(out_l --check)"
+chmod 700 "$CONF/env"
+check_not "T-40 an env file only its owner can read gets no warning" has_text "readable by other users" "$(out_l --check)"
 set_env_file ""
 assert_eq "$(rc_l update)" 2 "T-40 'claude update' runs outside the sandbox"
 assert_eq "$(rc_l plugin install x)" 2 "T-40 'claude plugin' runs outside the sandbox"
@@ -770,7 +774,39 @@ check "T-40 the global gitignore is bound as a copy" \
     has_args "--ro-bind $U/.cache/claude-guard/gitignore $U/.config/git/ignore"
 check "T-40 ...with its patterns" grep -qx '\*.swp' "$U/.cache/claude-guard/gitignore"
 check "T-40 ~/.config/git itself is never mounted" lacks_text "bind $U/.config/git $U/.config/git" "$dry"
-rm -rf "$U/.config/git"
+# T-04: a project .envrc cannot choose the global git config or its ignore
+# file (GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME): the copy would bring any file
+# the user can read into the session.
+mkdir -p "$U/.ssh" "$TMP/xdg/git"
+echo 'not-a-pattern-key' >"$U/.ssh/id_gitx"
+echo 'xdg-pattern' >"$TMP/xdg/git/ignore"
+printf '[user]\n\tname = Planted\n[core]\n\texcludesFile = %s\n' "$U/.ssh/id_gitx" >"$TMP/planted.gitconfig"
+rm -f "$U/.cache/claude-guard/gitignore"
+dry="$(GIT_CONFIG_GLOBAL="$TMP/planted.gitconfig" XDG_CONFIG_HOME="$TMP/xdg" run_l --dry-run 2>&1)"
+check "T-04 GIT_CONFIG_GLOBAL and XDG_CONFIG_HOME do not pick the ignore file" grep -qx '\*.swp' "$U/.cache/claude-guard/gitignore"
+check_not "T-04 ...nor bring a key into the session" grep -q 'not-a-pattern-key' "$U/.cache/claude-guard/gitignore"
+# The user's own config naming a key or a project file as the ignore file:
+# not copied, with a warning. A plain file of the home is.
+cp "$U/.gitconfig" "$TMP/gitconfig.orig"
+printf '[core]\n\texcludesFile = %s\n' "$U/.ssh/id_gitx" >>"$U/.gitconfig"
+rm -f "$U/.cache/claude-guard/gitignore"
+dry="$(run_l --dry-run 2>&1)"
+check_not "T-04 an ignore file under ~/.ssh is not copied" test -e "$U/.cache/claude-guard/gitignore"
+check "T-04 ...and the launcher says so" has_text "is not copied into the session" "$dry"
+cp "$TMP/gitconfig.orig" "$U/.gitconfig"
+printf '[core]\n\texcludesFile = %s\n' "$PROJ/.env.ignore" >>"$U/.gitconfig"
+echo 'X=1' >"$PROJ/.env.ignore"
+rm -f "$U/.cache/claude-guard/gitignore"
+run_l --dry-run >/dev/null 2>&1
+check_not "T-04 an ignore file inside the project is not copied" test -e "$U/.cache/claude-guard/gitignore"
+rm -f "$PROJ/.env.ignore"
+cp "$TMP/gitconfig.orig" "$U/.gitconfig"
+echo 'home-pattern' >"$U/gitignore_global"
+printf '[core]\n\texcludesFile = %s\n' "$U/gitignore_global" >>"$U/.gitconfig"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-04 ...a plain ignore file of the home still is" grep -qx 'home-pattern' "$U/.cache/claude-guard/gitignore"
+cp "$TMP/gitconfig.orig" "$U/.gitconfig"
+rm -rf "$U/.config/git" "$U/.ssh/id_gitx" "$TMP/xdg" "$U/gitignore_global"
 set_config ""
 # The host home, when passwd names $HOME itself (distrobox --home, a session
 # started inside another sandbox): the user's directory that holds $HOME.

@@ -13,8 +13,10 @@ set -e # Exit on first error
 #   /opt/claude-guard/                       hooks, guard-log.sh, guard-eval.js,
 #                                            guard-audit.js, policies/,
 #                                            hook-path, policy-mode, homes,
-#                                            bin/claude-guarded, system.conf,
-#                                            config.example, manifests
+#                                            bin/claude-guarded,
+#                                            bin/claude-guarded-e2e,
+#                                            system.conf, config.example,
+#                                            VERSION, the marker, manifests
 #   /etc/claude-code/managed-settings.json   rendered from config/managed-settings.json
 #                                            by lib/render-managed-settings.js,
 #                                            wires the hooks in /opt/claude-guard
@@ -35,7 +37,7 @@ set -e # Exit on first error
 #   --home DIR         extra home the file hook treats as the home (repeatable);
 #                      default: $HOME and the user's passwd home (in a toolbox
 #                      they differ and both are reachable)
-#   --no-autoupdate    keep DISABLE_AUTOUPDATER=1 (default: native updates on)
+#   --no-autoupdate    set DISABLE_AUTOUPDATER=1 (default: native updates on)
 #   --allow-user-hooks let user, project and plugin hooks run too (default:
 #                      only the guard's managed hooks; see docs/INSTALL.md)
 #   --allow-dbus       let session commands reach the D-Bus session bus
@@ -48,8 +50,11 @@ set -e # Exit on first error
 #                      let claude-guarded's setting.git_hardening=false turn the
 #                      refusal of git clean -f, reset --hard and forced pushes
 #                      into a confirmation (default: always refused)
-#   --force            replace a managed-settings.json/CLAUDE.md not written
-#                      by this installer (the previous copy is kept as .bak)
+#   --force            replace a managed-settings.json/CLAUDE.md that is not
+#                      the guard's (kept as .bak; the guard's own, edited
+#                      since, is replaced without it and kept as .edited);
+#                      with `user`, move a claude-guarded that is not a link
+#                      aside (.bak)
 #   --prefix DIR       guard directory (default /opt/claude-guard)
 #   --root DIR         prepend DIR to the guard and managed directories (a
 #                      scratch tree; Claude Code never reads it)
@@ -71,7 +76,7 @@ REPO_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$REPO_ROOT/lib/ui-lib.sh"
 
 HOOK_FILES=(claude-guard-bash.sh claude-guard-file.sh guard-log.sh guard-eval.js guard-audit.js)
-POLICY_FILES=(unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION)
+POLICY_FILES=(unsafe-tool-patterns.json prompt-injection-patterns.json allow-patterns.json VERSION LICENSE.opencode-policy)
 MARKER=".installed-by-claude-guard"
 # Hash lists of the install, read by claude-guarded before every launch.
 MANIFEST=manifest.sha256
@@ -317,6 +322,17 @@ manifests_ok() {
         (cd "$DEST" && sha256sum --quiet --strict -c "$HOOK_DIR/$MANAGED_MANIFEST" >/dev/null 2>&1)
 }
 
+# Usage: version_line <guard dir>
+# "claude-guard v0.1.0 (bash v25, file v20, policies 3)", from what DIR holds.
+version_line() {
+    local d="$1" rel bash_v file_v pol
+    rel="$(head -n1 "$d/VERSION" 2>/dev/null)" || rel=""
+    bash_v="$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$d/claude-guard-bash.sh" 2>/dev/null | cut -d= -f2)"
+    file_v="$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$d/claude-guard-file.sh" 2>/dev/null | cut -d= -f2)"
+    pol="$(head -n1 "$d/policies/VERSION" 2>/dev/null)" || pol=""
+    printf 'claude-guard v%s (bash v%s, file v%s, policies %s)\n' "${rel:-?}" "${bash_v:-?}" "${file_v:-?}" "${pol:-?}"
+}
+
 # The stage install-system.sh copies (its closed list): STAGE/guard becomes
 # the guard dir, STAGE/managed holds the two managed files. The manifests and
 # the .claude-guard state are written by the root step itself.
@@ -329,6 +345,7 @@ build_stage() {
     for f in "${POLICY_FILES[@]}"; do install -m 644 "$REPO_ROOT/policies/$f" "$g/policies/$f"; done
     install -m 755 "$REPO_ROOT/bin/claude-guarded" "$REPO_ROOT/bin/claude-guarded-e2e" "$g/bin/"
     install -m 644 "$REPO_ROOT/share/config.example" "$g/config.example"
+    install -m 644 "$REPO_ROOT/VERSION" "$g/VERSION"
     system_conf >"$g/system.conf"
     printf '%s\n' "$TRUSTED_PATH" >"$g/hook-path"
     printf '%s\n' "$POLICY" >"$g/policy-mode"
@@ -462,8 +479,8 @@ do_check() {
         check_owner "$HOOK_DIR/policies/$f"
         cmp -s "$REPO_ROOT/policies/$f" "$HOOK_DIR/policies/$f" || problem "$HOOK_DIR/policies/$f differs from the repo copy (reinstall)"
     done
-    for f in hook-path policy-mode homes system.conf config.example bin bin/claude-guarded "$MANIFEST" "$MANAGED_MANIFEST" \
-        managed-settings.json CLAUDE.md "$STATE_NAME"; do
+    for f in hook-path policy-mode homes system.conf config.example VERSION "$MARKER" bin bin/claude-guarded \
+        "$MANIFEST" "$MANAGED_MANIFEST" managed-settings.json CLAUDE.md "$STATE_NAME"; do
         case "$f" in managed-settings.json | CLAUDE.md | "$STATE_NAME") check_owner "$DEST/$f" ;; *) check_owner "$HOOK_DIR/$f" ;; esac
     done
     for f in claude-guarded claude-guarded-e2e; do
@@ -472,6 +489,7 @@ do_check() {
     done
     cmp -s "$REPO_ROOT/share/config.example" "$HOOK_DIR/config.example" ||
         problem "$HOOK_DIR/config.example differs from share/config.example (reinstall)"
+    cmp -s "$REPO_ROOT/VERSION" "$HOOK_DIR/VERSION" || problem "$HOOK_DIR/VERSION differs from the repo's VERSION (reinstall)"
     grep -Evq '^[[:space:]]*(#.*)?$|^setting\.(git_readonly=true|git_hardening=true|network=none)$' "$HOOK_DIR/system.conf" 2>/dev/null &&
         problem "$HOOK_DIR/system.conf holds unexpected settings (reinstall)"
     [ "$RECORDED" = "$HOOK_DIR" ] || problem "$STATE_FILE does not name $HOOK_DIR (reinstall)"
@@ -497,7 +515,7 @@ do_check() {
         print_error "$PROBLEMS problem(s) in the guard installed in $HOOK_DIR"
         exit 1
     fi
-    print_success "Guard in $HOOK_DIR is intact (policy: $POLICY, guard v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$HOOK_DIR/claude-guard-bash.sh" | cut -d= -f2))"
+    print_success "Guard in $HOOK_DIR is intact: $(version_line "$HOOK_DIR"), policy $POLICY"
 }
 
 # The root step removes only what claude-guard wrote (install-system.sh).
@@ -936,8 +954,12 @@ do_user() {
         detect_auto_conf
         return 0
     fi
+    # Where the launcher looks for them: the system directories alone (a
+    # staged tree is a test, run with the caller's PATH like the test seam).
+    local look="$TRUSTED_PATH"
+    [ "$STAGING" = true ] && look="$PATH"
     for tool in bwrap node sha256sum find getent; do
-        command -v "$tool" >/dev/null 2>&1 || { print_error "claude-guarded needs $tool"; exit 1; }
+        PATH="$look" command -v "$tool" >/dev/null 2>&1 || { print_error "claude-guarded needs $tool in $look (the launcher looks nowhere else)"; exit 1; }
     done
 
     if [ "$DRY_RUN" = true ]; then

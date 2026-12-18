@@ -7,22 +7,29 @@ set -e # Exit on first error
 # ~/.local/bin/claude-guarded to it and writes ~/.config/claude-guard/.
 #
 #   claude-guarded [CLAUDE ARGS...]     Claude Code in the current directory
-#   claude-guarded --check              preflight only (guard ownership,
-#                                       manifest, hook self-test), then the
-#                                       sandbox summary and the diagnostics
-#                                       (language servers, virtualenv, MCP
-#                                       servers and dotenv files as the
-#                                       session will see them)
+#   claude-guarded --check              no session: the preflight (guard
+#                                       ownership, manifest, hook self-test),
+#                                       the end-to-end check in a sandbox, the
+#                                       summary and the diagnostics (language
+#                                       servers, virtualenv, MCP servers and
+#                                       dotenv files as the session will see
+#                                       them)
 #   claude-guarded --audit [OPTIONS]    what the hooks refused or asked about
 #                                       (the audit log, by rule; --help)
 #   claude-guarded --shell [BASH ARGS]  bash in the same sandbox (debugging)
-#   claude-guarded --dry-run [ARGS]     print the bwrap command, run nothing
+#   claude-guarded --dry-run [ARGS]     no session: the preflight, then print
+#                                       the bwrap command (it still prepares
+#                                       the launcher's state and caches)
 #   claude-guarded --policy MODE ...    strict | balanced | none for this run
 #                                       (never below the installed mode)
 #   claude-guarded --help-guarded       this help
 #
+# The launcher's options come first: the first argument it does not know,
+# and everything after it, goes to claude.
+#
 # Fail closed: a guard that is not root-owned, differs from its manifest or
-# fails its self-test stops the launch (exit 5); a bad config exits 2.
+# fails its self-test, and a missing bwrap, timeout or node, stop the launch
+# (exit 5); a bad config exits 2.
 #
 # What the sandbox adds to the hooks (see SECURITY.md):
 #   clean environment      -> rebuilt from nothing: terminal/locale variables,
@@ -392,8 +399,8 @@ DEFAULT_RW_COUNT=${#MOUNT_RW[@]}
 # native-compiled lisp, browser caches, thumbnails).
 CACHE_HIDDEN=(claude-guard claude claude-cli-nodejs pi-guard emacs mozilla chromium google-chrome
     BraveSoftware microsoft-edge vivaldi thumbnails)
-# Toolchain homes (mount.tool; `install.sh user` detects Cargo's, Go's, Bun's
-# and the pnpm store), token files masked, by TOOL_HOMES_MODE:
+# Toolchain homes (mount.tool; `install.sh user` detects Cargo's, rustup's,
+# Go's, Bun's, uv's and the pnpm store), token files masked, by TOOL_HOMES_MODE:
 #   cache (default)  read-only, but the directories a tool downloads into
 #                    (TOOL_DOWNLOADS) follow setting.cache: writable and kept
 #                    (persist), or empty and thrown away (session)
@@ -861,7 +868,9 @@ check_env_config() {
     # session's environment holds. Readable by others is only warned about.
     config_path_safe "$ENV_FILE" ||
         die "$E_CONFIG" "$ENV_FILE is writable by other users: its values would reach the session (chmod 600 it)"
-    if [ "$(stat -L -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -L -c %a -- "$ENV_FILE")" != 400 ]; then
+    local mode
+    mode=$(stat -L -c %a -- "$ENV_FILE")
+    if (((8#$mode & 8#044) != 0)); then
         warn "$ENV_FILE is readable by other users (chmod 600 it)"
     fi
     while IFS= read -r v || [ -n "$v" ]; do
@@ -2223,23 +2232,48 @@ gitconfig_add() {
     GITCONFIG_SECTION="$sec"
     GITCONFIG_DATA+=$'\t'"${1#*.} = \"$value\""$'\n'
 }
+# Usage: git_global <git config arguments>
+# The user's global git config, as git finds it from the home alone: the
+# caller's GIT_CONFIG_GLOBAL, XDG_CONFIG_HOME and GIT_CONFIG_* (a project
+# .envrc can export them) never pick the file whose keys reach the session.
+git_global() {
+    env -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_SYSTEM -u GIT_CONFIG_NOSYSTEM -u GIT_CONFIG \
+        -u GIT_CONFIG_COUNT -u GIT_CONFIG_PARAMETERS -u XDG_CONFIG_HOME -u GIT_DIR \
+        HOME="$HOME_REAL" git config --global "$@"
+}
+# Usage: git_ignore_ok <path>
+# The global ignore file is copied into the session, so it must be a file
+# that may be read there: git's default place, or one that is neither
+# protected (keys, ~/.config, the guard) nor in the project (whose dotenv
+# files are masked).
+git_ignore_ok() {
+    local p
+    [[ "$1" == /* ]] || return 1
+    p=$(canonical "$1")
+    [ -f "$p" ] && [ -r "$p" ] || return 1
+    [ "$(stat -c %s -- "$p" 2>/dev/null || echo 262145)" -le 262144 ] || return 1
+    [ "$p" = "$(canonical "$HOME_REAL/.config/git/ignore")" ] && return 0
+    [ -n "${PROJECT:-}" ] && within "$p" "$PROJECT" && return 1
+    ! protected_source "$p"
+}
 synth_gitconfig() {
     command -v git >/dev/null 2>&1 || return 0
     local key value
     for key in "${GIT_SAFE_KEYS[@]}"; do
-        value=$(git config --global --get "$key" 2>/dev/null) || continue
+        value=$(git_global --get "$key" 2>/dev/null) || continue
         gitconfig_add "$key" "$value"
     done
     # The global ignore file is data (patterns): a copy is bound where git
     # looks for it (add_git_ignore), so `git status` and `git add -A` leave
     # out in the session what they leave out outside it.
     GIT_IGNORE_SRC=""
-    value=$(git config --global --get --type=path core.excludesFile 2>/dev/null) || value=""
-    [ -n "$value" ] || value="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore"
-    if [[ "$value" == /* ]] && [ -f "$value" ] && [ -r "$value" ] &&
-        [ "$(stat -c %s -- "$value" 2>/dev/null || echo 0)" -le 262144 ]; then
+    value=$(git_global --get --type=path core.excludesFile 2>/dev/null) || value=""
+    [ -n "$value" ] || value="$HOME_REAL/.config/git/ignore"
+    if git_ignore_ok "$value"; then
         GIT_IGNORE_SRC="$value"
         gitconfig_add core.excludesFile "$HOME_REAL/.config/git/ignore"
+    elif [ -e "$value" ]; then
+        warn "the global git ignore file $value is not copied into the session (a protected or project path)"
     fi
     git_signing
 }
@@ -2267,10 +2301,10 @@ SIGNING="off"
 GPG_PUBKEY_B64=""
 git_signing() {
     local format key wanted=false sw value spec pub
-    format=$(git config --global --get gpg.format 2>/dev/null) || format=openpgp
-    key=$(git config --global --get user.signingkey 2>/dev/null) || key=""
+    format=$(git_global --get gpg.format 2>/dev/null) || format=openpgp
+    key=$(git_global --get user.signingkey 2>/dev/null) || key=""
     for sw in commit.gpgsign tag.gpgsign; do
-        [ "$(git config --global --type=bool --get "$sw" 2>/dev/null)" = true ] && wanted=true
+        [ "$(git_global --type=bool --get "$sw" 2>/dev/null)" = true ] && wanted=true
     done
     [ "$wanted" = true ] || [ "$SSH_AGENT" = true ] || [ "$GPG_AGENT" = true ] || return 0
     case "$format" in
@@ -2279,7 +2313,7 @@ git_signing() {
             signing_unavailable "$wanted" "setting.gpg_agent=true forwards the GnuPG agent"
             return 0
         fi
-        spec="${key:-$(git config --global --get user.email 2>/dev/null)}"
+        spec="${key:-$(git_global --get user.email 2>/dev/null)}"
         [ -n "$spec" ] && GPG_PUBKEY_B64=$(gpg --batch --no-tty --export -- "$spec" 2>/dev/null | base64 -w0)
         if [ -z "$GPG_PUBKEY_B64" ]; then
             signing_unavailable "$wanted" "no public key for '${spec:-user.signingkey}' in your GnuPG keyring"
@@ -2315,7 +2349,7 @@ git_signing() {
     gitconfig_add gpg.format "$format"
     [ -n "$key" ] && gitconfig_add user.signingkey "$key"
     for sw in commit.gpgsign tag.gpgsign; do
-        value=$(git config --global --type=bool --get "$sw" 2>/dev/null) && gitconfig_add "$sw" "$value"
+        value=$(git_global --type=bool --get "$sw" 2>/dev/null) && gitconfig_add "$sw" "$value"
     done
     SIGNING="$format"
 }
@@ -2580,12 +2614,21 @@ claude_json_report() {
     while IFS= read -r key; do warn "  $key"; done <<<"$changed"
 }
 
+# "claude-guard v0.1.0 (bash v25, file v20, policies 3)", from the guard dir.
+guard_version_line() {
+    local rel bash_v file_v pol
+    rel=$(head -n1 "$GUARD_DIR/VERSION" 2>/dev/null) || rel=""
+    bash_v=$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-bash.sh" 2>/dev/null | cut -d= -f2)
+    file_v=$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-file.sh" 2>/dev/null | cut -d= -f2)
+    pol=$(head -n1 "$GUARD_DIR/policies/VERSION" 2>/dev/null) || pol=""
+    printf 'claude-guard v%s (bash v%s, file v%s, policies %s)\n' "${rel:-?}" "${bash_v:-?}" "${file_v:-?}" "${pol:-?}"
+}
+
 summary() {
-    local hooks_v ro="${AGENT_RO_LIST[*]}"
-    hooks_v="bash v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-bash.sh" | cut -d= -f2)"
-    hooks_v="$hooks_v, file v$(grep -m1 -oE 'CLAUDE_GUARD_VERSION=[0-9]+' "$GUARD_DIR/claude-guard-file.sh" | cut -d= -f2)"
+    local ro="${AGENT_RO_LIST[*]}"
+    info "Version:  $(guard_version_line)"
     info "Project:  $PROJECT"
-    info "Guard:    $GUARD_DIR ($hooks_v) policy=$SECURITY_POLICY installed=$FLOOR_POLICY$([ "$TEST_MODE" = true ] && echo ' [test]')"
+    info "Guard:    $GUARD_DIR policy=$SECURITY_POLICY installed=$FLOOR_POLICY$([ "$TEST_MODE" = true ] && echo ' [test]')"
     info "Sandbox:  bwrap network=$NETWORK home=tmpfs host-home=hidden /tmp=private autoupdate=$AUTOUPDATE${CLAUDE_BIN:+ claude=$CLAUDE_BIN}"
     info "Git:      read-only=$GIT_READONLY ro-mounts=$GIT_RO_COUNT hardening=$GIT_HARDENING"
     info "Agents:   ssh=$([ -n "$SSH_SOCK_SRC" ] && echo on || echo off) gpg=$([ -n "$GPG_SOCK_SRC" ] && echo on || echo off) signing=$SIGNING"

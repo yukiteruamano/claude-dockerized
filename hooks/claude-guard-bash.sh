@@ -2093,10 +2093,12 @@ if write_match "$PROJECT_AGENT_RE" && ! copy_out_only "$PROJECT_AGENT_RE"; then
     refuse_in_strict project-agent-files "this writes the project's .claude commands, agents, skills or workflows: instructions every later session loads"
 fi
 # MCP servers and Claude Code settings written from the shell (T-03): a
-# server in .mcp.json or ~/.claude.json is a program every later session
-# starts, and settings.json holds the permissions, the environment and the
-# helper commands of later sessions. Asked about, like the file hook does;
-# refused in strict (settings.json is in PROTECTED there).
+# server in .mcp.json is a program every later session starts, and
+# settings.json holds the permissions, the environment and the helper
+# commands of later sessions. Asked about, like the file hook does; refused
+# in strict (settings.json is in PROTECTED there). ~/.claude.json, which
+# Claude Code itself rewrites all the time, is not judged here: claude-guarded
+# reports the MCP servers a session added to it (T-05).
 if write_match "(^|[/[:space:]\"'=])\\.mcp\\.json([^[:alnum:]_.-]|\$)"; then
     refuse_in_strict mcp-config "this writes .mcp.json: the MCP servers in it are programs later sessions start"
 fi

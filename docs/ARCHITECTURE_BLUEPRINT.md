@@ -57,13 +57,13 @@ User-facing documentation lives elsewhere: [README.md](../README.md),
 
    | Name in the code | Typical value in a toolbox | Source |
    |---|---|---|
-   | `HOME_REAL` (`bin/claude-guarded:136`) | `/var/home/u/toolboxes/dev` | `readlink -m "$HOME"` (the caller's environment) |
-   | `PASSWD_HOME_REAL` (`:139-141`) | `/var/home/u` | `getent passwd $(id -un)` field 6 |
-   | `HOST_HOME_REAL` (`:182`, `host_home_detect`) | `/var/home/u` | passwd ≠ HOME → `/run/host/etc/passwd` → `DISTROBOX_HOST_HOME` → walk up to `^(/var)?/home/[^/]+$` |
+   | `HOME_REAL` (`bin/claude-guarded:171`) | `/var/home/u/toolboxes/dev` | `readlink -m "$HOME"` (the caller's environment) |
+   | `PASSWD_HOME_REAL` (`:174-176`) | `/var/home/u` | `getent passwd $(id -un)` field 6 |
+   | `HOST_HOME_REAL` (`:236`, `host_home_detect`) | `/var/home/u` | passwd ≠ HOME → `/run/host/etc/passwd` → `DISTROBOX_HOST_HOME` → walk up to `^(/var)?/home/[^/]+$` |
 
-   Inside the sandbox `HOME` is `HOME_REAL` again (`launch_env`, `:2051`).
+   Inside the sandbox `HOME` is `HOME_REAL` again (`launch_env`, `:2460`).
    The visible `passwd` is rewritten so it names `HOME_REAL` as well
-   (`add_passwd_bind`, `:1341`).
+   (`add_passwd_bind`, `:1564`).
 3. **bubblewrap.** The agent finally runs as
    `bwrap --args 7 <BWRAP…> -- claude …`, unprivileged. bwrap is not setuid
    on Fedora, so it creates its own user namespace in which only the user's
@@ -159,19 +159,19 @@ There are two independent defenses:
 - **`claude-guarded`.** Optional. Puts an operating-system boundary (bwrap)
   around the session.
 
-### 1.3 Full lifecycle (`main`, `bin/claude-guarded:2564-2652`)
+### 1.3 Full lifecycle (`main`, `bin/claude-guarded:3205-3309`)
 
 ```mermaid
 flowchart TD
     A["User on the host: toolbox enter dev"] --> B["Toolbx: HOME=/var/home/u/toolboxes/dev"]
     B --> C["claude-guarded ARGS via the ~/.local/bin link"]
-    C --> D{"SELF is GUARD_DIR/bin/claude-guarded? L2574"}
+    C --> D{"SELF is GUARD_DIR/bin/claude-guarded? L3215"}
     D -- "no: a repo copy" --> D2["exec the installed copy"] --> D
-    D -- "yes" --> E["parse_args L735: --check, --shell, --dry-run, --policy, --audit; refuses --dangerously-skip-permissions, update, install, plugin"]
+    D -- "yes" --> E["parse_args L903: --check, --shell, --dry-run, --policy, --audit; refuses --dangerously-skip-permissions, update, install, plugin"]
     E --> VH["validate_home: HOME is the passwd home or in ./homes; config files the user's"]
     VH -- "--audit" --> AU["lock_check, verify_manifest, node_clean guard-audit.js ARGS, no sandbox, then exit"]
     VH --> F["load_config: auto.conf, config → check_hide_config → load_system_floors: policy-mode, system.conf → --policy → apply_system_floors → resolve_cache_mode"]
-    F --> G["resolve_project L1022: canonical PWD; refuses homes, protected places, dot dirs, PATH, the guard"]
+    F --> G["resolve_project L1229: canonical PWD; refuses homes, protected places, dot dirs, PATH, the guard"]
     G --> H["preflight: absolute bwrap and timeout, bwrap_features, node, lock_check, verify_manifest, self_test, check_env_config, ~/.claude.json"]
     H --> I["seed_state → setup_ssh_agent → setup_gpg_agent → synth_gitconfig"]
     I --> J["trap cache_session_cleanup EXIT; HUP → exit 129; TERM → exit 143; cache_session_reap"]
@@ -190,11 +190,11 @@ flowchart TD
 
 Step by step, in the real order of `main`:
 
-1. **Help.** `--help-guarded` prints the header (`usage`, `:734`).
-2. **Install present.** If `GUARD_DIR` does not exist: `die 5` (`:2569`).
+1. **Help.** `--help-guarded` prints the header (`usage`, `:902`).
+2. **Install present.** If `GUARD_DIR` does not exist: `die 5` (`:3210`).
 3. **Re-exec into the installed copy.** If the script is not
    `/opt/claude-guard/bin/claude-guarded`, it `exec`s that one
-   (`:2572-2576`). A repo copy never starts a sandbox with its own code.
+   (`:3213-3217`). A repo copy never starts a sandbox with its own code.
 4. **Arguments and home.** `parse_args`, then `validate_home` (R-9); with
    `--audit` it checks the install (`lock_check`, `verify_manifest`) and
    stops there.

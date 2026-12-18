@@ -101,9 +101,10 @@ Claude has no `--user` mode and will not get one.
 
 ## D-3 — `~/.claude/settings.json` is writable `[AGENT-SPECIFIC]`
 
-- **Claude:** the file is mounted read-write. `/model` and other interactive
-  settings write it, and a read-only file makes Claude Code warn on every
-  change. A write through a tool is **asked about** (refused in strict).
+- **Claude:** outside strict the file is mounted read-write. `/model` and
+  other interactive settings write it, and a read-only file makes Claude
+  Code warn on every change. A write through a tool is **asked about**.
+  Under strict it is mounted read-only and a write is refused.
 - **Pi:** `settings.json` is always read-only; Pi changes models without
   writing it.
 
@@ -214,8 +215,9 @@ the agent dir itself, `settings.json`, `AGENTS.md` and the guard. Claude
 refuses (exit 2) any `hide=` of `~/.claude`, of an entry inside it or of
 `~/.claude.json` (`check_hide_config`; decided for v0.1.0, L3 step 24):
 every entry is either Claude Code's runtime state, which the session needs,
-or read-only already (settings, `CLAUDE.md`, rules, skills, agents,
-commands, hooks, plugins). Cost: none for security, hiding there only ever
+or read-only already (`settings.local.json`, `settings.json` under strict,
+`CLAUDE.md`, rules, skills, agents, commands, hooks; `plugins/` is a
+throwaway overlay). Cost: none for security, hiding there only ever
 removed something from the session; a user who wants an entry out of the
 session moves it out of `~/.claude`.
 

@@ -57,61 +57,70 @@ after L7 (bash v25, file v20; items 6 to 8 below).
    about: its values reach the session (`config_path_safe` on the env file).
    `autoinstall.sh` keeps the homes the install recorded and a non-default
    `--prefix` on an update (Pi: check `site.json`'s `agentHome`).
+9. **The synthetic gitconfig ignores the caller's git variables** (T-04,
+   second audit). A project `.envrc` exporting `GIT_CONFIG_GLOBAL` or
+   `XDG_CONFIG_HOME` chose the gitconfig the launcher read, and its
+   `core.excludesFile` could name `~/.ssh/id_*`, copied into the session.
+   Claude reads the user's global config through `git_global` (those
+   variables unset, `HOME` the real one) and copies the ignore file only
+   through `git_ignore_ok` (a regular file under 256 KiB, not in the
+   project, not a protected source). Tests `T-04 … excludesFile` in
+   `claude-guarded.test.sh`.
 
 ## 2. Launcher
 
-6. **`HUP`/`TERM` traps in every mode** (R-19, L3). Before the session they
-   end the launcher (the `EXIT` trap removes the session cache); during it
-   they only record the signal, so the git, agent-config and settings
-   reports still run, are kept in the state dir and shown by the next start
-   (`session_reports`/`pending_reports`). Pi sets only an `EXIT` trap.
-7. **`bwrap_features`** (L3): the bwrap options the sandbox needs, read from
-   `bwrap --help`, with the version in the message.
-8. **`setting.tool_homes=ro|cache|rw`, default `cache`** (L5): the homes stay
-   read-only, their download directories (`TOOL_DOWNLOADS`: Cargo's
-   `registry/` and `git/`, Go's `pkg/mod`, Bun's `install/cache`; a pnpm
-   store as a whole) follow `setting.cache`. Claude: `tool_download_dirs`,
-   `add_home_mounts`; tests `L5 *` in `claude-guarded.test.sh`.
-9. **`config.ro=NAME` / `config.rw=NAME`** (L5): one directory of
-   `~/.config` by name, `CONFIG_NEVER`, `CONFIG_RW_NEVER`, `CONFIG_SECRETS`
-   masked, a link refused, `rw` never over a `setting.path` directory.
-   Claude: `config_name_refused`, `config_mount_dir`, `mount_hint`.
-10. **Diagnostics** (L5): `doctor_downloads` (where dependencies end up, a
+10. **`HUP`/`TERM` traps in every mode** (R-19, L3). Before the session they
+    end the launcher (the `EXIT` trap removes the session cache); during it
+    they only record the signal, so the git, agent-config and settings
+    reports still run, are kept in the state dir and shown by the next start
+    (`session_reports`/`pending_reports`). Pi sets only an `EXIT` trap.
+11. **`bwrap_features`** (L3): the bwrap options the sandbox needs, read from
+    `bwrap --help`, with the version in the message.
+12. **`setting.tool_homes=ro|cache|rw`, default `cache`** (L5): the homes stay
+    read-only, their download directories (`TOOL_DOWNLOADS`: Cargo's
+    `registry/` and `git/`, Go's `pkg/mod`, Bun's `install/cache`; a pnpm
+    store as a whole) follow `setting.cache`. Claude: `tool_download_dirs`,
+    `add_home_mounts`; tests `L5 *` in `claude-guarded.test.sh`.
+13. **Claude's extras to `config.ro=NAME` / `config.rw=NAME`** (L5; Pi has
+    the settings themselves): `CONFIG_RW_NEVER`, `CONFIG_SECRETS` masked, a
+    link refused, `rw` never over a `setting.path` directory. Claude:
+    `config_name_refused`, `config_mount_dir`, `mount_hint`.
+14. **Diagnostics** (L5): `doctor_downloads` (where dependencies end up, a
     `go.mod` asking for a newer Go under `GOTOOLCHAIN=local`, a pinned Rust
     toolchain not installed), `shim_target` (a pnpm/npm shim counts only
     when its package is visible), `doctor_mcp_data` (qmd's index), and the
     reference image's tools in `doctor_languages`.
-11. **The post-session settings report** (L3), only as far as it applies:
+15. **The post-session settings report** (L3), only as far as it applies:
     Pi keeps its `settings.json` read-only (DIVERT D-3), so only a writable
     agent file needs the watched-keys report.
 
 ## 3. Installer
 
-12. **Tool-based detection** (L5, `install.sh` `ask_tool`): `go env GOPATH`
+16. **Tool-based detection** (L5, `install.sh` `ask_tool`): `go env GOPATH`
     when `GOPATH` is not exported (and an `auto.conf` note to put it in the
     env file, since `~/.config/go` is hidden), `pnpm root -g` and
     `$PNPM_HOME/global`, `python3 -I -m site --user-site`;
     `config.ro=composer` for composer's `vendor/bin` on `PATH`.
-13. **The toolbox fixture** (L5): `tests/fixtures/toolbox-fedora45` and
+17. **The toolbox fixture** (L5): `tests/fixtures/toolbox-fedora45` and
     `tests/toolbox-fixture.test.sh`, the reference image's home checked
     through detection, `--dry-run` and `--check` without a sandbox.
-14. **CI on node 22 and 24** (L5): the hooks run whatever `/usr/bin/node`
+18. **CI on node 22 and 24** (L5): the hooks run whatever `/usr/bin/node`
     holds; Fedora 45's is 24.
 
 ## 4. Bash guard
 
-15. **The upload catalogue of bash v23** under strict: `wget2`, `wcurl`,
+19. **The upload catalogue of bash v23** under strict: `wget2`, `wcurl`,
     `svn commit`/`import`, inline interpreter code that sends a body; and the
     wrapper arity tables (`wrapper_skip`: `flock`, `strace`, `chroot`,
     `firejail`, `bwrap`, `tmux`, `screen`, `script -c`).
-16. **Bash v24**: `DOCKER_HOST` aimed at this machine (`tcp://127.0.0.1`,
+20. **Bash v24**: `DOCKER_HOST` aimed at this machine (`tcp://127.0.0.1`,
     `localhost`) is local, `keytool -list` of a keystore, a strict refusal
     of a network client sending a credential program's output, the
     launcher's own settings dir as a protected path, a credential-named
     prefix in a narrowed `env | grep` (`^GITHUB_TOKEN`).
-17. **`docker -v $HOME` and `/run/user`** rules of bash v22, if Pi lacks
+21. **`docker -v $HOME` and `/run/user`** rules of bash v22, if Pi lacks
     them `[To be verified]`.
-18. **Bash v25**: under strict an upload of local data is refused even when
+22. **Bash v25**: under strict an upload of local data is refused even when
     an earlier part of the command is asked about (`git push && curl -T …`
     asked instead of refusing). Check that Pi's strict refusal is not
     turned into a question by an earlier `ask`. Corpus

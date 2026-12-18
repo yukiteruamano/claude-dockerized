@@ -27,6 +27,14 @@ alone checks only that the tools are there).
 sudo dnf install -y nodejs jq        # Fedora / toolbox, if missing
 ```
 
+**Reference image.** claude-guard is developed and tested in a Fedora 45
+toolbox (Toolbx on Fedora Atomic): Node.js 24 from the distribution,
+coreutils with `mv --exchange`, bubblewrap and util-linux in the base
+image. On it the minimum is `nodejs` (and `jq` for a faster JSON parser);
+`shellcheck` and `gitleaks` are for contributors. Other distributions work
+when the tools above are in `/usr/bin:/bin`; `tests/fixtures/toolbox-fedora45`
+is the home layout the launcher's detection is tested against.
+
 ## Install
 
 ```bash
@@ -55,14 +63,17 @@ swaps the guard directory in with `mv --exchange`. `install` ends with
 with `--home DIR`. Restart running Claude Code sessions afterwards; `/hooks`
 shows the two guard hooks.
 
-`autoinstall.sh` asks about the options not given on its command line (the
-current install's choices are the defaults of an update: its policy mode
-and floors, the homes it recorded and its guard directory, so an install
-made with `--prefix` stays where it is), and before it lowers a floor of the
-current install (a weaker policy mode, a writable `.git`, optional git
-hardening, the network back, user hooks, D-Bus) it asks you to type
-`lower`; with `--yes` (no questions: the defaults) it needs
-`--accept-weaker` instead. `--dry-run` stops after the plan. A bad option
+`autoinstall.sh` asks for the policy mode unless `--policy` is given; the
+other options keep their defaults (on an update, the current install's
+choices: its policy mode and floors, the homes it recorded and its guard
+directory, so an install made with `--prefix` stays where it is) unless you
+answer yes to "Review the other options?". An option is chosen on the
+command line only by its flag (there are no negative flags): to drop one
+the current install has, answer the review's question. Before it lowers a
+floor of the current install (a weaker policy mode, a writable `.git`,
+optional git hardening, the network back, user hooks, D-Bus) it asks you to
+type `lower`; with `--yes`, or with no terminal to ask on, it uses the
+defaults and needs `--accept-weaker` to lower a floor. `--dry-run` stops after the plan. A bad option
 exits 2. `./autoinstall.sh --diff` changes nothing: it reports the current
 install (its directory, policy and floors), each line of
 `~/.config/claude-guard/config` against the launcher's defaults (a line
@@ -73,13 +84,13 @@ current shell detects (`./install.sh --print-auto-conf`).
 |--------|--------|
 | `--policy strict\|balanced\|none` | `balanced` (default) drops vendored rules that fire on ordinary development; `strict` (for repositories you do not trust) also refuses uploads of local data and destructive actions, asks about everything else and lets only managed permission rules apply; `none` keeps only the built-in backstops (see [POLICY.md](POLICY.md#policy-modes)) |
 | `--home DIR` | another home the file hook protects (repeatable) |
-| `--no-autoupdate` | set `DISABLE_AUTOUPDATER=1` (default: native updates stay on) |
+| `--no-autoupdate` | set `DISABLE_AUTOUPDATER=1` (default: native updates stay on for a plain `claude`; `claude-guarded` turns them off in its sessions, updates belong outside the sandbox) |
 | `--allow-user-hooks` | let user, project and plugin hooks run (see [Compatibility](#compatibility-with-claude-code-features)) |
 | `--allow-dbus` | let Bash commands reach the D-Bus session bus (default: cut) |
 | `--git-writable` | `claude-guarded`: let the user config make `.git` writable (default: read-only in every sandboxed session) |
 | `--network-none` | `claude-guarded`: no network in any sandboxed session |
 | `--git-hardening-optional` | drop the git hardening floor: `claude-guarded` with `setting.git_hardening=false` then asks before `git clean -f`, `reset --hard` and forced pushes instead of refusing them (default: refused in every session) |
-| `--force` | replace a `managed-settings.json`/`CLAUDE.md` not written by this script (kept as `.bak`); with `user`, move a `~/.local/bin/claude-guarded` that is not the guard's link aside (`.bak`) |
+| `--force` | replace a `managed-settings.json`/`CLAUDE.md` that is not the guard's (kept as `.bak`); with `user`, move a `~/.local/bin/claude-guarded` that is not a link aside (`.bak`; a link there is always pointed at the guard) |
 | `--prefix DIR` | guard directory (default `/opt/claude-guard`; `check`, `uninstall` and `user` find the current one by themselves) |
 | `--root DIR --staging` | install into a scratch tree (`DIR/opt/…`, `DIR/etc/…`) to inspect the result, without root (Claude Code never reads it) |
 | `user --dry-run` | print what `user` would detect, write nothing |
@@ -94,7 +105,8 @@ A bad option makes `install.sh` exit 1 (`autoinstall.sh`: 2).
 | Path | Content |
 |------|---------|
 | `/opt/claude-guard/` | `claude-guard-bash.sh`, `claude-guard-file.sh`, `guard-log.sh` (verdicts and the audit log), `guard-eval.js`, `guard-audit.js` (the log's reader), `policies/` (the vendored and local pattern sets, `VERSION` and the vendored set's license, byte-identical to the repo; the README and `.upstream-version` stay in the repo) |
-| `/opt/claude-guard/.installed-by-claude-guard` | the marker that tells `install`/`uninstall` the directory is theirs |
+| `/opt/claude-guard/.installed-by-claude-guard` | the marker that tells `install`/`uninstall` the directory is theirs (it holds the commit installed) |
+| `/opt/claude-guard/VERSION` | the release number (`0.1.0`), shown by `install.sh check` and `claude-guarded --check` with the hook and policy versions |
 | `/opt/claude-guard/hook-path` | `/usr/bin:/bin`: the only PATH the hooks use |
 | `/opt/claude-guard/policy-mode` | the policy mode |
 | `/opt/claude-guard/homes` | the homes the file hook protects |
@@ -109,8 +121,10 @@ Everything is root-owned (`0755`/`0644`) so the session cannot rewrite its
 own guard. The managed policy and the rules have to live in
 `/etc/claude-code`: it is the only place Claude Code reads them from on
 Linux. `--prefix DIR` moves the guard directory elsewhere (the previous one
-is removed); an install from before `/opt` (`/etc/claude-code/hooks-guard`)
-is upgraded in place by `install`.
+is removed); the root step refuses a directory under a link or under a
+directory that is not root's or that others can write. An install from
+before `/opt` (`/etc/claude-code/hooks-guard`) is upgraded in place by
+`install`.
 
 ## Update and remove
 
@@ -125,6 +139,14 @@ git pull && ./autoinstall.sh   # keeps the current choices; ./install.sh install
 
 An earlier `sudo ./install.sh install` is refused now: run every action as
 yourself.
+
+An update replaces the guard's own managed files. One edited since the
+install is still replaced (the edit kept as `managed-settings.json.edited`
+or `CLAUDE.md.edited`, to merge by hand); one that is not the guard's needs
+`--force` and is kept as `.bak`. `uninstall` removes only what the guard
+wrote: a policy or rules file someone else wrote stays, with its `.bak`
+beside it, and a `.bak` comes back only where the file it backs up is
+gone.
 
 ## Compatibility with Claude Code features
 

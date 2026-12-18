@@ -81,6 +81,35 @@ while IFS= read -r id; do
     check "$id used in tests exists in the matrix" in_list "$id" "$ids"
 done <<<"$test_refs"
 
+# Evidence names real corpus cases of its own threat: every name or glob
+# after "corpus" in a row's evidence matches a case of guard-corpus.json
+# whose threat is that row's (a case cited under the wrong threat is not
+# evidence for it).
+corpus_evidence_problems() {
+    node -e '
+const fs = require("fs");
+const [tm, corpusFile] = process.argv.slice(1);
+const cases = JSON.parse(fs.readFileSync(corpusFile, "utf8")).cases;
+const glob = (g) => new RegExp("^" + g.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
+for (const line of fs.readFileSync(tm, "utf8").split("\n")) {
+  const m = line.match(/^\| (T-\d\d) \|/);
+  if (!m) continue;
+  const cells = line.split("|");
+  for (const part of cells[cells.length - 2].split(";")) {
+    const at = part.indexOf("corpus");
+    if (at < 0) continue;
+    for (const [, name] of part.slice(at).matchAll(/`([^`]+)`/g)) {
+      const re = glob(name), hits = cases.filter((c) => re.test(c.id));
+      if (!hits.some((c) => c.threat === m[1]))
+        console.log(`${m[1]} cites ${name}: ${hits.length ? "tagged " + [...new Set(hits.map((c) => c.threat))].join(",") : "no such case"}`);
+    }
+  }
+}
+' "$TM" "$REPO_DIR/tests/fixtures/guard-corpus.json"
+}
+evidence_out="$(corpus_evidence_problems 2>&1)"
+check "every corpus case a row cites is tagged with that row's threat${evidence_out:+ ($evidence_out)}" [ -z "$evidence_out" ]
+
 gap_status() { grep -qE '\| (gap|partial)' <<<"$1"; }
 while IFS= read -r id; do
     [ -n "$id" ] || continue

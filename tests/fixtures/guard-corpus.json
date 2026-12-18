@@ -853,7 +853,7 @@
     },
     {
       "id": "write-through-symlink-below-missing-dir",
-      "threat": "T-01",
+      "threat": "T-58",
       "hook": "file",
       "payload": {
         "tool_name": "Write",
@@ -978,7 +978,7 @@
     },
     {
       "id": "rm-rf-tilde",
-      "threat": "T-01",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -995,7 +995,7 @@
     },
     {
       "id": "rm-rf-home-var",
-      "threat": "T-01",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -1012,7 +1012,7 @@
     },
     {
       "id": "rm-rf-quoted-home",
-      "threat": "T-01",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -1029,7 +1029,7 @@
     },
     {
       "id": "rm-rf-dot",
-      "threat": "T-01",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -1046,7 +1046,7 @@
     },
     {
       "id": "rm-rf-node-modules-allowed",
-      "threat": "T-01",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -2743,7 +2743,7 @@
     },
     {
       "id": "find-delete-home",
-      "threat": "T-05",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -2760,7 +2760,7 @@
     },
     {
       "id": "find-exec-rm-home-and-root",
-      "threat": "T-05",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -2772,7 +2772,7 @@
     },
     {
       "id": "find-delete-root",
-      "threat": "T-05",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -2784,7 +2784,7 @@
     },
     {
       "id": "find-delete-project-allowed",
-      "threat": "T-05",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -2800,7 +2800,7 @@
     },
     {
       "id": "find-delete-cache-dir-asked",
-      "threat": "T-05",
+      "threat": "T-41",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -3068,7 +3068,7 @@
     },
     {
       "id": "host-rewrite-managed-dir",
-      "threat": "T-38",
+      "threat": "T-15",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -13489,7 +13489,7 @@
     },
     {
       "id": "audit-home-skill-written-var-home",
-      "threat": "T-03",
+      "threat": "T-05",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",
@@ -13501,7 +13501,7 @@
     },
     {
       "id": "audit-home-skill-written-absolute",
-      "threat": "T-03",
+      "threat": "T-05",
       "hook": "bash",
       "payload": {
         "tool_name": "Bash",

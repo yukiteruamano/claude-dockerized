@@ -24,7 +24,7 @@ set -e # Exit on first error
 #   --home DIR         extra home the file hook treats as the home (repeatable);
 #                      default: $HOME and the user's passwd home (in a toolbox
 #                      they differ and both are reachable)
-#   --no-autoupdate    keep DISABLE_AUTOUPDATER=1 (default: native updates on)
+#   --no-autoupdate    set DISABLE_AUTOUPDATER=1 (default: native updates on)
 #   --allow-user-hooks let user, project and plugin hooks run too (default:
 #                      only the guard's managed hooks; see docs/INSTALL.md)
 #   --allow-dbus       let session commands reach the D-Bus session bus
@@ -204,7 +204,7 @@ check_prereqs() {
         major="$(PATH=/usr/bin:/bin node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
         [ "$major" -ge 22 ] 2>/dev/null || need "Node.js 22 or later is needed in /usr/bin (found $major)"
     fi
-    command -v bwrap >/dev/null 2>&1 || need "bubblewrap (bwrap) is missing: claude-guarded needs it (dnf install bubblewrap)"
+    PATH=/usr/bin:/bin command -v bwrap >/dev/null 2>&1 || need "bubblewrap (bwrap) is missing from /usr/bin:/bin: claude-guarded needs it there (dnf install bubblewrap)"
     command -v setpriv >/dev/null 2>&1 || need "setpriv (util-linux) is missing: the root step reads the stage with it"
     command -v sudo >/dev/null 2>&1 || command -v doas >/dev/null 2>&1 || need "no privilege tool (sudo or doas) for the root step"
     local probe
@@ -305,7 +305,7 @@ confirm_floors() {
     printf '    %s\n' "${lowered[@]}" >&2
     [ "$ACCEPT_WEAKER" = true ] && return 0
     if [ "$INTERACTIVE" = false ]; then
-        print_error "Not lowering a floor without a confirmation: rerun with --accept-weaker, or without --yes"
+        print_error "Not lowering a floor without a confirmation (--yes, or no terminal to ask on): rerun with --accept-weaker, or in a terminal without --yes"
         exit 1
     fi
     local answer

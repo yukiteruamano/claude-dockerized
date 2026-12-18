@@ -23,7 +23,8 @@ a toolbox/distrobox container. It has two layers:
   dumps), destroying the system, destructive git (`clean -f`,
   `reset --hard`, forced pushes), persistence (git hooks, shell startup
   files, cron, systemd units, `~/.local/bin`, Claude's skills and
-  settings), escapes from the toolbox, and tampering with the guard.
+  `settings.local.json`), escapes from the toolbox, and tampering with the
+  guard.
 - **Asks** before destructive actions (`rm -rf ~`, `git branch -D`, …),
   changes that reach the next session (`.mcp.json`, `settings.json`),
   `curl … | sh`, `git push` and `git rebase`.
@@ -81,6 +82,7 @@ Update with `git pull && ./autoinstall.sh`; remove with
 | [docs/ARCHITECTURE_BLUEPRINT.md](docs/ARCHITECTURE_BLUEPRINT.md) | how it is built, part by part, and its parity with pi-dockerized |
 | [docs/GUARD-RULES.md](docs/GUARD-RULES.md) | rules for changing the hooks |
 | [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) | development workflow, checks, code style |
+| [CHANGELOG.md](CHANGELOG.md) | releases (current: v0.1.0) |
 
 ## Development
 

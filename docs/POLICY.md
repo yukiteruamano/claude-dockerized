@@ -16,7 +16,9 @@ policy modes differ. The rules for changing them are in
   own credentials, GnuPG private keys, the desktop keyring, `pass`, browser
   profiles, environment dumps, `/proc/*/environ`, cloud metadata endpoints.
 - **Destruction:** `rm -rf /` (and `find / -delete`), `mkfs`, `dd` onto a
-  device, `shutdown`, recursive `chmod`/`chown` of system paths, fork bombs.
+  device, `shutdown`, `chmod`/`chown` of `/` itself (`chmod -R 777 /`,
+  `chown -R x /*`, a `/..` path), fork bombs. A recursive `chmod` that takes
+  permissions away elsewhere is asked about (below).
 - **Destructive git (git hardening):** `git clean -f` (deletes untracked
   and ignored files, `.env` included), `git reset --hard` and forced,
   mirroring, pruning or deleting pushes, in any spelling (`git -C`,
@@ -57,9 +59,6 @@ policy modes differ. The rules for changing them are in
 - An MCP tool whose name says it deletes (`wp_delete_post`, `removeFile`).
 - A download piped into a shell or an interpreter (`curl … | sh`).
 - `docker`/`podman system prune`.
-- A path outside the project (or in git metadata) handed to an artifact or
-  MCP tool: asked in every mode, `none` included (an LSP call only reads,
-  so only its secrets count).
 - Destructive actions:
   - a recursive delete of the project, the home, a parent of either, or
     anything outside the project and the scratch dirs (`/tmp`, `/var/tmp`,
@@ -76,14 +75,22 @@ policy modes differ. The rules for changing them are in
   - interpreter code that deletes the home or the working directory.
 
 Deleting named paths inside the project (`rm -rf node_modules dist`) is
-ordinary work. `git push` and `git rebase` ask in every mode. The hooks put
-these questions; the managed policy has no ask rules of its own.
+ordinary work. The hooks put these questions; the managed policy has no ask
+rules of its own.
+
+## Asked about in every mode (strict included)
+
+- `git push` and `git rebase` (`--continue`, `--abort` and `--skip` pass).
+- A path outside the project, or in git metadata, handed to an artifact or
+  MCP tool, `WebFetch` of a `file://` URL included (an LSP call only reads:
+  for it only secrets count).
 
 Remote flows (git over SSH, registries, remote MCP, APIs) stay allowed. Git
 hardening is pinned by `setting.git_hardening=true` in
 `/opt/claude-guard/system.conf`. An install made with
 `--git-hardening-optional` lets a `claude-guarded` session with
-`setting.git_hardening=false` turn those refusals into confirmations.
+`setting.git_hardening=false` turn those refusals into confirmations
+(strict still refuses them, as destructive actions).
 
 ## Policy modes
 
@@ -92,7 +99,7 @@ hardening is pinned by `setting.git_hardening=true` in
 | Secrets, persistence, escapes, guard tampering, git hardening | refused | refused | refused |
 | Vendored rules | the set that does not fire on ordinary development | the same set refuses; a match of any other rule is shown as the reason for the question | off |
 | Destructive actions, MCP servers and settings, download piped into a shell | asked about | refused | asked about |
-| Uploads of local data (`curl -d`/`-F`/`-T`, a URL or option from a variable, `nc`, `scp`/`rsync` to a remote, `rclone`, cloud CLIs, `gh gist create`) | allowed (remote flows stay open) | refused; requests to `localhost` are asked about | allowed |
+| Uploads of local data (`curl -d @file`/`-F`/`-T`, `nc`, `scp`/`rsync` to a remote, `rclone`, cloud CLIs, `gh gist create`) | allowed (remote flows stay open), except what the vendored set refuses: `curl -d "$VAR"`, `wget --post-data`/`--post-file`, a `wget` URL built from a variable, known webhook sites | refused, a URL or option from a variable too; requests to `localhost` are asked about | allowed |
 | Every other Bash command, write to the project, artifact, web fetch and MCP call | allowed | asked about, one by one, with no mode that skips it | allowed |
 | Reading and searching the project, LSP, scratchpad, plan files, auto memory | allowed | allowed | allowed |
 
@@ -117,6 +124,13 @@ These pass:
 
 These stay refused: `cat .env`, `source .env`, `cat deploy_key`,
 `ls *.pem | xargs cat`, `cat ~/.npmrc`.
+
+The same holds for the Read tool. Claude Code's own deny rules (the managed
+policy) cannot make exceptions, so they name only what is always a secret
+(`.env`, `.env.local`, `.env.*.local`, `.env.production`, `credentials`,
+`credentials.json`, keys, `auth.json`, `~/.ssh`…) and leave the rest to the
+hooks: `.env.example`, `credentials.example.yml` and `src/credentials.ts`
+read with either tool.
 
 Data is left alone in every mode: a grep pattern (`grep -rn "rm -rf /" docs/`),
 a commit, tag or stash message, text echoed into a file and a here-document
@@ -284,3 +298,13 @@ after a quote-aware analysis, as described above.
   refused outright.
 - The file hook's refusals name its real version (`file-v20:…`; they said
   `file-v18` since L3).
+
+**Managed policy of v0.1.0** (no hook change):
+
+- The Read deny rules name the dotenv and credential files that always hold
+  secrets instead of `.env.*` and `credentials*`, which also took
+  `.env.example`, `credentials.example.yml` and `src/credentials.ts` from
+  the Read tool. The hooks still refuse every other dotenv file.
+- `Bash(rm -rf /)` and `Bash(rm -rf / …)` replace `Bash(rm -rf /*)`, a
+  prefix that refused `rm -rf` of every absolute path (`/tmp/claude/x`, the
+  project spelled in full) before the hooks could judge it.

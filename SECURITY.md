@@ -53,7 +53,9 @@ session changes).
   confirmation in balanced/none and are refused in strict. The hooks ask;
   the managed policy carries no ask rule of its own.
 - **Strict is for repositories you do not trust.** It refuses what the
-  other modes refuse or ask about, and uploads of local data (request
+  other modes refuse or ask about (except `git push`, `git rebase` and a
+  path outside the project handed to an artifact or MCP tool, still asked
+  about), and uploads of local data (request
   bodies and files with `curl`/`wget`, `nc`, `scp`/`rsync` to a remote,
   cloud copy tools); every other command, write to the project, artifact,
   web fetch and MCP call is confirmed by the user, with no mode that skips

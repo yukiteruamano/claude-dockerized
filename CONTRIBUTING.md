@@ -8,7 +8,9 @@ Code also reads [CLAUDE.md](CLAUDE.md)). How the pieces fit together is in
 
 ## Checks (run before opening a PR)
 
-CI runs all of these:
+CI runs the equivalent of these (ShellCheck through its own action,
+`run-all.sh --verbose` on Node 22 and 24, the sandbox checks in a job of
+their own):
 
 ```bash
 # 1. Syntax
