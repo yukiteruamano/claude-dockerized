@@ -21,13 +21,13 @@ Exact emission order. bwrap applies mounts in that order and the last one wins:
 | 7 | `--cap-drop ALL` | | No capabilities inside the userns. bwrap always sets `no_new_privs` |
 | 8 | `--unshare-net` | only with `NETWORK=none` (`:1470`) | No network. By default the network is the toolbox's, which is the host's |
 | 9 | `--new-session` | only if `/proc/sys/dev/tty/legacy_tiocsti` ≠ 0 (`:1473-1475`) | Prevents keystroke injection through `TIOCSTI`. On kernels with `legacy_tiocsti=0` it is not needed and the TUI keeps job control |
-| 10 | `--tmpfs` × (`HIDDEN_ALWAYS` + `HOST_HOME_REAL` + `HOME_REAL` + `hide=` dirs) | (`:1477-1496`) | Hide host, home, `/run` and `/tmp`. Recorded in `HIDDEN_DIRS`. `hide=` entries that are files go to `HIDE_FILES` (masked at the end). A `hide=` directory inside `~/.claude` is undone by step 18 (R-29) |
+| 10 | `--tmpfs` × (`HIDDEN_ALWAYS` + `HOST_HOME_REAL` + `HOME_REAL` + `hide=` dirs) | (`:1477-1496`) | Hide host, home, `/run` and `/tmp`. Recorded in `HIDDEN_DIRS`. `hide=` entries that are files go to `HIDE_FILES` (masked at the end). A `hide=` of `~/.claude`, inside it or of `~/.claude.json` never gets here: `check_hide_config` refuses it (R-29, DIVERT D-12) |
 | 11 | `--ro-bind GUARD_DIR`, `--ro-bind MANAGED_DIR` | `TEST_MODE` only (`:1499-1502`) | The test tree usually lives under the hidden `/tmp` |
 | 12 | `--dir /tmp/claude --perms 0700 --dir /run/user/<uid>` | (`:1505`) | File-tool scratch; `XDG_RUNTIME_DIR` with 0700 (GnuPG refuses a looser one) |
-| 13 | `--symlink /usr/share/zoneinfo/<TZ> <target of /etc/localtime>` or `--ro-bind <target>` for each `/etc/*` pointing to `/run/host/*` (`:1510-1528`) | Toolbx `/etc/resolv.conf`, `hosts`, `localtime`… | Since `/run` is a tmpfs, those targets are recreated. DNS, hosts and the time zone keep working. The zone name is used because Node and ICU read the name from the link and fall back to UTC with a plain file. A target the host replaced (0 links) cannot be bound and stops the start (R-30; Pi binds a copy) |
+| 13 | `--symlink /usr/share/zoneinfo/<TZ> <target of /etc/localtime>` or `--ro-bind <target>` for each `/etc/*` pointing to `/run/host/*` (`:1510-1528`) | Toolbx `/etc/resolv.conf`, `hosts`, `localtime`… | Since `/run` is a tmpfs, those targets are recreated. DNS, hosts and the time zone keep working. The zone name is used because Node and ICU read the name from the link and fall back to UTC with a plain file. A target the host replaced (0 links) is bound from a copy in `STATE_DIR/host-etc` (`bind_host_file`, R-30, like Pi) |
 | 14 | `--ro-bind` × `RUN_KEEP` | (`:1529-1531`) | Toolbox markers |
 | 15 | `add_ssh_config_binds` | copies in `STATE_DIR/ssh-config/` → files included by `/etc/ssh/ssh_config` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
-| 16 | `add_passwd_bind` | `STATE_DIR/passwd` → the real target of `/etc/passwd` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
+| 16 | `add_passwd_bind` | `STATE_DIR/passwd` → the real target of `/etc/passwd`, once `bind_works` shows bwrap can bind it | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
 | 17 | `add_agent_binds` | SSH and GPG sockets, `known_hosts`, `~/.gnupg` | [SANDBOX-EXTRAS.md §1](SANDBOX-EXTRAS.md) |
 | 18 | `add_claude_dir` | `--tmpfs ~/.claude` + per-entry binds; `--bind ~/.claude.json` | [§2](#2-claude-code-state--add_claude_dir-1282-1328--agent-specific) |
 | 19 | `--ro-bind-data 9 $HOME/.gitconfig` | fd 9 (synthesized gitconfig) | [§5](#5-environment-exec_clean-and-file-descriptors) |
@@ -87,12 +87,12 @@ What is **not** used (verified in `:1459-1561`):
 
 - **`cache_session_dir`:**
   - Creates `mktemp -d $STATE_DIR/session-cache.XXXXXX`, on disk rather than in a tmpfs, because a cache can take gigabytes.
-  - Writes `DIR.owner` with `pid` and `starttime` (`proc_start` reads field 22 of `/proc/<pid>/stat`).
+  - Writes `DIR.owner` with `pid`, `starttime` (`proc_start` reads field 22 of `/proc/<pid>/stat`) and the pid namespace (`pid_ns`).
 - **`session_bind`:** binds a subdirectory per `~/.cache` or `~/.npm` (flattened name) with `--bind`. On failure, `--tmpfs`.
-- **`cache_session_reap`:** deletes the caches of dead launchers whose `pid`+`starttime` no longer match; leaves ownerless ones younger than one minute.
+- **`cache_session_reap`:** called by `main` at every start, whatever the cache mode. Deletes the caches of dead launchers whose `pid`+`starttime` no longer match; one owned from another pid namespace only after a day (`CACHE_FOREIGN_MINUTES`); leaves ownerless ones younger than one minute.
 - **`remove_tree`:** runs `chmod u+rwx` on directories (Go's module cache leaves them read-only) and `rm -rf --one-file-system`, never following symlinks.
 - **Why:** under strict, nothing a session leaves in a cache (a wheel, a ccache object, a Go build artifact) reaches a later build outside the sandbox.
-- **`[PARITY-CHECK]`:** Pi (`215c4eb`) has the same feature and defaults, laid out as `~/.cache/pi-guard/session-cache/<random>/{cache,npm}` with an `owner` file inside holding `PID STARTTIME PIDNS`. It reaps stale caches on every start, and waits a day before deleting one owned from another PID namespace. Claude reaps only when it makes a new session cache, and does not record the namespace (R-31).
+- **`[PARITY-CHECK]`:** Pi (`215c4eb`) has the same feature and defaults, laid out as `~/.cache/pi-guard/session-cache/<random>/{cache,npm}` with an `owner` file inside holding `PID STARTTIME PIDNS`. Since L3 Claude records and reaps the same way (R-31); only the layout differs.
 
 **Tool homes `[PARITY-CHECK]`:** both launchers now default to read-only
 toolchain homes in every policy mode (`setting.tool_homes=ro`); Pi changed
@@ -237,19 +237,21 @@ The gitconfig and the key travel through a pipe, never a file.
 
 | Mechanism | Where | What / why |
 |---|---|---|
-| `trap cache_session_cleanup EXIT`, `trap 'exit 129' HUP`, `trap 'exit 143' TERM` | `:2602-2606`, **only with `CACHE_MODE=session`** | Closing the terminal (HUP) or a TERM go through `exit`, which fires the EXIT trap and deletes the session cache |
-| `trap ':' INT` during the session, `trap - INT` afterwards | `:2639`, `:2648` | A handler, not an ignore: children (Claude Code) get `SIGINT` with its default action, and the launcher survives Ctrl-C to emit the reports |
+| `trap cache_session_cleanup EXIT`, `trap 'exit 129' HUP`, `trap 'exit 143' TERM` | before `build_bwrap_args`, **every mode** | Before the session, closing the terminal (HUP) or a TERM go through `exit`, which fires the EXIT trap and deletes the session cache, if any |
+| `trap 'SESSION_SIGNAL=HUP' HUP`, `trap 'SESSION_SIGNAL=TERM' TERM` during the session | `main`, before the subshell | Handlers that only record the signal: bwrap gets it too and dies (the sandbox with it), bash runs the handler once the session is over, then the reports run and `main` returns 129 / 143 (R-19) |
+| `trap ':' INT` during the session, `trap - INT` afterwards | `main` | A handler, not an ignore: children (Claude Code) get `SIGINT` with its default action, and the launcher survives Ctrl-C to emit the reports |
+| `session_reports` / `pending_reports` | `main` | After a signal the terminal may be gone: the reports also go to `STATE_DIR/session-report.*` (hidden from sessions), and the next start shows them once, oldest first, and deletes them |
+| `settings_digest` / `settings_report` | `SETTINGS_WATCHED` | The same digest as `~/.claude.json`'s for the keys of `~/.claude/settings.json` that run commands or grant permissions (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `otelHeadersHelper`, `statusLine`, `fileSuggestion`, `env`, `permissions`, `hooks`, `disableAllHooks`, `enabledPlugins`, `extraKnownMarketplaces`, MCP approvals, `forceLogin*`) **[AGENT]** (R-2, DIVERT D-3) |
 | `--die-with-parent` | bwrap | If the launcher dies, bwrap and the whole pid ns die (PID 1 of the ns takes the others with it) |
 | `GIT_MARK` | `:2631-2636` | `mktemp STATE_DIR/git-mark.*`; marks older than 1440 min are deleted at start (killed sessions) |
 | `git_watch_report` | `:2114-2134` | `find -cnewer GIT_MARK` over `.git/hooks/*` (not `.sample`), `.git/config` (with the `GIT_RISKY_CONFIG_RE` regex: `include`, `hookspath`, `fsmonitor`, `sshcommand`, `askpass`, `pager`, `editor`, `helper`, `program`, `external`, `clean`, `smudge`, `process`, `templatedir`), `commondir`, gitfiles, `.gitmodules`. Warns the user, undoes nothing |
 | `claude_json_digest` / `claude_json_report` | `:2140-2175` | sha256 (16 hex) per key of `mcpServers`, `enabledMcpjsonServers`, `disabledMcpjsonServers`, `enableAllProjectMcpServers` and `allowedTools`, global and per project, before and after; reports those that changed **[AGENT]** |
-| `cache_session_reap` | `:963-984` | Deferred cleanup of orphan caches after a `SIGKILL` |
+| `cache_session_reap` | `main`, every start | Deferred cleanup of orphan caches after a `SIGKILL` (R-31) |
 | `seed_state` with `umask 077` in a subshell | `:899` | The session keeps the user's umask |
 
-**Gaps in the lifecycle (R-19):**
-
-- In `persist` mode (the default outside strict) there is **no HUP or TERM trap**. When the terminal closes, the launcher dies with the default action, bwrap dies with it and `git_watch_report` and `claude_json_report` are **not emitted**. The `GIT_MARK` stays until it expires.
-- In `session` mode, a `SIGKILL` leaves the cache for the next start.
+**What is still lost:** a `SIGKILL` of the launcher skips the reports (the
+`GIT_MARK` stays until it expires) and leaves a session cache for the next
+start.
 
 **`[PARITY-CHECK]` against Pi (`215c4eb`):**
 
@@ -257,9 +259,9 @@ The gitconfig and the key travel through a pipe, never a file.
   (`pi-guarded:1507`), with no `HUP`/`TERM` trap in any mode. A cache a
   killed launcher leaves is deleted by the next start
   (`clean_stale_session_caches`, called on every start).
-- Pi has no `~/.claude.json` report; its post-session report is only
-  `git_watch_report`, and `GIT_MARK` exists only with git hardening.
-- Neither launcher reports after a closed terminal in `persist` mode (R-19).
+- Pi has no `~/.claude.json` or `settings.json` report; its post-session
+  report is only `git_watch_report`, and `GIT_MARK` exists only with git
+  hardening. It does not report after a closed terminal (L7 step 50).
 
 ## 7. Network, IPC and namespaces
 

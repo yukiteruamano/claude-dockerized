@@ -591,10 +591,10 @@ check "T-40 the host's ~/bin is a persistence target" \
 me="$(id -un)"
 mkdir -p "$TMP/hosthome/.ssh" "$TMP/kh-state"
 printf 'root:x:0:0:root:/root:/bin/bash\n%s:x:4242:4242:Me:%s:/bin/bash\n' "$me" "$TMP/hosthome" >"$TMP/passwd.in"
-pw_bind() { # PASSWD_FILE STATE_DIR [HOME]
+pw_bind() { # PASSWD_FILE STATE_DIR [HOME]; PW_BWRAP: the bwrap that tries the bind (true: it works)
     env HOME="${3:-$U}" bash -c 'source "$1"; HOST_HOME_REAL="$2"; PASSWD_HOME_REAL="$2"; PASSWD_FILE="$3"; STATE_DIR="$4"
-        add_passwd_bind; printf "%s\n" "${BWRAP[*]}" "ssh_home=$SSH_HOME_REAL"' \
-        _ "$LAUNCHER" "$TMP/hosthome" "$1" "$2"
+        BWRAP_BIN="$5"; add_passwd_bind; printf "%s\n" "${BWRAP[*]}" "ssh_home=$SSH_HOME_REAL"' \
+        _ "$LAUNCHER" "$TMP/hosthome" "$1" "$2" "${PW_BWRAP:-true}"
 }
 out="$(pw_bind "$TMP/passwd.in" "$TMP/kh-state" 2>&1)"
 check "T-40 the session's passwd database is bound over the original" \
@@ -621,6 +621,12 @@ if [ "$(id -u)" != 0 ]; then # root writes into a 0500 dir anyway
     check "T-40 an unwritable state dir leaves ssh in the passwd home" has_text "ssh_home=$TMP/hosthome" "$out"
     check "T-40 an unwritable state dir is reported" has_text "cannot write $TMP/kh-state/passwd" "$out"
 fi
+# R-16: where nothing can be bound over the database (a session started
+# inside another sandbox whose passwd bind is gone), the copy is not used.
+out="$(PW_BWRAP=false pw_bind "$TMP/passwd.in" "$TMP/kh-state" 2>&1)"
+check "T-40 a passwd bind bwrap cannot make is left out" lacks_text "--ro-bind" "$out"
+check "T-40 ...ssh then uses the passwd home" has_text "ssh_home=$TMP/hosthome" "$out"
+check "T-40 ...and the launcher says so" has_text "cannot bind a passwd entry" "$out"
 
 # A forwarded SSH agent brings $HOME's known_hosts (never the host home's)
 # where ssh reads it.
@@ -690,11 +696,25 @@ hh="$(env -u DISTROBOX_HOST_HOME HOME="$U" bash -c 'source "$1"; PASSWD_HOME_REA
 # (Its own passwd home, or what the host's passwd or distrobox names here.)
 check "T-40 a home that is its own passwd home gets itself or a real directory" test -d "$hh"
 mkdir -p "$TMP/home/me/boxes/dev"
+# Only a directory of this user's: /home/<someone else> is never the host home.
 hh="$(env -u DISTROBOX_HOST_HOME HOME="$TMP/home/me/boxes/dev" bash -c 'source "$1"
-    host_home_walk "/home/me/boxes/dev"; host_home_walk "/var/home/me/x"; host_home_walk "/srv/x"; echo end' _ "$LAUNCHER")"
-assert_eq "$hh" "/home/me
-/var/home/me
-end" "T-40 the user's directory under /home that holds \$HOME is the host home"
+    host_home_walk "/home/claude-guard-nobody-$$/boxes/dev"; host_home_walk "/var/home/claude-guard-nobody-$$/x"
+    host_home_walk "/srv/x"; echo end' _ "$LAUNCHER")"
+assert_eq "$hh" "end" "T-40 a /home directory that is not this user's is never the host home"
+own_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6)"
+own_top="$(grep -oE '^(/var)?/home/[^/]+' <<<"$own_home" || true)"
+if [ -n "$own_top" ] && [ -O "$own_top" ]; then
+    hh="$(env -u DISTROBOX_HOST_HOME HOME="$U" bash -c 'source "$1"; host_home_walk "$2/boxes/dev"' _ "$LAUNCHER" "$own_top")"
+    assert_eq "$hh" "$own_top" "T-40 the user's directory under /home that holds \$HOME is the host home"
+fi
+# DISTROBOX_HOST_HOME comes from the calling shell (a project .envrc): a
+# directory that neither holds $HOME nor is a recorded home is not taken.
+mkdir -p "$TMP/decoy"
+hh="$(env HOME="$U" DISTROBOX_HOST_HOME="$TMP/decoy" bash -c 'source "$1"; PASSWD_HOME_REAL="$HOME_REAL"; host_home_detect' _ "$LAUNCHER")"
+check_not "T-40 a DISTROBOX_HOST_HOME that does not hold \$HOME is ignored" test "$hh" = "$TMP/decoy"
+hh="$(env HOME="$TMP/home/me/boxes/dev" DISTROBOX_HOST_HOME="$TMP/home/me" bash -c 'source "$1"; PASSWD_HOME_REAL="$HOME_REAL"
+    [ -f /run/host/etc/passwd ] && echo skip || host_home_detect' _ "$LAUNCHER")"
+[ "$hh" = skip ] || assert_eq "$hh" "$TMP/home/me" "T-40 a DISTROBOX_HOST_HOME that holds \$HOME is the host home"
 # On a plain host install the dot-directories of the home are its own: caches
 # and toolchain homes stay mountable, the credential stores never.
 plain_host() { env HOME="$U" bash -c 'source "$1"; HOST_HOME_REAL="$HOME_REAL"; protected_source "$2"' _ "$LAUNCHER" "$1"; }
@@ -916,6 +936,195 @@ set_config ""
 assert_eq "$(rc_l --check)" 0 "T-40 the launcher accepts what install.sh user detected with a virtualenv on PATH"
 user_setup >/dev/null 2>&1
 rm -rf "$U/.rustup" "$U/.local/share/uv" "$U/.pyenv" "$U/.local/share/virtualenvs" "$U/tools/bin/pipenv"
+
+# --- launcher robustness and security (roadmap L3) ------------------------------------------------
+# R-9: $HOME and XDG_CONFIG_HOME come from the calling shell, which a
+# project's .envrc (direnv) can change: a home of the project's own with a
+# config of its own is refused, before anything is read from it.
+FAKE="$PROJ/.fakehome"
+mkdir -p "$FAKE/.config/claude-guard"
+printf 'setting.dotenv=visible\n' >"$FAKE/.config/claude-guard/config"
+as_env() { (cd "$PROJ" && env "$@" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" CLAUDE_GUARD_TEST_NO_SANDBOX=1 \
+    "$GUARD/bin/claude-guarded" --check); }
+assert_eq "$(rc_of as_env HOME="$FAKE")" 2 "T-40 R-9 a HOME an .envrc points into the project is refused"
+check "T-40 ...and the launcher says why" has_text "neither the passwd home" "$(as_env HOME="$FAKE" 2>&1)"
+assert_eq "$(cd "$PROJ" && rc_of env HOME="$FAKE" CLAUDE_GUARD_TEST=1 CLAUDE_GUARD_TEST_ROOT="$TREE" \
+    CLAUDE_GUARD_TEST_NO_SANDBOX=1 "$GUARD/bin/claude-guarded" --audit)" 2 "T-40 R-9 ...also for --audit"
+assert_eq "$(rc_of as_env HOME=relative/home)" 2 "T-40 R-9 a relative HOME is refused"
+printf 'bogus.key=1\n' >"$FAKE/.config/claude-guard/config"
+out="$(as_env HOME="$U" XDG_CONFIG_HOME="$FAKE/.config" 2>&1)"
+assert_eq "$(rc_of as_env HOME="$U" XDG_CONFIG_HOME="$FAKE/.config")" 0 "T-40 R-9 an XDG_CONFIG_HOME elsewhere is not read"
+check "T-40 ...and the launcher says it is ignored" has_text "XDG_CONFIG_HOME ($FAKE/.config) is ignored" "$out"
+check_not "T-40 XDG_CONFIG_HOME at ~/.config is no warning" has_text "is ignored" "$(as_env HOME="$U" XDG_CONFIG_HOME="$U/.config" 2>&1)"
+rm -rf "$FAKE"
+set_config ""
+chmod 666 "$CONF/config"
+assert_eq "$(rc_l --check)" 2 "T-40 R-9 a config other users can write is refused"
+chmod 644 "$CONF/config"
+assert_eq "$(rc_l --check)" 0 "T-40 R-9 ...one they can only read is fine"
+chmod 600 "$CONF/config"
+
+# R-23: --audit runs the installed reader only on an intact install.
+printf '\n# local edit\n' >>"$GUARD/claude-guard-bash.sh"
+assert_eq "$(rc_l --audit)" 5 "T-15 R-23 --audit refuses an install that differs from its manifest"
+stage
+assert_eq "$(rc_l --audit)" 0 "T-15 R-23 ...and reads the log again once reinstalled"
+
+# R-29: nothing inside ~/.claude can be hidden: the sandbox rebuilds it from
+# its entries (a hidden directory would come back), and what the session
+# reads there is read-only already.
+# shellcheck disable=SC2088 # literal ~ entries, as the config holds them
+for h in "~/.claude" "~/.claude/skills" "~/.claude/settings.json" "~/.claude.json" "$U/.claude/projects"; do
+    set_config "hide=$h"
+    assert_eq "$(rc_l --check)" 2 "T-40 R-29 hide=$h is refused"
+done
+mkdir -p "$U/.claude-other"
+set_config "hide=~/.claude-other"
+assert_eq "$(rc_l --check)" 0 "T-40 R-29 a hide= next to ~/.claude is fine"
+rm -rf "$U/.claude-other"
+set_config ""
+
+# R-30: an /etc file the toolbox links to the host, replaced there (no links
+# left), is bound from a copy; bwrap cannot bind a deleted file.
+printf 'nameserver 192.0.2.1\n' >"$TMP/resolv.conf"
+bhf() { # present|deleted STATE_DIR
+    env HOME="$U" bash -c 'source "$1"; STATE_DIR="$3"
+        if [ "$4" = deleted ]; then stat() { if [ "$1" = -c ] && [ "$2" = %h ]; then echo 0; else command stat "$@"; fi; }; fi
+        bind_host_file "$2"; printf "%s\n" "${BWRAP[*]}"' _ "$LAUNCHER" "$TMP/resolv.conf" "$2" "$1"
+}
+out="$(bhf present "$TMP/hf-state" 2>&1)"
+check "T-40 R-30 a host /etc file is bound as it is" has_text "--ro-bind $TMP/resolv.conf $TMP/resolv.conf" "$out"
+out="$(bhf deleted "$TMP/hf-state" 2>&1)"
+check "T-40 R-30 one the host replaced is bound from a copy" \
+    has_text "--ro-bind $TMP/hf-state/host-etc/resolv.conf $TMP/resolv.conf" "$out"
+check "T-40 R-30 ...with its content" cmp -s "$TMP/resolv.conf" "$TMP/hf-state/host-etc/resolv.conf"
+if [ "$(id -u)" != 0 ]; then
+    mkdir -p "$TMP/hf-ro"
+    chmod 500 "$TMP/hf-ro"
+    out="$(bhf deleted "$TMP/hf-ro" 2>&1)"
+    chmod 700 "$TMP/hf-ro"
+    check "T-40 R-30 no copy possible: not bound" lacks_text "--ro-bind" "$out"
+    check "T-40 R-30 ...and the launcher says why" has_text "was replaced on the host" "$out"
+fi
+
+# R-31: a session cache's owner names its pid namespace; one of another
+# namespace waits a day; stale ones go at every start, whatever the mode.
+mkdir -p "$SC/session-cache.foreign1/.cache" "$SC/session-cache.foreign2/.cache" "$SC/session-cache.dead2/.cache"
+echo "1 1 pid:[1]" >"$SC/session-cache.foreign1.owner"
+echo "1 1 pid:[1]" >"$SC/session-cache.foreign2.owner"
+touch -d '2 days ago' "$SC/session-cache.foreign2"
+echo "999999999 1 $(readlink /proc/self/ns/pid 2>/dev/null)" >"$SC/session-cache.dead2.owner"
+set_config ""
+quiet run_l --check
+check "T-40 R-31 another pid namespace's session cache is kept for a day" test -d "$SC/session-cache.foreign1"
+check_not "T-40 R-31 ...and deleted after it" test -e "$SC/session-cache.foreign2"
+check_not "T-40 R-31 stale session caches are reaped in persist mode too" test -e "$SC/session-cache.dead2"
+rm -rf "$SC/session-cache.foreign1" "$SC/session-cache.foreign1.owner"
+own="$(env HOME="$U" bash -c 'source "$1"; cache_session_dir; cat "$CACHE_SESSION_DIR.owner"; cache_session_cleanup' _ "$LAUNCHER")"
+check "T-40 R-31 a session cache's owner is PID STARTTIME PIDNS" grep -qE '^[0-9]+ [0-9]+ pid:\[[0-9]+\]$' <<<"$own"
+
+# R-18: the dotenv files of the whole tree are masked, build output too; a
+# link named like one masks the project file it points at, never one outside
+# the project or in git's metadata; each file once.
+mkdir -p "$PROJ/l3/a/b/c/d/e" "$PROJ/l3/dist" "$PROJ/l3/real"
+echo 'X=1' >"$PROJ/l3/a/b/c/d/e/.env"
+echo 'X=1' >"$PROJ/l3/dist/.env.production"
+echo 'X=1' >"$PROJ/l3/.env.one"
+echo 'X=1' >"$PROJ/l3/real/settings.cfg"
+ln -s .env.one "$PROJ/l3/.env.dup"
+ln -s real/settings.cfg "$PROJ/l3/.env.alias"
+ln -s /etc/hostname "$PROJ/l3/.env.system"
+ln -s ../.git/config "$PROJ/l3/.env.git"
+dry="$(run_l --dry-run 2>/dev/null)"
+check "T-40 R-18 a dotenv file deep in the tree is masked" has_text "--ro-bind $MASK $PROJ/l3/a/b/c/d/e/.env " "$dry"
+check "T-40 R-18 one in build output is masked" has_text "--ro-bind $MASK $PROJ/l3/dist/.env.production " "$dry"
+check "T-40 R-18 a link masks the project file it points at" has_text "--ro-bind $MASK $PROJ/l3/real/settings.cfg " "$dry"
+assert_eq "$(grep -o -- "$MASK $PROJ/l3/.env.one " <<<"$dry" | wc -l)" 1 "T-40 R-18 a file and its link are masked once"
+check "T-40 R-18 a link out of the project masks nothing" lacks_text "$MASK /etc/hostname" "$dry"
+check "T-40 R-18 a link into .git masks nothing" lacks_text "$MASK $PROJ/.git/config" "$dry"
+out="$(env HOME="$U" bash -c 'source "$1"; PROJECT="$2"; DOTENV_MAX=2; find_dotenv_files; echo "n=${#DOTENV_FILES[@]}"' _ "$LAUNCHER" "$PROJ/l3" 2>&1)"
+check "T-40 R-18 past the cap the launcher warns" has_text "more than 2 dotenv files" "$out"
+check "T-40 R-18 ...and masks the first ones" has_text "n=2" "$out"
+rm -rf "$PROJ/l3"
+
+# Step 25: the keys of ~/.claude/settings.json that run commands or grant
+# permissions later are reported when the session changed them; others not.
+sr="$(env HOME="$U" bash -c 'source "$1"; SETTINGS_BEFORE=$(settings_digest)
+    printf "{\"theme\":\"dark\"}\n" >"$HOME/.claude/settings.json"; settings_report; echo between
+    printf "{\"permissions\":{\"allow\":[\"Bash\"]},\"statusLine\":{\"command\":\"x\"}}\n" >"$HOME/.claude/settings.json"
+    settings_report' _ "$LAUNCHER" 2>&1)"
+check_not "T-40 a changed theme is no settings report" has_text "settings.json changed" "${sr%%between*}"
+check "T-40 changed permissions are reported" has_text "  permissions" "${sr#*between}"
+check "T-40 ...and a changed status line" has_text "  statusLine" "${sr#*between}"
+echo '{}' >"$U/.claude/settings.json"
+
+# R-19: a closed terminal (HUP) ends the session, not the reports: they run,
+# are kept in the state dir and shown by the next start.
+mkdir -p "$TMP/hupbin"
+printf '#!/bin/sh\nprintf %s >%s\nkill -HUP "$PPID"\nexit 0\n' "'{\"apiKeyHelper\":\"/tmp/x\"}\n'" "'$U/.claude/settings.json'" \
+    >"$TMP/hupbin/bwrap"
+chmod +x "$TMP/hupbin/bwrap"
+rm -f "$SC"/session-report.*
+out="$(PATH="$TMP/hupbin:$PATH" run_l 2>&1; echo "rc=$?")"
+check "T-40 R-19 a session ended by HUP exits 129" has_text "rc=129" "$out"
+check "T-40 R-19 ...after its reports" has_text "settings.json changed" "$out"
+check "T-40 R-19 the report is kept for the next start" test -n "$(find "$SC" -maxdepth 1 -name 'session-report.*')"
+echo '{}' >"$U/.claude/settings.json"
+out="$(out_l --check)"
+check "T-40 R-19 the next start shows it" has_text "ended with a closed terminal or a kill" "$out"
+check "T-40 R-19 ...with what changed" has_text "  apiKeyHelper" "$out"
+check_not "T-40 R-19 ...once" test -n "$(find "$SC" -maxdepth 1 -name 'session-report.*')"
+check_not "T-40 R-19 a start without one shows nothing" has_text "ended with a closed terminal" "$(out_l --check)"
+
+# Step 26: a toolbox home kept in a dot-directory of the host home
+# (~/.local/share/boxes/dev): a project under it is accepted, by the launcher
+# and by the file hook; the rest of that dot-directory is not.
+NB="$TMP/hosthome/.local/share/boxes/dev"
+mkdir -p "$NB/proj" "$NB/.cache/x" "$TMP/hosthome/.local/share/other"
+rp() { (cd "$1" && env HOME="$NB" bash -c 'source "$1"; HOST_HOME_REAL="$2"; resolve_project && echo accepted' \
+    _ "$LAUNCHER" "$TMP/hosthome" 2>&1); }
+check "T-40 a project under a toolbox home kept in a host dot-directory is accepted" has_text accepted "$(rp "$NB/proj")"
+check_not "T-40 ...not elsewhere in that dot-directory" has_text accepted "$(rp "$TMP/hosthome/.local/share/other")"
+check_not "T-40 ...nor in the toolbox home's own dot-directories" has_text accepted "$(rp "$NB/.cache/x")"
+HOME="$NB" "$INSTALLER" install --staging --root "$TMP/tree-nb" --home "$TMP/hosthome" --home "$NB" >/dev/null 2>&1
+fh() { # PROJECT [HOME]
+    printf '{"tool_name":"Write","tool_input":{"file_path":"%s/x.txt","content":"x"}}' "$1" |
+        env -i HOME="${2:-$NB}" PATH=/usr/bin:/bin CLAUDE_PROJECT_DIR="$1" "$TMP/tree-nb/opt/claude-guard/claude-guard-file.sh" >/dev/null 2>&1
+}
+assert_eq "$(rc_of fh "$NB/proj")" 0 "T-40 the file hook writes in a project under a toolbox home kept in a host dot-directory"
+assert_eq "$(rc_of fh "$TMP/hosthome/.local/share/other")" 2 "T-40 ...not in another directory of that dot-directory"
+assert_eq "$(rc_of fh "$NB/.cache/x")" 2 "T-40 ...nor in the toolbox home's own dot-directories"
+# Only a recorded home exempts: a HOME the session's settings moved into the
+# host's dot-directory does not.
+mkdir -p "$TMP/hosthome/.local/share/forged/proj"
+assert_eq "$(rc_of fh "$TMP/hosthome/.local/share/forged/proj" "$TMP/hosthome/.local/share/forged")" 2 \
+    "T-40 ...nor under a HOME the install did not record"
+rm -rf "$NB" "$TMP/hosthome/.local" "$TMP/tree-nb"
+
+# Step 27: Pi's guard state is protected like claude-guard's.
+check "T-40 ~/.local/state/pi-guard is protected" lib protected_source "$U/.local/state/pi-guard"
+check "T-40 ~/.local/share/pi-guard is protected" lib protected_source "$U/.local/share/pi-guard/manifest.sha256"
+check_not "T-40 ~/.local/share/pnpm stays mountable" lib protected_source "$U/.local/share/pnpm"
+
+# Step 29: an old bubblewrap stops the preflight with a clear message.
+mkdir -p "$TMP/oldbwrap"
+cat >"$TMP/oldbwrap/bwrap" <<'EOF'
+#!/bin/sh
+case "$1" in
+--version) echo "bubblewrap 0.4.1" ;;
+*) printf '%s\n' "usage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]" "    --args FD   Parse NUL-separated args from FD" \
+    "    --bind SRC DEST   Bind mount" ;;
+esac
+EOF
+chmod +x "$TMP/oldbwrap/bwrap"
+bwf() { env HOME="$U" bash -c 'source "$1"; BWRAP_BIN="$2"; bwrap_features && echo ok' _ "$LAUNCHER" "$1"; }
+out="$(bwf "$TMP/oldbwrap/bwrap" 2>&1)"
+assert_eq "$(rc_of bwf "$TMP/oldbwrap/bwrap")" 5 "T-40 an old bubblewrap stops the preflight"
+check "T-40 ...naming its version" has_text "bubblewrap 0.4.1" "$out"
+check "T-40 ...and what it lacks" has_text "--perms" "$out"
+if [ "$NO_BWRAP" = false ]; then
+    check "T-40 the installed bubblewrap has what the sandbox needs" has_text ok "$(bwf "$(command -v bwrap)" 2>&1)"
+fi
 
 # --- install.sh user --remove ---------------------------------------------------------------------
 out="$(user_setup --dry-run --remove 2>&1)"

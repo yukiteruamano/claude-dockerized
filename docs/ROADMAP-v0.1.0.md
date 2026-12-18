@@ -137,35 +137,49 @@ the reason, or moved to DIVERT).
 
 ⟳ **Reinstall 1.**
 
-## L3 — Launcher: robustness and security
+## L3 — Launcher: robustness and security (file v18→v19)
 
-- [ ] 17. R-9 (high: direnv is installed): validate `HOME` and
+- [x] 17. R-9 (high: direnv is installed): validate `HOME` and
   `XDG_CONFIG_HOME` against passwd and the toolbox home before loading the
-  config; test with a hostile `.envrc`.
-- [ ] 18. R-30: `bind_host_file` binds a copy of an `/etc` file the host
+  config; test with a hostile `.envrc`. *Done: `validate_home` (passwd home
+  or `./homes`, owned by the user) before the config and `--audit`;
+  `CONFIG_DIR` is always `~/.config/claude-guard` (launcher and
+  `install.sh user`), a different `XDG_CONFIG_HOME` is reported as ignored;
+  config and env files must be the user's; `DISTROBOX_HOST_HOME` only when
+  it holds `$HOME`; `GPG_TTY` only as a terminal device.*
+- [x] 18. R-30: `bind_host_file` binds a copy of an `/etc` file the host
   replaced (`resolv.conf`).
-- [ ] 19. R-16: test the passwd bind before using it; warn instead of
+- [x] 19. R-16: test the passwd bind before using it; warn instead of
   failing.
-- [ ] 20. R-31: session cache owner `PID STARTTIME PIDNS`; reap on every
+- [x] 20. R-31: session cache owner `PID STARTTIME PIDNS`; reap on every
   start; wait a day for a cache owned from another PID namespace.
-- [ ] 21. R-19: `HUP`/`TERM` traps in every mode, so the git and
-  `~/.claude.json` reports always run.
-- [ ] 22. R-23: `lock_check` and `verify_manifest` before `--audit`.
-- [ ] 23. R-18: whole-tree dotenv scan (depth 64, 2048 files), following
+- [x] 21. R-19: `HUP`/`TERM` traps in every mode, so the git and
+  `~/.claude.json` reports always run. *Done: during the session the
+  handlers only record the signal; the reports are also kept in
+  `~/.cache/claude-guard/session-report.*` and shown by the next start.*
+- [x] 22. R-23: `lock_check` and `verify_manifest` before `--audit`.
+- [x] 23. R-18: whole-tree dotenv scan (depth 64, 2048 files), following
   links inside the project (never into `.git`), deduplicated, with a warning
   at the cap.
-- [ ] 24. R-29: re-apply `hide=` inside `~/.claude` after the binds.
-  **Decision pending:** what cannot be hidden (proposal: only `~/.claude`
-  as a whole).
-- [ ] 25. Report the dangerous keys of `settings.json` that changed during
+- [x] 24. R-29. **Decided:** nothing of `~/.claude` can be hidden: a
+  `hide=` of `~/.claude`, an entry inside it or `~/.claude.json` is a
+  configuration error ([DIVERT D-12](../DIVERT.md)).
+- [x] 25. Report the dangerous keys of `settings.json` that changed during
   the session (`apiKeyHelper`, `statusLine`, `env`, `permissions`, `hooks`;
-  mitigates R-2, DIVERT D-3).
-- [ ] 26. Accept a project under a toolbox home nested in a host dot
-  directory.
-- [ ] 27. Protect `~/.local/{state,share}/pi-guard` (R-21, Claude side).
-- [ ] 28. Check `-O` on every candidate of `host_home_walk`.
-- [ ] 29. Preflight: check the `bwrap` version against the features used
+  mitigates R-2, DIVERT D-3). *Done: `SETTINGS_WATCHED` also has the AWS
+  and OpenTelemetry helpers, `fileSuggestion`, `disableAllHooks`, plugins,
+  marketplaces, MCP approvals and `forceLogin*`.*
+- [x] 26. Accept a project under a toolbox home nested in a host dot
+  directory. *Done in the launcher and in the file hook
+  (`project_dir_problem`, file v19: the hook refused it too).*
+- [x] 27. Protect `~/.local/{state,share}/pi-guard` (R-21, Claude side).
+- [x] 28. Check `-O` on every candidate of `host_home_walk`.
+- [x] 29. Preflight: check the `bwrap` version against the features used
   (`--overlay`, `--args`, `--perms`, `--ro-bind-data`) with a clear message.
+  *Done: `bwrap_features` reads `bwrap --help` (the options, not a version
+  table); overlays stay optional.*
+
+⟳ **Reinstall 1b** (file v19: step 26 takes effect in the installed hook).
 
 ## L4 — Installer
 

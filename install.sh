@@ -526,7 +526,9 @@ do_uninstall() {
 # --- user side of claude-guarded (no root, T-40) ---------------------------
 
 USER_BIN_DIR="$HOME/.local/bin"
-USER_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-guard"
+# Where the launcher reads it: always below $HOME, whatever XDG_CONFIG_HOME
+# says (a project's .envrc could point that into the repository; R-9).
+USER_CONFIG_DIR="$HOME/.config/claude-guard"
 
 # protected_source, env_key_forbidden and the ~/.claude lists come from the
 # installed launcher itself, so the detection never proposes a mount or a

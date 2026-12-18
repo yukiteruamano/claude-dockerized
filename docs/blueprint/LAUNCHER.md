@@ -23,7 +23,7 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 |---|---|---|---|
 | `CLAUDE_DIR` | `$HOME/.claude` (`:77`) | `/var/home/u/toolboxes/dev/.claude` | Claude Code state |
 | `CLAUDE_JSON` | `$HOME/.claude.json` (`:78`) | same `/.claude.json` | global state (login, MCP, trust) |
-| `CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/claude-guard` (`:79`) | `…/toolboxes/dev/.config/claude-guard` | launcher config (**follows the caller's `XDG_CONFIG_HOME`, unvalidated**: R-9) |
+| `CONFIG_DIR` | `$HOME/.config/claude-guard` (`:82`) | `…/toolboxes/dev/.config/claude-guard` | launcher config; never the caller's `XDG_CONFIG_HOME` (R-9: `validate_home` reports one that points elsewhere as ignored) |
 | `SCRATCH_DIR` | `/tmp/claude` (`:84`) | (private sandbox tmpfs) | the session's `TMPDIR` |
 | `HOME_REAL` | `canonical "$HOME"` (`:136`) | `/var/home/u/toolboxes/dev` | the session home (tmpfs) |
 | `CLAUDE_REAL` | `canonical "$CLAUDE_DIR"` (`:137`) | | |
@@ -39,8 +39,13 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
   2. Field 6 of the user in `/run/host/etc/passwd` (Toolbx).
   3. `DISTROBOX_HOST_HOME`.
 
-  Candidates 2 and 3 must be absolute, exist, belong to the user (`-O`) and differ from `HOME_REAL`. If none works, `host_home_walk` (`:171-181`) walks up `HOME_REAL` to a directory matching `^(/var)?/home/[^/]+$` that the user owns. Last resort: `PASSWD_HOME_REAL`.
+  Candidates 2 and 3 must be absolute, exist, belong to the user (`-O`) and differ from `HOME_REAL`; `DISTROBOX_HOST_HOME`, which a project `.envrc` can export, must also hold `HOME_REAL` or be listed in `./homes` (`installed_home`). If none works, `host_home_walk` walks up `HOME_REAL` to a directory matching `^(/var)?/home/[^/]+$` that the user owns (`-O` on every candidate). Last resort: `PASSWD_HOME_REAL`.
 - **Why:** if undetected, the real home would stay visible (read-only) through `--ro-bind / /`, with `~/.ssh`, keyrings and browser profiles.
+
+**`validate_home` (`:542-560`), called by `main` before the config and `--audit`**
+
+- **What:** `HOME` must be absolute, a directory the user owns, and either the passwd home or a home `install.sh` recorded in `./homes`. `CONFIG_DIR`, `config` and `auto.conf` must be the user's and not writable by group or other (`config_path_safe`); so must the env file (`check_env_config`). A different `XDG_CONFIG_HOME` is reported as ignored.
+- **Why:** R-9. `HOME` decides where the config, `~/.claude` and the state dir are and what the sandbox hides; a project's `.envrc` (direnv) runs before the launcher and could hand it a home and a config of the repository's own (`dotenv=visible`, mounts, agents).
 
 **`expand_tilde` (`:125-131`), `canonical` (`readlink -m`, `:132`), `within` (`:134`)**
 
@@ -74,11 +79,11 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 - **What:** decides what may never be mounted: neither the place, nor anything inside it, nor a directory that contains it.
 - **How:** four groups of checks, in this order:
   1. **Forbidden ancestors:** `/`, `HOME_REAL`, `HOST_HOME_REAL` and `CLAUDE_REAL` cannot be mounted, nor can a directory that contains them.
-  2. **Credentials and state list:** `.ssh`, `.gnupg`, `.claude`, `.claude.json`, `.config`, keyrings, `containers` storage, `.keychain`, `.composio`, `.mcp-auth`, **`.pi`**, `.docker`, `.aws`, `.kube`, `.npmrc`, `.pypirc`, `.git-credentials`, `.netrc`, `.password-store`, `~/.local/state/claude-guard`, Mozilla/Thunderbird profiles, `.var` (Flatpak), `.pki`, `.azure`, `.oci`, `.terraform.d`, `.vault-token`, `.pgpass`, `.my.cnf`, wallets (electrum/bitcoin/ethereum), kwallet, atuin, fish, Telegram, Evolution, shell histories. Also `CONFIG_DIR`, `GUARD_DIR`, `MANAGED_DIR`, `/run/host`, `/run/user`, `/run/dbus`, `/proc`, `/sys` and `/dev`.
+  2. **Credentials and state list:** `.ssh`, `.gnupg`, `.claude`, `.claude.json`, `.config`, keyrings, `containers` storage, `.keychain`, `.composio`, `.mcp-auth`, **`.pi`**, `.docker`, `.aws`, `.kube`, `.npmrc`, `.pypirc`, `.git-credentials`, `.netrc`, `.password-store`, `~/.local/state/claude-guard`, `~/.local/{state,share}/pi-guard`, Mozilla/Thunderbird profiles, `.var` (Flatpak), `.pki`, `.azure`, `.oci`, `.terraform.d`, `.vault-token`, `.pgpass`, `.my.cnf`, wallets (electrum/bitcoin/ethereum), kwallet, atuin, fish, Telegram, Evolution, shell histories. Also `CONFIG_DIR`, `GUARD_DIR`, `MANAGED_DIR`, `/run/host`, `/run/user`, `/run/dbus`, `/proc`, `/sys` and `/dev`.
   3. **Always hidden:** a directory that contains something of `HIDDEN_ALWAYS` cannot be mounted either.
   4. **Real-home dot dirs:** when there is a real home apart from the session one, nothing under `$HOST_HOME/.*` that is not inside `HOME_REAL`.
 - **Why:** `mount.ro=~/.local/share` would bring the keyrings back, and `mount.ro=/run` would bring `/run/host` back. Extend this function rather than special-casing callers (rule in `AGENTS.md`).
-- **`[PARITY-CHECK]`:** Pi protects `~/.local/state/claude-guard`; here `~/.local/state/pi-guard` and `~/.local/share/pi-guard` are **not protected** (R-21).
+- **`[PARITY-CHECK]`:** each launcher protects the other's state: Pi `~/.local/state/claude-guard`, Claude (since L3) `~/.local/state/pi-guard` and `~/.local/share/pi-guard` (R-21).
 
 ## 4. Configuration layers — `load_config` (`:510-518`), `load_config_file` (`:455-508`) — `[CORE]`
 
@@ -165,7 +170,7 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 ## 9. Fail-closed preflight — `preflight` (`:869-895`)
 
 - **What:**
-  1. Resolves the **absolute** paths of `bwrap` and `timeout` once (`BWRAP_BIN`, `TIMEOUT_BIN`), before reading anything from the project, and requires `node`.
+  1. Resolves the **absolute** paths of `bwrap` and `timeout` once (`BWRAP_BIN`, `TIMEOUT_BIN`), before reading anything from the project, and requires `node`. `bwrap_features` then reads `bwrap --help` for the options the sandbox needs (`BWRAP_REQUIRED`: `--args`, `--perms`, `--ro-bind-data`, `--remount-ro`, …) and stops with the version and what is missing (exit 5; bubblewrap 0.5+, 0.10 for overlays).
   2. `lock_check`.
   3. `verify_manifest`.
   4. `self_test`.
@@ -189,7 +194,7 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 - **What:** `PROJECT = readlink -m $PWD`, refused (exit 2):
   - if it is `HOME_REAL`, `HOST_HOME_REAL` or an ancestor of either;
   - if `protected_source` rejects it;
-  - if it lies inside `{HOME,HOST_HOME}/{.claude,.config,.local,.cache,.ssh,.gnupg,.mcp-auth,.aws,.kube,.docker}`;
+  - if it lies inside `{HOME,HOST_HOME}/{.claude,.config,.local,.cache,.ssh,.gnupg,.mcp-auth,.aws,.kube,.docker}`; a project under a toolbox home kept inside a host dot directory (`~/.local/share/toolbox-homes/dev/proj`) is judged by the toolbox home's list only (since L3, like Pi; the file hook's `project_dir_problem` agrees, file v19);
   - if `persistence_target` rejects it;
   - if it is the guard dir or `/etc/claude-code`.
 - **Why:** the project is mounted read-write. Mounting the home or a start-up location undoes the sandbox. The file hook also refuses those directories as a project, so the session could not write.
@@ -247,4 +252,5 @@ Lines `:77-185` — `[CORE]` (+ `CLAUDE_*` `[AGENT-SPECIFIC]`).
 ## 15. Audit mode (`main`, `:2578-2586`) — `[CORE]`
 
 - **What:** `claude-guarded --audit …` runs `node_clean $GUARD_DIR/guard-audit.js` with no sandbox and no project. `node_clean` removes `NODE_OPTIONS`, `NODE_PATH` and `NODE_REPL_EXTERNAL_MODULE`.
-- **`[PARITY-CHECK]`:** `lock_check` and `verify_manifest` do not run first; Pi does run `lock_check`.
+- **How:** `validate_home`, `lock_check` and `verify_manifest` run first (since L3, R-23): the installed reader runs only on an intact install and the user's own home.
+- **`[PARITY-CHECK]`:** Pi runs `lock_check` too (in system mode).

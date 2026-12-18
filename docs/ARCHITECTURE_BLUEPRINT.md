@@ -142,7 +142,7 @@ What gets installed, and where:
 │ │ │ │ Claude Code ──(PreToolUse)──> /opt/claude-guard/claude-guard-*.sh      │  │  │ │
 │ │ │ │      └─> Bash/Read/Write/MCP… (when the hook allows / the user agrees) │  │  │ │
 │ │ │ └────────────────────────────────────────────────────────────────────────┘  │  │ │
-│ │ │ post-session: git_watch_report, claude_json_report, cache cleanup            │  │ │
+│ │ │ post-session: git, ~/.claude.json, settings.json reports; cache cleanup      │  │ │
 │ │ └──────────────────────────────────────────────────────────────────────────────┘  │ │
 │ └──────────────────────────────────────────────────────────────────────────────────┘ │
 └──────────────────────────────────────────────────────────────────────────────────────┘
@@ -164,24 +164,24 @@ flowchart TD
     C --> D{"SELF is GUARD_DIR/bin/claude-guarded? L2574"}
     D -- "no: a repo copy" --> D2["exec the installed copy"] --> D
     D -- "yes" --> E["parse_args L735: --check, --shell, --dry-run, --policy, --audit; refuses --dangerously-skip-permissions, update, install, plugin"]
-    E -- "--audit" --> AU["node_clean guard-audit.js ARGS, no sandbox, then exit"]
-    E --> F["load_config: auto.conf, config → load_system_floors: policy-mode, system.conf → --policy → apply_system_floors → resolve_cache_mode"]
+    E --> VH["validate_home: HOME is the passwd home or in ./homes; config files the user's"]
+    VH -- "--audit" --> AU["lock_check, verify_manifest, node_clean guard-audit.js ARGS, no sandbox, then exit"]
+    VH --> F["load_config: auto.conf, config → check_hide_config → load_system_floors: policy-mode, system.conf → --policy → apply_system_floors → resolve_cache_mode"]
     F --> G["resolve_project L1022: canonical PWD; refuses homes, protected places, dot dirs, PATH, the guard"]
-    G --> H["preflight L869: absolute bwrap and timeout, node, lock_check, verify_manifest, self_test, check_env_config, ~/.claude.json"]
+    G --> H["preflight: absolute bwrap and timeout, bwrap_features, node, lock_check, verify_manifest, self_test, check_env_config, ~/.claude.json"]
     H --> I["seed_state → setup_ssh_agent → setup_gpg_agent → synth_gitconfig"]
-    I --> J{"CACHE_MODE is session?"}
-    J -- "yes" --> J2["trap cache_session_cleanup EXIT; HUP → exit 129; TERM → exit 143"] --> K
-    J -- "no" --> K["build_bwrap_args L1459"]
-    K --> L["collect_env_pass → resolve_claude → summary"]
+    I --> J["trap cache_session_cleanup EXIT; HUP → exit 129; TERM → exit 143; cache_session_reap"]
+    J --> K["build_bwrap_args"]
+    K --> L["collect_env_pass → resolve_claude → summary → pending_reports"]
     L -- "--check" --> CK["doctor → e2e_check always → preflight passed → exit 0"]
     L -- "--dry-run" --> DR["printf %q bwrap … → exit 0"]
     L --> M["e2e_check changed, MODE=run only: bwrap + claude-guarded-e2e when the key changed"]
-    M --> N["GIT_MARK=mktemp; CLAUDE_JSON_BEFORE=digest; trap : INT"]
+    M --> N["GIT_MARK=mktemp; CLAUDE_JSON_BEFORE, SETTINGS_BEFORE=digests; trap : INT; HUP/TERM only recorded"]
     N --> O["subshell: exec 9< gitconfig; exec 8< gpg pubkey; launch_env; exec_clean → exec -c bwrap --args 7 BWRAP -- claude ARGS"]
     O --> P["Sandbox: Claude Code + PreToolUse hooks"]
-    P --> Q["bwrap ends with a status"]
-    Q --> R["trap - INT; git_watch_report; claude_json_report"]
-    R --> S["return status → EXIT trap deletes the session cache, if any"]
+    P --> Q["bwrap ends with a status (or with the terminal)"]
+    Q --> R["trap - INT; session_reports: git, ~/.claude.json, settings.json; after a signal also kept for the next start"]
+    R --> S["return status, or 129/143 after HUP/TERM → EXIT trap deletes the session cache, if any"]
 ```
 
 Step by step, in the real order of `main`:
@@ -191,25 +191,31 @@ Step by step, in the real order of `main`:
 3. **Re-exec into the installed copy.** If the script is not
    `/opt/claude-guard/bin/claude-guarded`, it `exec`s that one
    (`:2572-2576`). A repo copy never starts a sandbox with its own code.
-4. **Arguments.** `parse_args` (`:735`); with `--audit` it stops there
-   (`:2578-2586`).
-5. **Configuration and floors.** `load_config`, then `load_system_floors`;
-   then `--policy` is applied, then `apply_system_floors`, and finally
-   `resolve_cache_mode`.
+4. **Arguments and home.** `parse_args`, then `validate_home` (R-9); with
+   `--audit` it checks the install (`lock_check`, `verify_manifest`) and
+   stops there.
+5. **Configuration and floors.** `load_config` and `check_hide_config`,
+   then `load_system_floors`; then `--policy` is applied, then
+   `apply_system_floors`, and finally `resolve_cache_mode`.
 6. **Project.** `resolve_project`, the canonical current directory.
 7. **Preflight.** `preflight`: any integrity failure is exit 5.
 8. **Preparation.** `seed_state`, SSH and GPG agents (opt-in) and
    `synth_gitconfig`.
-9. **Cleanup traps.** Only with the session cache (`:2602-2606`).
-10. **Sandbox.** `build_bwrap_args`, `collect_env_pass`, `resolve_claude`
-    and `summary`.
+9. **Cleanup traps.** `EXIT`, `HUP` and `TERM` in every mode, then
+   `cache_session_reap` (what dead launchers left).
+10. **Sandbox.** `build_bwrap_args`, `collect_env_pass`, `resolve_claude`,
+    `summary`, and the reports a session ended by a signal left
+    (`pending_reports`).
 11. **Early exits.** `--check` runs `doctor` + `e2e_check always` and exits.
     `--dry-run` prints the command and exits.
 12. **e2e.** `e2e_check changed`, only in `run` mode.
-13. **Run.** Git mark, `~/.claude.json` digest and `trap ':' INT`; then the
-    subshell with `exec_clean` → bwrap.
-14. **Reports and exit.** Post-session reports; the bwrap status is the
-    launcher's status.
+13. **Run.** Git mark, `~/.claude.json` and `settings.json` digests,
+    `trap ':' INT` and `HUP`/`TERM` handlers that only record the signal;
+    then the subshell with `exec_clean` → bwrap.
+14. **Reports and exit.** `session_reports` (git, `~/.claude.json`,
+    `settings.json`); after a signal they are also kept in the state dir
+    for the next start. The bwrap status is the launcher's status (129 or
+    143 after `HUP`/`TERM`).
 
 ### 1.4 Install flow (once, as root)
 

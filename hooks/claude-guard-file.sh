@@ -22,7 +22,7 @@
 # a project's settings `env` could otherwise point at a script that exits 0
 # before this file runs. The managed policy also pins those variables empty.
 #
-# CLAUDE_GUARD_VERSION=18
+# CLAUDE_GUARD_VERSION=19
 
 set -u
 # Fail closed on any exit that is neither an allow (0) nor a deny (2): a
@@ -535,11 +535,18 @@ SESSION_HOME=""
 case "${HOME:-}" in
 /?*) HOMES+=("${HOME%/}") && SESSION_HOME="${HOME%/}" ;;
 esac
+# The homes install.sh recorded (root-owned): the only ones that may exempt a
+# project nested in another home's dot-directory (nested_home_holds), never
+# a $HOME the session's settings could move.
+INSTALLED_HOMES=()
 if [ -r "$HOOK_DIR/homes" ]; then
     while IFS= read -r _home || [ -n "$_home" ]; do
         # Compared with normalized paths: `/home//me/` is /home/me.
         case "$_home" in
-        /?*) HOMES+=("$(lexical_path "$_home")") ;;
+        /?*)
+            HOMES+=("$(lexical_path "$_home")")
+            INSTALLED_HOMES+=("$(lexical_path "$_home")")
+            ;;
         esac
     done <"$HOOK_DIR/homes"
 fi
@@ -590,6 +597,15 @@ absolute_forms() {
 # "/", the home (or an ancestor of it), a credential or tool dir in the home and
 # system directories are refused, so a forged CLAUDE_PROJECT_DIR cannot widen
 # the write roots. Prints the problem, nothing when the path is usable.
+# Usage: nested_home_holds <path> <dot-dir>: true when a home install.sh
+# recorded lies inside the dot-dir and holds the path (not the home itself).
+nested_home_holds() {
+    local h
+    for h in "${INSTALLED_HOMES[@]}"; do
+        [[ "$h" == "$2/"* && "$1" == "$h/"* ]] && return 0
+    done
+    return 1
+}
 project_dir_problem() {
     local p="$1" home d
     case "$p" in
@@ -605,6 +621,10 @@ project_dir_problem() {
         fi
         for d in .claude .config .local .cache .ssh .gnupg .mcp-auth .aws .kube .docker; do
             if [ "$p" = "$home/$d" ] || [[ "$p" == "$home/$d/"* ]]; then
+                # A toolbox home kept in a dot-directory of the host home
+                # (~/.local/share/toolbox-homes/dev): a project under it is
+                # judged by that home's own list.
+                nested_home_holds "$p" "$home/$d" && continue
                 printf 'the project directory %s is inside %s' "$p" "$home/$d"
                 return 0
             fi

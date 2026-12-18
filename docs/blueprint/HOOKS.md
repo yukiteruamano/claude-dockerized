@@ -43,7 +43,7 @@ Homes in the Bash hook:
 | URL loop (344) | WebFetch to a metadata service: link-local, the metadata host names, numeric/hex/octal/IPv4-mapped forms | T-25 |
 | `DENY_RE` (442-451), `dotenv_name` (468), `check_deny_read` (493) | Secret reads (case-insensitive), REPL histories and the audit log, dotenv files by any name (`.prod.env`, `*.env`); exceptions `*.pub`, `authorized_keys`, dotenv templates, `.envrc`, the project's `.npmrc`. A trailing slash is dropped before the name rules | T-10 / T-26 |
 | `HOMES`/`SESSION_HOME` (530), `absolute_forms` (557) | `~` expands with **every** home in `./homes`; `@x` and `file://` are judged where they land; `~user` becomes `/home/<user>` | In a toolbox, `~/.ssh/id_rsa` is judged as `/var/home/u/toolboxes/dev/.ssh/id_rsa` **and** as `/var/home/u/.ssh/id_rsa` |
-| `project_dir_problem` (593) | `CLAUDE_PROJECT_DIR` cannot be a home, an ancestor, a home dot dir or a system dir | T-03 |
+| `project_dir_problem` (602), `nested_home_holds` | `CLAUDE_PROJECT_DIR` cannot be a home, an ancestor, a home dot dir or a system dir; under a home kept inside another home's dot dir (a toolbox home in `~/.local/share`) only that home's list applies (file v19) | T-03 |
 | read loop (653) with `host_side` (310) | Reads under `/run/host` and `/run/user`, lexical or resolved; `/etc/<name>` linked to `/run/host/etc/<name>` stays readable | T-38 |
 | globs (799) | Grep `glob` tested against secret names | |
 | `search_root_too_broad` (833) | Searches over `/`, `/proc`, `/run`, homes and their direct children | T-10 |

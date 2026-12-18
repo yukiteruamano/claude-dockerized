@@ -258,3 +258,11 @@ after a quote-aware analysis, as described above.
   naming a dotenv file are refused, tools that delete are asked about.
 - Writes to the project's `.claude/commands|agents|skills|workflows` are
   asked about (refused in strict).
+
+**File v19** (v0.1.0 roadmap, L3):
+
+- A project under a toolbox home kept in a dot-directory of the host home
+  (`~/.local/share/toolbox-homes/dev/proj`) is a usable project directory:
+  it is judged by that home's own list (`.claude`, `.config`, `.local`, …),
+  not refused as "inside `~/.local`". Elsewhere in that dot-directory the
+  project directory is still refused.

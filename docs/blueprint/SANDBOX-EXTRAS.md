@@ -17,10 +17,10 @@ unless stated.
 | `add_ssh_config_binds` | 1430-1457 | Copies the root-owned includes (not group/other-writable) to `STATE_DIR/ssh-config/<sha16>-name` and mounts them RO over the originals | **bwrap workaround:** inside, only the user's own uid is mapped and root shows as 65534. OpenSSH refuses an `Include` with a foreign owner ("Bad owner or permissions"), which breaks every ssh, including `git` over SSH (Fedora crypto-policies) | |
 | `synth_gitconfig` / `gitconfig_add` / `git_signing` / `signing_unavailable` | 1851-1955 | Synthetic `~/.gitconfig` with `GIT_SAFE_KEYS` (`user.name/email`, `init.defaultBranch`, `core.autocrlf/eol`, `pull.*`, `push.*`, `merge.conflictStyle`) + `core.excludesFile` + signing | `git config --global --get`. openpgp signing: exports the public key (`gpg --export`) as base64 → fd 8. ssh signing: `user.signingkey` as a path → first line of the `.pub`, validated by regex → `key::…` | In a toolbox `~/.gitconfig` is usually the host's, with credential helpers, `url.insteadOf`, includes and `gpg.program`. Nothing that runs programs gets through |
 
-**`[PARITY-CHECK]`:** `pi-guarded` tests the passwd bind before using it
-(`bwrap --ro-bind / / --ro-bind passwd dest true`, L1204 at `215c4eb`), so launching it
-from another sandbox warns instead of failing. That test does not exist here
-(R-16 in [RISKS.md](RISKS.md)).
+**`[CORE]`:** both launchers test the passwd bind before using it
+(`bwrap --ro-bind / / --ro-bind passwd dest true`: `bind_works` here since L3,
+L1204 in `pi-guarded` at `215c4eb`), so launching from another sandbox warns
+instead of failing (R-16 in [RISKS.md](RISKS.md)).
 
 ## 2. Read-only git — `add_git_readonly` (`:1193-1255`), `add_worktree_common` (`:1259-1275`) — `[CORE]`
 
@@ -39,9 +39,8 @@ from another sandbox warns instead of failing. That test does not exist here
 - **What:**
   - A dotenv file is `.env`, `.env[._-]*` or `name.env`.
   - Not dotenv: templates (`example|sample|template|dist|defaults` as part of the name, `DOTENV_TEMPLATE_RE`, `:1572`), `.envrc` and `.envoy.yaml`.
-  - With `DOTENV≠visible`, every dotenv file (depth ≤4, at most 64, pruning `.git node_modules vendor target .venv venv dist build .tox __pycache__`) is covered with `mask_bind`.
+  - With `DOTENV≠visible`, every dotenv file of the tree (depth ≤64, at most 2048, pruning `.git node_modules vendor target .venv venv .tox __pycache__`) is covered with `mask_bind`. A link named like one stands for the project file it points at (never one outside the project or in `.git`); each file once; a warning past the cap.
 - **Why:** the hooks refuse commands that *name* a dotenv file, but a program the session runs (tests, a server) reads it anyway. Masked, it reads as empty. It is the same definition as the file hook's (`dotenv_name`, `claude-guard-file.sh:356`) and the Bash hook's (`is_dotenv`/`is_named_env`, `:2270/:2311`).
 - **`[PARITY-CHECK]`:**
-  - At 64 files the scan **stops silently** (`break` at `:1593`), and a symlink named like a dotenv file is skipped (`-type f`).
-  - Pi (`215c4eb`, `find_dotenv_files` L1944-1973) scans the whole tree: depth 64, up to 2048 files, no pruning of `dist`/`build`, a warning at the cap. A link named like a dotenv file stands for the project file it points at (never one in `.git` or outside the project), and duplicates are dropped (R-18).
+  - The scan is Pi's since L3 (`215c4eb`, `find_dotenv_files` L1944-1973): whole tree, links into the project, duplicates dropped, a warning at the cap (R-18).
   - Both now recognize `prod.env`: Pi's `dotenv_name` (L1923-1943) gained the `name.env` spelling with the same template words.

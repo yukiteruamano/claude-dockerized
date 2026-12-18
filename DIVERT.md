@@ -44,6 +44,7 @@ Rules:
 | D-9 | Agent flags refused by the launcher | Claude Code's | Pi's |
 | D-10 | Agent paths in the shared corpus | `~/.claude`, `.claude/`, `.mcp.json` | `~/.pi/agent`, `.pi/`, `.agents/` |
 | D-11 | The environment filtered to the agent's prefix | `env \| grep ^CLAUDE_` refused | `env \| grep ^PI_` allowed |
+| D-12 | `hide=` inside the agent's directory | refused for all of `~/.claude` and `~/.claude.json` | re-applied over the agent binds, refused only for what the session is judged by |
 
 ## D-1 — Install modes `[AGENT-SPECIFIC]`
 
@@ -198,3 +199,17 @@ prefix (`env | grep ^PI_`): nothing secret is named that way there. Claude
 refuses `env | grep ^CLAUDE_`, because that prefix holds
 `CLAUDE_CODE_OAUTH_TOKEN`, the session's own login (decided for v0.1.0, L2
 step 13).
+
+## D-12 — `hide=` inside the agent's directory `[AGENT-SPECIFIC]`
+
+Both launchers rebuild the agent's directory from its entries (a tmpfs, then
+each entry bound on top), which brings back a directory an earlier `hide=`
+covered (R-29). Pi re-applies `hide` on top of those binds and refuses only
+the agent dir itself, `settings.json`, `AGENTS.md` and the guard. Claude
+refuses (exit 2) any `hide=` of `~/.claude`, of an entry inside it or of
+`~/.claude.json` (`check_hide_config`; decided for v0.1.0, L3 step 24):
+every entry is either Claude Code's runtime state, which the session needs,
+or read-only already (settings, `CLAUDE.md`, rules, skills, agents,
+commands, hooks, plugins). Cost: none for security, hiding there only ever
+removed something from the session; a user who wants an entry out of the
+session moves it out of `~/.claude`.

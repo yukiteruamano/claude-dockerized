@@ -76,7 +76,10 @@ fi
 
 CLAUDE_DIR="$HOME/.claude"
 CLAUDE_JSON="$HOME/.claude.json"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-guard"
+# Always below $HOME, never where the calling shell's XDG_CONFIG_HOME points:
+# a project's .envrc (direnv) could export one inside the repository and
+# hand the launcher a config of its own (validate_home warns about it).
+CONFIG_DIR="$HOME/.config/claude-guard"
 CONFIG_FILE="$CONFIG_DIR/config"
 AUTO_FILE="$CONFIG_DIR/auto.conf"
 # Writable for the file tools (the hook allows /tmp/claude); Claude Code puts
@@ -111,8 +114,10 @@ else
     RED="" YELLOW="" BLUE="" NC=""
 fi
 strip_ctl() { printf '%s' "$1" | tr -d '\000-\010\013-\037\177'; }
-info() { printf '%s[claude-guarded]%s %s\n' "$BLUE" "$NC" "$(strip_ctl "$*")" >&2; }
-warn() { printf '%s[claude-guarded] WARNING:%s %s\n' "$YELLOW" "$NC" "$(strip_ctl "$*")" >&2; }
+# (Never fatal: after a closed terminal stderr is gone, and the post-session
+# reports must still reach their file.)
+info() { printf '%s[claude-guarded]%s %s\n' "$BLUE" "$NC" "$(strip_ctl "$*")" >&2 || true; }
+warn() { printf '%s[claude-guarded] WARNING:%s %s\n' "$YELLOW" "$NC" "$(strip_ctl "$*")" >&2 || true; }
 die() {
     local code="$1"
     shift
@@ -155,29 +160,48 @@ host_home_detect() {
         [[ "$cand" == /* ]] || continue
         cand=$(canonical "$cand")
         if [ -d "$cand" ] && [ -O "$cand" ] && [ "$cand" != "$HOME_REAL" ]; then
-            printf '%s' "$cand"
-            return 0
+            # DISTROBOX_HOST_HOME comes from the calling shell (a project
+            # .envrc can export it): taken only for a directory that holds
+            # $HOME or that the install recorded, never to point the hiding
+            # at some other directory of the user's.
+            if [ "$cand" != "$(canonical "${DISTROBOX_HOST_HOME:-/nonexistent}")" ] ||
+                within "$HOME_REAL" "$cand" || installed_home "$cand"; then
+                printf '%s' "$cand"
+                return 0
+            fi
         fi
     done
     cand=$(host_home_walk "$HOME_REAL")
-    if [ -n "$cand" ] && [ -O "$cand" ]; then
+    if [ -n "$cand" ]; then
         printf '%s' "$cand"
         return 0
     fi
     printf '%s' "$PASSWD_HOME_REAL"
 }
 # Usage: host_home_walk <path>: the directory /home/<x> or /var/home/<x> above
-# it (one line), or nothing.
+# it that this user owns (one line), or nothing.
 host_home_walk() {
     local p="$1"
     while [ "$p" != / ] && [ -n "$p" ]; do
         p="${p%/*}"
-        if [[ "$p" =~ ^(/var)?/home/[^/]+$ ]]; then
+        if [[ "$p" =~ ^(/var)?/home/[^/]+$ ]] && [ -O "$p" ]; then
             printf '%s\n' "$p"
             return 0
         fi
     done
     return 0
+}
+# True when $1 (canonical) is one of the homes install.sh recorded in the
+# guard dir (./homes: --home values, the installing $HOME, the passwd home,
+# each also under /home, /var/home and /run/host).
+installed_home() {
+    local line
+    [ -f "$GUARD_DIR/homes" ] && [ ! -L "$GUARD_DIR/homes" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" == /* ]] || continue
+        [ "$(canonical "$line")" = "$1" ] && return 0
+    done <"$GUARD_DIR/homes"
+    return 1
 }
 HOST_HOME_REAL=$(host_home_detect)
 # The launcher's own scratch files: in the toolbox home, never in the /tmp a
@@ -252,6 +276,7 @@ protected_source() {
         "$HOME_REAL/.docker" "$HOME_REAL/.aws" "$HOME_REAL/.kube" "$HOME_REAL/.npmrc" \
         "$HOME_REAL/.pypirc" "$HOME_REAL/.git-credentials" "$HOME_REAL/.netrc" \
         "$HOME_REAL/.password-store" "$HOME_REAL/.local/state/claude-guard" \
+        "$HOME_REAL/.local/state/pi-guard" "$HOME_REAL/.local/share/pi-guard" \
         "$HOME_REAL/.mozilla" "$HOME_REAL/.thunderbird" "$HOME_REAL/.var" "$HOME_REAL/.pki" \
         "$HOME_REAL/.azure" "$HOME_REAL/.oci" "$HOME_REAL/.terraform.d" "$HOME_REAL/.vault-token" \
         "$HOME_REAL/.pgpass" "$HOME_REAL/.my.cnf" "$HOME_REAL/.electrum" "$HOME_REAL/.bitcoin" \
@@ -404,8 +429,9 @@ TOOL_HOMES_MODE=ro
 CACHE_MODE=""
 CACHE_MODE_FROM=policy
 CACHE_SESSION_DIR=""
-DOTENV_SCAN_DEPTH=4
-DOTENV_MAX=64
+# The whole tree: the bounds only stop a pathological one (find_dotenv_files).
+DOTENV_SCAN_DEPTH=64
+DOTENV_MAX=2048
 DOTENV_FILES=()
 # The hooks' audit log (guard-log.sh): the one place of ~/.local/state the
 # session writes.
@@ -507,6 +533,39 @@ load_config_file() {
     done <"$file"
 }
 
+# $HOME decides where the config, ~/.claude and the state dirs are, and what
+# the sandbox hides. It comes from the calling shell, which a project's .envrc
+# (direnv) can change before the launcher starts: it must be this user's
+# passwd home or a home the install recorded (./homes), an absolute path to
+# a directory of this user's. The config files under it must be this
+# user's and not writable by others. Runs before anything is read from it.
+validate_home() {
+    [[ "${HOME:-}" == /* ]] || die "$E_CONFIG" "HOME is not an absolute path ('${HOME:-}')"
+    [ -d "$HOME_REAL" ] && [ -O "$HOME_REAL" ] ||
+        die "$E_CONFIG" "HOME ($HOME_REAL) is not a directory of $(id -un)"
+    if [ "$HOME_REAL" != "$PASSWD_HOME_REAL" ] && ! installed_home "$HOME_REAL"; then
+        die "$E_CONFIG" "HOME ($HOME_REAL) is neither the passwd home of $(id -un) nor a home the guard was installed for ($GUARD_DIR/homes); a project's .envrc may have changed it. Start from a shell with your own HOME, or reinstall with --home $HOME_REAL"
+    fi
+    if [ -n "${XDG_CONFIG_HOME:-}" ] && [ "$(canonical "$XDG_CONFIG_HOME")" != "$HOME_REAL/.config" ]; then
+        warn "XDG_CONFIG_HOME ($XDG_CONFIG_HOME) is ignored: the configuration is read from $CONFIG_DIR"
+    fi
+    local f
+    for f in "$CONFIG_DIR" "$CONFIG_FILE" "$AUTO_FILE"; do
+        config_path_safe "$f" ||
+            die "$E_CONFIG" "$f is not $(id -un)'s or is writable by other users (chown it, chmod go-w it)"
+    done
+    return 0
+}
+
+# Usage: config_path_safe <path>: true when it is missing, or (through links)
+# owned by this user and not group/other-writable.
+config_path_safe() {
+    [ -e "$1" ] || return 0
+    local owner mode
+    owner=$(stat -L -c %u -- "$1" 2>/dev/null) && mode=$(stat -L -c '0%a' -- "$1" 2>/dev/null) || return 1
+    [ "$owner" = "$(id -u)" ] && ! ((mode & 022))
+}
+
 load_config() {
     if [ -f "$CONFIG_FILE" ] && grep -qE '^[[:space:]]*setting\.autodetect[[:space:]]*=[[:space:]]*false[[:space:]]*$' "$CONFIG_FILE"; then
         AUTODETECT=false
@@ -515,6 +574,23 @@ load_config() {
         load_config_file "$AUTO_FILE"
     fi
     load_config_file "$CONFIG_FILE"
+}
+
+# `hide=` never reaches ~/.claude or ~/.claude.json: the sandbox rebuilds
+# ~/.claude from its entries (add_claude_dir), which would bring a hidden
+# directory back, and what the session reads there (settings, CLAUDE.md,
+# rules, skills) is read-only already. One that names them is an error, not
+# a hide that silently does nothing.
+check_hide_config() {
+    local p real json
+    json=$(canonical "$CLAUDE_JSON")
+    for p in "${HIDE[@]}"; do
+        real=$(canonical "$(expand_tilde "$p")")
+        if within "$real" "$CLAUDE_REAL" || [ "$real" = "$json" ] || [ "$real" = "$HOME_REAL/.claude.json" ]; then
+            die "$E_CONFIG" "hide '$p': ~/.claude and ~/.claude.json cannot be hidden (Claude Code's own state; its settings, rules and skills are read-only in the session)"
+        fi
+    done
+    return 0
 }
 
 # The install's floors: the policy mode the hooks were installed with
@@ -702,6 +778,8 @@ check_env_config() {
             warn "$PROJECT/.env: left out (they control the sandbox, the runtime or where Claude Code and its tools connect; put them in $ENV_FILE if the code needs them): $refused"
     fi
     [ -f "$ENV_FILE" ] || return 0
+    [ "$(stat -L -c %u -- "$ENV_FILE")" = "$(id -u)" ] ||
+        die "$E_CONFIG" "$ENV_FILE is not $(id -un)'s: its values would reach the session"
     if [ "$(stat -c %a -- "$ENV_FILE")" != 600 ] && [ "$(stat -c %a -- "$ENV_FILE")" != 400 ]; then
         warn "$ENV_FILE is readable by other users (chmod 600 it)"
     fi
@@ -866,12 +944,34 @@ self_test() {
 # project .envrc) could preload into it.
 node_clean() { env -u NODE_OPTIONS -u NODE_PATH -u NODE_REPL_EXTERNAL_MODULE node "$@"; }
 
+# The bwrap options the sandbox cannot do without, by what this bwrap says it
+# has (its --help), so an old one stops with a clear message rather than in
+# the middle of a start ("Unknown option --perms"). --overlay-src and
+# --tmp-overlay (0.10) are optional: overlay_works falls back without them.
+BWRAP_REQUIRED=(--args --perms --ro-bind-data --remount-ro --die-with-parent --unshare-cgroup-try
+    --new-session --cap-drop --setenv --symlink --chdir --hostname)
+bwrap_features() {
+    if [ "$TEST_MODE" = true ] && [ "${CLAUDE_GUARD_TEST_NO_SANDBOX:-}" = 1 ]; then
+        return 0
+    fi
+    local help version opt missing=""
+    help=$("$BWRAP_BIN" --help 2>&1) || true
+    version=$("$BWRAP_BIN" --version 2>/dev/null | head -n 1) || version=""
+    for opt in "${BWRAP_REQUIRED[@]}"; do
+        grep -qE -- "(^|[[:space:]])$opt([[:space:]=]|\$)" <<<"$help" || missing+="${missing:+ }$opt"
+    done
+    [ -z "$missing" ] ||
+        die "$E_GUARD" "${version:-this bubblewrap} ($BWRAP_BIN) lacks $missing; claude-guarded needs bubblewrap 0.5 or later (0.10 for agent.tmp overlays)"
+    return 0
+}
+
 preflight() {
     # Absolute paths, looked up once and before any file of the project or
     # of the configuration is read: the launcher must never run a bwrap or a
     # timeout found in the project.
     BWRAP_BIN=$(command -v bwrap 2>/dev/null) || BWRAP_BIN=""
     [[ "$BWRAP_BIN" == /* ]] || die "$E_GUARD" "bubblewrap (bwrap) not found"
+    bwrap_features
     TIMEOUT_BIN=$(command -v timeout 2>/dev/null) || TIMEOUT_BIN=""
     [[ "$TIMEOUT_BIN" == /* ]] || die "$E_GUARD" "timeout (coreutils) not found"
     command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
@@ -937,9 +1037,15 @@ mask_bind() {
 # can hold gigabytes, too much for a tmpfs), bound over ~/.cache and ~/.npm
 # and deleted when the session ends (cache_session_cleanup, main's EXIT
 # trap). One left behind by a launcher that could not clean up (SIGKILL, a
-# crash of the machine) is deleted by the next one, once its owner (pid and
-# start time in DIR.owner) is gone.
+# crash of the machine) is deleted by the next start, whatever its cache
+# mode, once its owner (DIR.owner: pid, start time, pid namespace) is gone.
+# An owner in another pid namespace (a container sharing this home) cannot be
+# looked up: its cache is deleted only after a day.
 CACHE_SESSION_PREFIX=session-cache
+CACHE_FOREIGN_MINUTES=1440
+
+# This process's pid namespace (pid:[4026531836]), or nothing.
+pid_ns() { readlink /proc/self/ns/pid 2>/dev/null || true; }
 
 # Usage: proc_start <pid>: the process's start time (clock ticks since boot),
 # which tells a live owner from a reused pid.
@@ -961,17 +1067,22 @@ remove_tree() {
 }
 
 cache_session_reap() {
-    local d pid start
+    local d pid start ns now_ns
+    [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 0
+    now_ns=$(pid_ns)
     for d in "$STATE_DIR/$CACHE_SESSION_PREFIX".*; do
         case "$d" in *.owner) continue ;; esac
-        [ -d "$d" ] && [ ! -L "$d" ] || continue
-        pid="" start=""
+        [ -d "$d" ] && [ ! -L "$d" ] && [ "$d" != "$CACHE_SESSION_DIR" ] || continue
+        pid="" start="" ns=""
         if [ -f "$d.owner" ]; then
-            read -r pid start <"$d.owner" 2>/dev/null || true
+            read -r pid start ns <"$d.owner" 2>/dev/null || true
         elif [ -n "$(find "$d" -maxdepth 0 -mmin -1 2>/dev/null)" ]; then
             continue # just made by another launcher, which writes its owner next
         fi
-        if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$(proc_start "$pid" || true)" = "$start" ]; then
+        if [ -n "$ns" ] && [ "$ns" != "$now_ns" ]; then
+            # Another pid namespace's: its pid means nothing here.
+            [ -n "$(find "$d" -maxdepth 0 -mmin +"$CACHE_FOREIGN_MINUTES" 2>/dev/null)" ] || continue
+        elif [[ "$pid" =~ ^[0-9]+$ ]] && [ "$(proc_start "$pid" || true)" = "$start" ]; then
             continue # its session is still running
         fi
         remove_tree "$d"
@@ -988,10 +1099,9 @@ cache_session_dir() {
     [ -n "$CACHE_SESSION_DIR" ] && return 0
     local dir
     { [ -d "$STATE_DIR" ] || { mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"; }; } 2>/dev/null || return 1
-    cache_session_reap
     dir=$(mktemp -d "$STATE_DIR/$CACHE_SESSION_PREFIX.XXXXXX" 2>/dev/null) || return 1
     CACHE_SESSION_DIR="$dir"
-    printf '%s %s\n' "$$" "$(proc_start "$$" || true)" >"$dir.owner" 2>/dev/null || true
+    printf '%s %s %s\n' "$$" "$(proc_start "$$" || true)" "$(pid_ns)" >"$dir.owner" 2>/dev/null || true
     return 0
 }
 
@@ -1031,6 +1141,10 @@ resolve_project() {
     local h d
     for h in "$HOME_REAL" "$HOST_HOME_REAL"; do
         [ -n "$h" ] || continue
+        # A toolbox home inside a dot-directory of the host home
+        # (~/.local/share/toolbox-homes/dev): a project under it is judged
+        # by the toolbox home's own list, like protected_source does.
+        [ "$h" != "$HOME_REAL" ] && within "$PROJECT" "$HOME_REAL" && continue
         for d in .claude .config .local .cache .ssh .gnupg .mcp-auth .aws .kube .docker; do
             within "$PROJECT" "$h/$d" && die "$E_CONFIG" "refusing to run in $PROJECT: inside $h/$d"
         done
@@ -1116,6 +1230,8 @@ setup_gpg_agent() {
     GPG_SOCK_SRC="$src"
     GPG_TTY_VALUE="${GPG_TTY:-}"
     [ -n "$GPG_TTY_VALUE" ] || GPG_TTY_VALUE=$(tty 2>/dev/null) || GPG_TTY_VALUE=""
+    # (From the calling shell: only a terminal device name reaches the session.)
+    [[ "$GPG_TTY_VALUE" =~ ^/dev/(pts/[0-9]+|tty[A-Za-z0-9]*)$ ]] || GPG_TTY_VALUE=""
     return 0
 }
 
@@ -1175,6 +1291,16 @@ overlay_works() {
         return 1
     fi
     "$BWRAP_BIN" --ro-bind / / --overlay-src "$1" --tmp-overlay "$1" true >/dev/null 2>&1
+}
+
+# Usage: bind_works <src> <dest>: true when bwrap can bind src over dest (a
+# file of another sandbox that is gone cannot be bound over). Assumed in the
+# test seam, which never starts a sandbox.
+bind_works() {
+    if [ "$TEST_MODE" = true ] && [ "${CLAUDE_GUARD_TEST_NO_SANDBOX:-}" = 1 ]; then
+        return 0
+    fi
+    "$BWRAP_BIN" --ro-bind / / --ro-bind "$1" "$2" true >/dev/null 2>&1
 }
 
 # True when $1 (a canonical path) lies in a directory `hide=` hides inside the
@@ -1365,9 +1491,15 @@ add_passwd_bind() {
             }' "$dest" >"$tmp" 2>/dev/null &&
         chmod 644 "$tmp" && mv -f -- "$tmp" "$dir/passwd"; then
         # A fresh file renamed into place: a running session keeps the one it
-        # bound.
-        BWRAP+=(--ro-bind "$dir/passwd" "$dest")
-        SSH_HOME_REAL="$HOME_REAL"
+        # bound. Where the database is already another sandbox's bind whose
+        # file is gone (claude-guarded started inside one), nothing can be
+        # bound over it: the session then keeps the entry it has.
+        if bind_works "$dir/passwd" "$dest"; then
+            BWRAP+=(--ro-bind "$dir/passwd" "$dest")
+            SSH_HOME_REAL="$HOME_REAL"
+        else
+            warn "cannot bind a passwd entry for \$HOME over $dest: ssh in the sandbox uses $PASSWD_HOME_REAL"
+        fi
     else
         [ -n "$tmp" ] && rm -f -- "$tmp"
         warn "cannot write $dir/passwd: ssh in the sandbox uses $PASSWD_HOME_REAL, not \$HOME"
@@ -1424,6 +1556,32 @@ _ssh_includes() {
             done < <(shopt -s nullglob; IFS=; for m in $tok; do printf '%s\n' "$m"; done)
         done
     done <"$file"
+    return 0
+}
+
+# A host file the toolbox links /etc to (/run/host/etc/resolv.conf), bound
+# read-only. The toolbox binds each one when it starts; when the host later
+# replaces the file (systemd-resolved rewrites its stub-resolv.conf after a
+# network change or a resume), the toolbox keeps the old one, deleted (no
+# links left), and bwrap cannot bind a deleted file: every session would fail
+# to start. Its content (what the toolbox itself still reads) is then bound
+# from a copy in the state dir, which the sandbox hides.
+bind_host_file() {
+    local src="$1" dir="$STATE_DIR/host-etc" copy tmp=""
+    if [ "$(stat -c %h -- "$src" 2>/dev/null)" != 0 ]; then
+        ro_bind "$src"
+        return 0
+    fi
+    copy="$dir/${src##*/}"
+    if { [ -d "$dir" ] || { mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir"; }; } &&
+        tmp=$(mktemp "$dir/.tmp.XXXXXX" 2>/dev/null) && cat -- "$src" >"$tmp" 2>/dev/null &&
+        chmod 644 "$tmp" && mv -f -- "$tmp" "$copy"; then
+        # (Renamed into place: a running session keeps the copy it bound.)
+        BWRAP+=(--ro-bind "$copy" "$src")
+    else
+        [ -n "$tmp" ] && rm -f -- "$tmp"
+        warn "$src was replaced on the host and cannot be copied: not in the sandbox (restart the toolbox)"
+    fi
     return 0
 }
 
@@ -1523,7 +1681,7 @@ build_bwrap_args() {
         if [ "$link" = /etc/localtime ] && [ -n "$TZ_NAME" ]; then
             BWRAP+=(--symlink "/usr/share/zoneinfo/$TZ_NAME" "$target")
         elif [ -f "$target" ]; then
-            ro_bind "$target"
+            bind_host_file "$target"
         fi
     done
     for p in "${RUN_KEEP[@]}"; do
@@ -1585,17 +1743,35 @@ dotenv_name() {
     fi
     return 1
 }
+# The whole tree is searched (dependency directories left out;
+# DOTENV_SCAN_DEPTH and DOTENV_MAX only bound a pathological one, with a
+# warning). A link named like one stands for the project file it points at,
+# never for one outside the project or in git's metadata. Each file once. One
+# made during the session is not here: the hooks refuse to read it by name.
 find_dotenv_files() {
-    local f
+    local f target
+    local -A seen=()
     DOTENV_FILES=()
     while IFS= read -r -d '' f; do
         dotenv_name "${f##*/}" || continue
-        [ "${#DOTENV_FILES[@]}" -lt "$DOTENV_MAX" ] || break
+        if [ -L "$f" ]; then
+            # A repository's link must not get to empty a file of the system.
+            target=$(canonical "$f")
+            [ -f "$target" ] && [ "$target" != "$PROJECT" ] && within "$target" "$PROJECT" &&
+                [[ "$target" != */.git/* ]] || continue
+            f="$target"
+        fi
+        [ -n "${seen[$f]:-}" ] && continue
+        seen[$f]=1
+        if [ "${#DOTENV_FILES[@]}" -ge "$DOTENV_MAX" ]; then
+            warn "more than $DOTENV_MAX dotenv files in the project: the rest are not masked (the hooks still refuse to read them)"
+            break
+        fi
         DOTENV_FILES+=("$f")
     done < <(find "$PROJECT" -maxdepth "$DOTENV_SCAN_DEPTH" \
         \( -name .git -o -name node_modules -o -name vendor -o -name target -o -name .venv -o -name venv \
-        -o -name dist -o -name build -o -name .tox -o -name __pycache__ \) -prune \
-        -o -type f \( -iname '.env*' -o -iname '*.env' \) -print0 2>/dev/null | LC_ALL=C sort -z)
+        -o -name .tox -o -name __pycache__ \) -prune \
+        -o \( -type f -o -type l \) \( -iname '.env*' -o -iname '*.env' \) -print0 2>/dev/null | LC_ALL=C sort -z)
 }
 
 # Files that read as empty in the session: `hide` entries that are files and,
@@ -2137,25 +2313,56 @@ git_watch_report() {
 # (sandboxed or not) start: MCP servers, approved project MCP servers and
 # allowed tools. A digest of those keys before and after the session; the
 # ones that changed are reported.
-claude_json_digest() {
-    [ -f "$CLAUDE_JSON" ] || return 0
+# Usage: json_key_digest <file> <projects: yes|no> <key>...: one line per key
+# the file sets (`key<TAB>hash`), and with `yes` per key of each
+# projects[<path>] entry too. Nothing when the file is no JSON.
+json_key_digest() {
     node_clean -e '
         const fs = require("node:fs"), crypto = require("node:crypto");
+        const [file, projects, ...keys] = process.argv.slice(1);
         let j;
-        try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(0); }
+        try { j = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(0); }
+        if (!j || typeof j !== "object") process.exit(0);
         const stable = (v) => Array.isArray(v) ? `[${v.map(stable).join(",")}]`
             : v && typeof v === "object" ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable(v[k])}`).join(",")}}`
             : JSON.stringify(v ?? null);
         const h = (v) => crypto.createHash("sha256").update(stable(v)).digest("hex").slice(0, 16);
-        const keys = ["mcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
-            "enableAllProjectMcpServers", "allowedTools"];
         const out = [];
-        for (const k of keys) if (j && k in j) out.push(`${k}\t${h(j[k])}`);
-        for (const [p, v] of Object.entries((j && j.projects) || {})) {
-            for (const k of keys) if (v && typeof v === "object" && k in v) out.push(`projects[${p}].${k}\t${h(v[k])}`);
+        for (const k of keys) if (k in j) out.push(`${k}\t${h(j[k])}`);
+        if (projects === "yes") {
+            for (const [p, v] of Object.entries(j.projects || {})) {
+                for (const k of keys) if (v && typeof v === "object" && k in v) out.push(`projects[${p}].${k}\t${h(v[k])}`);
+            }
         }
         console.log(out.sort().join("\n"));
-    ' "$CLAUDE_JSON" 2>/dev/null || true
+    ' "$@" 2>/dev/null || true
+}
+claude_json_digest() {
+    [ -f "$CLAUDE_JSON" ] || return 0
+    json_key_digest "$CLAUDE_JSON" yes mcpServers enabledMcpjsonServers disabledMcpjsonServers \
+        enableAllProjectMcpServers allowedTools
+}
+
+# ~/.claude/settings.json is writable in the session outside strict (R-2,
+# DIVERT D-3), and a later Claude Code, sandboxed or not, runs what some of
+# its keys name or obeys what they grant: helpers that print credentials or
+# headers, the status line and file suggestion commands, the environment,
+# permissions, hooks, plugins and their marketplaces, MCP approvals.
+SETTINGS_WATCHED=(apiKeyHelper awsAuthRefresh awsCredentialExport otelHeadersHelper statusLine
+    fileSuggestion env permissions hooks disableAllHooks enabledPlugins extraKnownMarketplaces
+    enableAllProjectMcpServers enabledMcpjsonServers disabledMcpjsonServers forceLoginMethod
+    forceLoginOrgUUID)
+settings_digest() {
+    [ -f "$CLAUDE_REAL/settings.json" ] || return 0
+    json_key_digest "$CLAUDE_REAL/settings.json" no "${SETTINGS_WATCHED[@]}"
+}
+settings_report() {
+    local changed key
+    changed=$(claude_json_changes "${SETTINGS_BEFORE:-}" "$(settings_digest)")
+    [ -n "$changed" ] || return 0
+    # shellcheck disable=SC2088 # the literal name, for the message
+    warn "~/.claude/settings.json changed during the session (these keys run commands or grant permissions in later sessions, also in a plain claude); review:"
+    while IFS= read -r key; do warn "  $key"; done <<<"$changed"
 }
 # Usage: claude_json_changes <before> <after>; prints the changed keys.
 claude_json_changes() {
@@ -2167,7 +2374,7 @@ claude_json_changes() {
 claude_json_report() {
     local after changed key
     after=$(claude_json_digest)
-    changed=$(claude_json_changes "$CLAUDE_JSON_BEFORE" "$after")
+    changed=$(claude_json_changes "${CLAUDE_JSON_BEFORE:-}" "$after")
     [ -n "$changed" ] || return 0
     # shellcheck disable=SC2088 # the literal name, for the message
     warn "~/.claude.json changed during the session (MCP servers start commands in later sessions, also in a plain claude); review:"
@@ -2575,16 +2782,21 @@ main() {
         exec "$installed" "$@"
     fi
     parse_args "$@"
+    validate_home
     if [ "$MODE" = audit ]; then
-        # Reads the user's own log with the installed (root-owned) reader:
-        # no sandbox, no project.
+        # Reads the user's own log with the installed (root-owned) reader,
+        # once the install is checked like for a session: no sandbox, no
+        # project.
         command -v node >/dev/null 2>&1 || die "$E_GUARD" "node not found"
+        lock_check
+        verify_manifest
         [ -f "$GUARD_DIR/guard-audit.js" ] || die "$E_GUARD" "$GUARD_DIR/guard-audit.js is missing; reinstall the guard"
         local status=0
         node_clean "$GUARD_DIR/guard-audit.js" "${ARGS[@]}" || status=$?
         return "$status"
     fi
     load_config
+    check_hide_config
     load_system_floors
     [ -n "$POLICY_OVERRIDE" ] && SECURITY_POLICY="$POLICY_OVERRIDE"
     apply_system_floors
@@ -2597,17 +2809,18 @@ main() {
     setup_ssh_agent
     setup_gpg_agent
     synth_gitconfig
-    # The session cache goes with the launcher, however it ends (a closed
-    # terminal included); a SIGKILL leaves it to the next launch.
-    if [ "$CACHE_MODE" = session ]; then
-        trap cache_session_cleanup EXIT
-        trap 'exit 129' HUP
-        trap 'exit 143' TERM
-    fi
+    # Before the session starts, a closed terminal or a kill ends the
+    # launcher, and its session cache goes with it (a SIGKILL leaves it to
+    # the next start, which reaps what dead launchers left).
+    trap cache_session_cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 143' TERM
+    cache_session_reap
     build_bwrap_args
     collect_env_pass
     [ "$MODE" = shell ] || resolve_claude
     summary
+    [ "$DRY_RUN" = true ] || pending_reports
 
     local -a cmd
     case "$MODE" in
@@ -2635,8 +2848,15 @@ main() {
         GIT_MARK=$(mktemp "$STATE_DIR/git-mark.XXXXXX" 2>/dev/null) || GIT_MARK=""
     fi
     CLAUDE_JSON_BEFORE=$(claude_json_digest)
-    # A handler (not an ignore): children get the default action back.
+    SETTINGS_BEFORE=$(settings_digest)
+    # Handlers (not ignores): children get the default action back. A closed
+    # terminal (HUP) or a kill (TERM) ends the session (bwrap dies, and its
+    # sandbox with it), but no longer the launcher before its reports: bash
+    # runs the handler once the session is over.
+    SESSION_SIGNAL=""
     trap ':' INT
+    trap 'SESSION_SIGNAL=HUP' HUP
+    trap 'SESSION_SIGNAL=TERM' TERM
     local status=0
     (
         # The synthesized .gitconfig travels through a pipe, never a file.
@@ -2646,9 +2866,61 @@ main() {
         exec_clean "$BWRAP_BIN" --args 7 "${BWRAP[@]}" -- "${cmd[@]}"
     ) || status=$?
     trap - INT
-    git_watch_report
-    claude_json_report
+    session_reports
+    case "$SESSION_SIGNAL" in
+    HUP) return 129 ;;
+    TERM) return 143 ;;
+    esac
     return "$status"
+}
+
+# What changed during the session that later runs outside it: git metadata,
+# ~/.claude.json, ~/.claude/settings.json. After a signal the terminal may be
+# gone: the report is also kept in the state dir (hidden from sessions) and
+# shown by the next start (pending_reports).
+REPORT_PREFIX=session-report
+session_reports() {
+    if [ -z "${SESSION_SIGNAL:-}" ]; then
+        git_watch_report
+        claude_json_report
+        settings_report
+        return 0
+    fi
+    local file="" YELLOW="" NC=""
+    if [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ]; then
+        file=$(mktemp "$STATE_DIR/$REPORT_PREFIX.XXXXXX" 2>/dev/null) || file=""
+    fi
+    if [ -n "$file" ]; then
+        {
+            git_watch_report
+            claude_json_report
+            settings_report
+        } 2>"$file"
+        if [ -s "$file" ]; then cat -- "$file" >&2 2>/dev/null || true; else rm -f -- "$file"; fi
+    else
+        git_watch_report
+        claude_json_report
+        settings_report
+    fi
+    return 0
+}
+
+# Reports of sessions that ended with their terminal (session_reports),
+# shown once, oldest first, then deleted.
+pending_reports() {
+    local f line when
+    [ -d "$STATE_DIR" ] && [ ! -L "$STATE_DIR" ] || return 0
+    while IFS= read -r -d '' f; do
+        [ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || continue
+        when=$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null) || when="?"
+        warn "A session that ended with a closed terminal or a kill ($when) reported:"
+        while IFS= read -r line || [ -n "$line" ]; do
+            printf '%s\n' "$(strip_ctl "$line")" >&2 || true
+        done <"$f"
+        rm -f -- "$f"
+    done < <(find "$STATE_DIR" -maxdepth 1 -type f -name "$REPORT_PREFIX.*" -printf '%T@ %p\0' 2>/dev/null |
+        LC_ALL=C sort -z -n | cut -z -d' ' -f2-)
+    return 0
 }
 
 # Sourced (install.sh reuses protected_source, env_key_forbidden and the path

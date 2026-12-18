@@ -26,8 +26,10 @@ Log in with a plain `claude` once before the first sandboxed session.
 | End-to-end check | Inside the sandbox just built, with the session's environment (`bin/claude-guarded-e2e`): the managed policy wires these hooks, the hooks refuse, ask and allow canary calls as the session's policy says, the home's keys are hidden, Claude Code starts. `--check` always runs it; a session runs it when Claude Code, the guard, the policy or the settings changed since it last passed |
 | Clean environment | Rebuilt from nothing: terminal/locale/editor variables, the `env.pass` names, the env file, and toolchain variables (`GOPATH`, `CARGO_HOME`, `XDG_*_HOME`, …) only when they name a directory the sandbox shows. Handed to bubblewrap on a descriptor: no value is on a command line. `TMPDIR` is `/tmp/claude` |
 | Private filesystem | tmpfs over the host home, the toolbox home, all of `/run`, `/tmp`, `/var/mnt`, the host's journal and core dumps. Writable: the project, `/tmp`, `~/.npm` and `~/.cache` (see `setting.cache`), the toolchain homes only with `setting.tool_homes=rw`, and Claude Code's runtime state. `hide=` hides a directory or masks a file |
-| Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only; `settings.json` read-only under strict; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session) |
+| Claude Code state | `~/.claude` is a tmpfs with each entry bound on top: `settings.local.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `rules/`, `output-styles/` read-only; `settings.json` read-only under strict; `projects/`, `plans/`, `todos/`, sessions, history and the login writable; `~/.claude.json` writable (changes to MCP servers and allowed tools are reported after the session); changes to the keys of `settings.json` that run commands or grant permissions (`apiKeyHelper`, `statusLine`, `env`, `permissions`, `hooks`, plugins, MCP approvals) are reported too |
 | Git metadata | `.git`/`.gitmodules` (nested too, worktrees) read-only; a post-session check of hooks and risky config |
+| Reports after a closed terminal | Closing the terminal (or a `kill`) ends the session, not the reports: they are kept in `~/.cache/claude-guard/` and shown by the next start |
+| Your own home only | `HOME` must be your passwd home or a home the guard was installed for; the config is always read from `~/.config/claude-guard` (an `XDG_CONFIG_HOME` elsewhere is ignored) and must not be writable by others. A project's `.envrc` cannot hand the launcher a home or a config of its own |
 | OpenSSH config | Root's files show as `nobody` in the sandbox and ssh refuses an `Include` it does not trust, so every root-owned file `/etc/ssh/ssh_config` includes is copied to `~/.cache/claude-guard/ssh-config/` and bound read-only over the original: git over SSH works and the system crypto policy still applies |
 | No privileges | `no_new_privs`, all capabilities dropped, own PID/IPC/UTS namespaces |
 | Dotenv files | The project's dotenv files read as empty (an empty read-only file, so `cat`, a dotenv loader and `git status` work). Secrets reach programs through the environment (the env file, `env.pass`) |
@@ -189,11 +191,15 @@ runs can still change it.
   persist (they are reported at exit).
 - A new `.gitmodules` or nested `.git` cannot be bound read-only beforehand
   (reported at exit).
-- `hide=` of a directory inside `~/.claude` does not take effect: the
-  launcher binds the entries of `~/.claude` afterwards. Hiding a file there
-  works.
-- If the start fails with "Can't bind mount /run/host/etc/resolv.conf", the
-  host replaced that file after the toolbox started (systemd-resolved does
-  so after a network change or a resume). Restart the toolbox: from the
-  host, `podman stop <toolbox>`, then `toolbox enter <toolbox>`.
+- `hide=` cannot name `~/.claude`, anything inside it or `~/.claude.json`
+  (a configuration error): what the session reads there is read-only
+  already, the rest is Claude Code's own state. Move what the session must
+  not see out of `~/.claude`.
+- When the host replaces a file `/etc` links to (systemd-resolved rewrites
+  `resolv.conf` after a network change or a resume), the session gets a
+  copy of the file the toolbox still has. If not even a copy can be made,
+  the launcher says so: restart the toolbox (from the host,
+  `podman stop <toolbox>`, then `toolbox enter <toolbox>`).
+- bubblewrap 0.5 or later is needed (0.10 for the `agent.tmp` overlays); an
+  older one stops the start and names what it lacks.
 - Remove the user side with `./install.sh user --remove`.

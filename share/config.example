@@ -201,7 +201,9 @@ setting.autoupdate=false
 # Extra directories hidden behind an empty tmpfs (repeatable), also inside a
 # mount (hide=~/.cache/private) or inside the project; a file is masked
 # instead (it reads as empty: hide=~/work/app/secrets.yaml); a path that
-# does not exist is reported. Mounts inside the project keep their mode too. Always hidden: the host home, the toolbox home,
+# does not exist is reported. Never ~/.claude, an entry of it or
+# ~/.claude.json (an error: what the session reads there is read-only
+# already). Mounts inside the project keep their mode too. Always hidden: the host home, the toolbox home,
 # all of /run, /tmp (the session gets a private one, with /tmp/claude as its
 # scratch dir), /var/mnt, the host's journal and core dumps.
 # hide=/var/log
